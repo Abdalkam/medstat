@@ -1,4 +1,4 @@
-// src/database/userDB.ts — v6: single home for ALL user-row CRUD.
+// src/database/userDB.ts — v6: 
 
 import { db } from "./db";
 import type { User } from "../types";
