@@ -21,7 +21,7 @@ import Login from "./Login";
 const REGISTER_ROUTE = "/register";
 
 const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
-const BOOT_VERSION = "v7.1";
+const BOOT_VERSION = "v7.2";
 const REDIRECT_GUARD_KEY = "sp_last_redirect";
 
 function log(msg: string): void {
@@ -377,7 +377,10 @@ export function routeForRole(role: string | undefined | null, routes?: HomeRoute
     return routes?.admin ?? "/admin";
   }
   if (r === "trainer" || r === "teacher") return routes?.trainer ?? "/trainer";
-  return routes?.member ?? "/";
+  if (r === "user" || r === "trainee" || r === "learner" || r === "member") {
+    return routes?.member ?? "/user";
+  }
+  return routes?.member ?? "/user";
 }
 
 export function readCurrentUser(): AnyUser | null {
@@ -578,7 +581,6 @@ function Startup(props: StartupProps) {
   const [status, setStatus] = useState("Getting ready…");
   const [skipReady, setSkipReady] = useState(false);
   const routed = useRef(false);
-  const deadlineFired = useRef(false);
 
   // v7.1: institution check result — drives the hard-deadline escape.
   // "pending" until institutionExists() resolves; "found"/"not-found" after.
@@ -600,9 +602,10 @@ function Startup(props: StartupProps) {
   });
 
   useEffect(() => {
-    log(`boot ${BOOT_VERSION} — showLogin=${showLogin}`);
+    log(`boot ${BOOT_VERSION} — path=${window.location.pathname}`);
 
     let cancelled = false;
+    let deadlineHandled = false;
     const startedAt = Date.now();
     const minSplash = props.minSplashMs ?? 600;
     const timeoutMs = props.timeoutMs ?? 6000;
@@ -625,8 +628,8 @@ function Startup(props: StartupProps) {
        institution was confirmed earlier in this boot. Otherwise shows
        the institution-not-found dialog. */
     const hardDeadline = window.setTimeout(() => {
-      if (deadlineFired.current) return;
-      deadlineFired.current = true;
+      if (deadlineHandled || cancelled) return;
+      deadlineHandled = true;
       log(`HARD DEADLINE fired after ${Date.now() - startedAt}ms`);
 
       if (isValidSession()) {
@@ -655,8 +658,8 @@ function Startup(props: StartupProps) {
     const onAuthChanged = () => {
       log("authStateChanged event");
       if (!isValidSession()) {
-        log("Session invalid after authStateChanged — showing login");
-        setShowLogin(true);
+        log("Session invalid after authStateChanged");
+        if (gateResolvedRef.current) setShowLogin(true);
       }
     };
     window.addEventListener("authStateChanged", onAuthChanged);
@@ -696,10 +699,11 @@ function Startup(props: StartupProps) {
         }
 
         const offlineSession = token === OFFLINE_LOGIN_TOKEN || token.startsWith("offline-");
-        if (!offlineSession && typeof navigator !== "undefined" && navigator.onLine && cu.tenantId) {
+        const tenantId = cu.tenantId || cu.tenant_id;
+        if (!offlineSession && typeof navigator !== "undefined" && navigator.onLine && tenantId) {
           setStatus("Syncing your data…");
           log("Starting syncNow (fire-and-forget)…");
-          void syncNow(cu.tenantId).catch((e: any) =>
+          void syncNow(tenantId).catch((e: any) =>
             log(`syncNow error (non-fatal): ${e?.message || e}`)
           );
         } else {
@@ -740,17 +744,20 @@ function Startup(props: StartupProps) {
       if (!found) {
         log("No institution available — login is BLOCKED, showing 'not found' dialog");
         institutionCheckResult.current = "not-found";
+        window.clearTimeout(hardDeadline);
         setShowInstitutionNotFound(true);
         return;
       }
 
       institutionCheckResult.current = "found";
       gateResolvedRef.current = true;
+      window.clearTimeout(hardDeadline);
       log("Institution available — login allowed");
 
       // Institution exists -> Login may render (in-place or via URL).
+      setShowInstitutionNotFound(false);
       setGateResolved(true);
-      if (!showLogin) setShowLogin(true);
+      setShowLogin(true);
     })();
 
     return () => {
@@ -759,8 +766,10 @@ function Startup(props: StartupProps) {
       window.clearTimeout(skipTimer);
       window.removeEventListener("authStateChanged", onAuthChanged);
     };
+    // Startup is a one-time boot process. Do not depend on showLogin: changing
+    // that state must reveal Login, not cancel and restart institution checks.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showLogin]);
+  }, []);
 
   const skip = () => {
     log("Skip button clicked");

@@ -5,7 +5,6 @@ import { useEffect, useState, useCallback } from "react";
 import { DailyProvider } from "@daily-co/daily-react";
 
 // AUTH & LOADING
-import SyncLoadingScreen from "./components/SyncLoadingScreen";
 import Startup from "./auth/startup";
 import PhoneEntry from "./auth/PhoneEntry";
 import VerifyCode from "./auth/VerifyCode";
@@ -16,10 +15,10 @@ import AdminLayout from "./admin/AdminLayout";
 
 // ADMIN
 import AdminDashboard from "./admin/AdminDashboard";
-import WalletDashboard from "./admin/WalletDashboard"; // MTN MoMo prepaid wallet (/admin/wallet)
+import WalletDashboard from "./admin/WalletDashboard";
 import UserManagement from "./admin/UserManagement";
 import CourseManagement from "./admin/CourseManagement";
-import SMSManagement from "./admin/SMSManagement"; // file must be SMSManagement.tsx (case matters on Linux builds)
+import SMSManagement from "./admin/SMSManagement"; 
 import Settings from "./admin/Settings";
 
 // FORMS — ADMIN
@@ -114,8 +113,6 @@ function RegisterFlow() {
 }
 
 export default function App() {
-    const [isSynced, setIsSynced] = useState(false);
-
     const [currentUser, setCurrentUser] = useState<any>(() =>
         safeParse<Record<string, any> | null>(localStorage.getItem("currentUser"), null)
     );
@@ -168,27 +165,37 @@ export default function App() {
         };
     }, []);
 
+    const normalizeRole = (role: unknown): "admin" | "trainer" | "trainee" | "unknown" => {
+        const value = String(role ?? "").trim().toLowerCase();
+        if (["admin", "owner", "super_admin", "superadmin"].includes(value)) return "admin";
+        if (["trainer", "teacher"].includes(value)) return "trainer";
+        if (["trainee", "user", "learner", "member"].includes(value)) return "trainee";
+        return "unknown";
+    };
+
     const getDashboardPath = (role: string) => {
-        if (role === "admin") return "/admin";
-        if (role === "trainer") return "/trainer";
+        const normalized = normalizeRole(role);
+        if (normalized === "admin") return "/admin";
+        if (normalized === "trainer") return "/trainer";
         return "/user";
     };
 
     const ProtectedAdmin = useCallback(({ children }: { children: React.ReactNode }) => {
         if (!currentUser) return <Navigate to="/login" replace />;
-        if (currentUser.role !== "admin") return <Navigate to={getDashboardPath(currentUser.role)} replace />;
+        if (normalizeRole(currentUser.role) !== "admin") return <Navigate to={getDashboardPath(currentUser.role)} replace />;
         return <>{children}</>;
     }, [currentUser]);
 
     const ProtectedTrainer = useCallback(({ children }: { children: React.ReactNode }) => {
         if (!currentUser) return <Navigate to="/login" replace />;
-        if (currentUser.role !== "trainer" && currentUser.role !== "admin") return <Navigate to={getDashboardPath(currentUser.role)} replace />;
+        const role = normalizeRole(currentUser.role);
+        if (role !== "trainer" && role !== "admin") return <Navigate to={getDashboardPath(currentUser.role)} replace />;
         return <>{children}</>;
     }, [currentUser]);
 
     const ProtectedUser = useCallback(({ children }: { children: React.ReactNode }) => {
         if (!currentUser) return <Navigate to="/login" replace />;
-        if (currentUser.role !== "trainee") return <Navigate to={getDashboardPath(currentUser.role)} replace />;
+        if (normalizeRole(currentUser.role) !== "trainee") return <Navigate to={getDashboardPath(currentUser.role)} replace />;
         return <>{children}</>;
     }, [currentUser]);
 
@@ -208,11 +215,8 @@ export default function App() {
     return (
         <DailyProvider>
             <BrowserRouter basename={import.meta.env.BASE_URL.replace(/\/$/, "") || "/"}>
-                {/* ✅ SHOW SYNC LOADING SCREEN FIRST */}
-                {!isSynced ? (
-                    <SyncLoadingScreen onSyncComplete={() => setIsSynced(true)} />
-                ) : (
-                    <Routes>
+                {/* Authentication and registration must never wait for background sync. */}
+                <Routes>
                         {/* Startup bootstraps auth and renders the updated Login page
                             (AppBar in login mode — no logo, no avatar). A signed-in
                             user is bounced straight to their dashboard. */}
@@ -265,8 +269,7 @@ export default function App() {
                         <Route path="/forms/:formId" element={<ProtectedAll><FormFiller /></ProtectedAll>} />
 
                         <Route path="*" element={<Fallback />} />
-                    </Routes>
-                )}
+                </Routes>
             </BrowserRouter>
         </DailyProvider>
     );
