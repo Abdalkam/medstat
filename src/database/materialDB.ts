@@ -1,20 +1,4 @@
 // src/database/materialDB.ts
-// ─────────────────────────────────────────────────────────────────────────────
-// SINGLE CRUD GATEWAY for course materials (Dexie + Supabase).
-//
-// Rules that make CRUD reliable:
-//   1. Every write goes LOCAL-FIRST (Dexie), then syncs to Supabase ONCE.
-//   2. Sync is AWAITED and returns a SyncResult so the UI can show real
-//      errors instead of failing silently.
-//   3. Failed pushes are retried automatically on the next load
-//      (`pendingSync` flag — a small offline queue, no new Dexie table needed).
-//   4. Deletions are recorded as tombstones in localStorage, so a delete made
-//      offline is replayed against the cloud later and is never undone by a
-//      reconcile that re-downloads the row.
-//   5. Reconcile NEVER deletes a local row that is still queued for push —
-//      this fixes the old bug where loadData() wiped a just-added material
-//      because its cloud push had not landed yet.
-// ─────────────────────────────────────────────────────────────────────────────
 
 import { db } from "./db";
 import type { CourseMaterial } from "../types";
@@ -106,11 +90,25 @@ function stripPending(m: StoredMaterial): CourseMaterial {
   return rest as CourseMaterial;
 }
 
+/** crypto.randomUUID exists only on secure origins (https / localhost) —
+ *  on plain http over a LAN IP it is undefined and would THROW inside
+ *  ensureUuidId, rejecting addMaterial AFTER the local row was already
+ *  written. Fall back to a manual v4 instead. */
+function newUuid(): string {
+  const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+  if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (ch) => {
+    const r = (Math.random() * 16) | 0;
+    const v = ch === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 /** Legacy rows may carry non-UUID ids, which PostgREST rejects (22P02).
  *  Migrate them to a fresh UUID locally before the first push. */
 async function ensureUuidId(material: StoredMaterial): Promise<StoredMaterial> {
   if (isUuid(material.id)) return material;
-  const fixed: StoredMaterial = { ...material, id: crypto.randomUUID() };
+  const fixed: StoredMaterial = { ...material, id: newUuid() };
   await db.materials.delete(material.id);
   await db.materials.put(fixed);
   console.info(`[materials] Migrated legacy material id ${material.id} → ${fixed.id}`);
@@ -121,7 +119,10 @@ async function markSynced(material: CourseMaterial): Promise<void> {
   await db.materials.put({ ...material, pendingSync: false } as StoredMaterial);
 }
 
-/** Write locally as pending, push once, mark synced on success. */
+/** Write locally as pending, push once, mark synced on success.
+ *  The row ALWAYS lands in Dexie first; the cloud push is verified by a
+ *  read-back inside supabaseCourseSync, and on failure the row keeps
+ *  pendingSync = true so reconcile retries it. */
 async function syncOne(material: CourseMaterial): Promise<SyncResult> {
   const tenantId = getTenantId();
   if (!tenantId) {
@@ -144,7 +145,9 @@ async function syncOne(material: CourseMaterial): Promise<SyncResult> {
 // Public CRUD API
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** CREATE — local first, then one awaited cloud push. Returns sync status. */
+/** CREATE — local first, then one awaited cloud push. Returns sync status.
+ *  On success res.material is the stored row (its id may have been
+ *  migrated to a UUID — use it to refresh UI state). */
 export async function addMaterial(material: CourseMaterial): Promise<SyncResult> {
   await db.materials.put({ ...material, pendingSync: true } as StoredMaterial);
   return syncOne(material);
@@ -263,9 +266,12 @@ export async function reconcileCourseMaterials(courseId: string, tenantId: strin
     remoteUsable.push(row);
   }
 
-  // 4) merge remote rows into Dexie
+  // 4) merge remote rows into Dexie (as plain synced rows — pendingSync is
+  //    bookkeeping, never synced)
   if (remoteUsable.length > 0) {
-    await db.materials.bulkPut(remoteUsable.map((r) => ({ ...r, pendingSync: false })) as StoredMaterial[]);
+    await db.materials.bulkPut(
+      remoteUsable.map((r) => ({ ...r, pendingSync: false }) as StoredMaterial)
+    );
   }
 
   // 5) drop local rows the cloud has never seen — but keep queued ones

@@ -1,41 +1,4 @@
 // src/database/courseDB.ts — v6: OFFLINE-FIRST (retryPendingCoursePushes)
-//
-// Changes vs v5 (v5 behavior is preserved — nothing regressed):
-//  • NEW export retryPendingCoursePushes(): pushes every tenant row still
-//    sitting at synced:false (created/edited while offline). sync.ts calls
-//    it on every tick AND the moment the browser fires its "online" event,
-//    so offline work drains automatically — no restart needed.
-//  • deleteCourse OFFLINE: the cloud soft-delete is NOT attempted when
-//    navigator.onLine is false. The tombstone is kept with a clear
-//    "Offline — queued" message (status "failed" is the retry loop's
-//    queue) and NO error is thrown — the delete feels instant and local.
-//
-// v5 was: truly honest synced flag + airtight delete guard:
-//
-// Changes vs v4 (the v4 behavior list is preserved — nothing regressed):
-//  • pushCourseRow now marks the row DIRTY FIRST (synced:false before the
-//    cloud call) and stamps synced:true only when the cloud confirms.
-//    v4 left the pre-push flag untouched, so an edited row that carried
-//    synced:true from an earlier push stayed "synced" even when its update
-//    never reached the cloud — and a new row created offline kept
-//    synced:undefined, which deleteCourse's guard misread as cloud-known.
-//  • deleteCourse's never-synced guard is extended to the "cloud absent"
-//    outcome: when deleteCourseFromSupabase throws "matched no row" and the
-//    local row was never CONFIRMED synced (synced !== true, or no local row
-//    at all), the tombstone is lifted instead of being stranded as an
-//    immortal "failed" entry the retry loop chases forever. Rows confirmed
-//    in the cloud (synced === true) keep the strict verify-or-throw path:
-//    a real RLS problem still lands as a retryable "failed" tombstone.
-//  (v4 recap) synced:true is stamped ONLY on cloud confirmation; deleteCourse
-//  reads the row BEFORE the cascade; rows with no synced flag are treated by
-//  the same never-confirmed rule above; deleteCourseFromSupabase is
-//  count-verified and throws "matched no row" for cloud-absent courses.
-//  (v3 recap) pushCourseToSupabase / deleteCourseFromSupabase come from
-//  supabaseCourseSync — v4 of that file is SHAPE-AWARE: it pushes courses to
-//  the doc-store public.courses table ({id, tenant_id, course_id, data,
-//  updated_at}) by default and soft-deletes through data.deleted_at, with a
-//  self-healing relational fallback. Deletions propagate to other devices
-//  through their pull filters either way.
 
 import { db } from "./db";
 import type { Course } from "../types";

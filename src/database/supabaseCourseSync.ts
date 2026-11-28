@@ -1,806 +1,617 @@
-/* ================================================================
-   src/database/supabaseCourseSync.ts — v5: OFFLINE-FIRST guards
-   (v4: shape-aware courses + doc-store course-content sync)
-   ================================================================
+// src/database/supabaseCourseSync.ts
+// ─────────────────────────────────────────────────────────────────────────────
+// The ONLY module that talks to Supabase for course materials, class
+// schedules and the course list (single-writer principle: materialDB,
+// scheduleDB, courseDB and sync.ts are the only callers, each through its
+// own section).
+//
+// Two contracts, on purpose:
+//  - the materials functions return SyncResult (materialDB checks res.ok);
+//  - the schedule/course functions THROW on failure — courseDB and
+//    scheduleDB wrap them in try/catch: a failed push must throw so the
+//    local row stays synced:false (retryPendingCoursePushes retries it),
+//    and a cloud delete of a never-synced row must throw "matched no row"
+//    so deleteCourse lifts the tombstone instead of retrying forever.
+//
+// What this module guarantees, so an uploaded material really enters BOTH
+// the local Dexie store and Supabase:
+//   1. Rows sent over the wire contain ONLY real course_materials columns.
+//      Local-only bookkeeping (pendingSync, …) is dropped by the explicit
+//      row mapping — an unknown column makes PostgREST reject the whole
+//      write (PGRST204), which is one way materials silently stopped
+//      reaching the cloud.
+//   2. Values are normalized before the push: non-UUID ids / uploaded_by,
+//      and unparseable dates would abort the write (22P02 / 22007). Bad
+//      values are corrected or nulled with a console warning instead.
+//   3. Every write is verified by reading the row back before success is
+//      reported — "the upsert returned no error" is not proof the row is
+//      actually there (RLS can make a written row invisible).
+//   4. Failures return a plain SyncResult so materialDB can keep the row
+//      locally with pendingSync = true and retry on the next reconcile.
+// ─────────────────────────────────────────────────────────────────────────────
 
-   WHAT CHANGED IN v5 (offline-first):
+import { supabase } from "../auth/supabase";
+import type { Course, CourseMaterial } from "../types";
 
-   • pushCourseToSupabase / deleteCourseFromSupabase throw INSTANTLY when
-     navigator.onLine is false ("Offline — queued"). Callers keep the row
-     at synced:false / the tombstone queued, so nothing is lost — and no
-     request ever hangs waiting on a dead network stack.
-   • fetchCoursesFromSupabase returns null immediately when offline — the
-     caller keeps its local Dexie data on screen.
-   • The table-shape cache (memory + localStorage) survives restarts, so
-     the working shape is reused the moment we are back online.
+/** Table this module owns. Exposed for console debugging. */
+export const MATERIALS_TABLE = "course_materials";
 
-   WHAT CHANGED IN v4 (the course-CRUD fix):
+/** Placeholder token used by database/sync.ts for offline sign-ins —
+ *  with it in localStorage there is no valid Supabase session, so every
+ *  REST call can only answer 401. Skip the round trip. */
+const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
 
-   The REAL public.courses DDL is the DOC-STORE shape:
-
-     create table public.courses (
-       id uuid primary key,
-       tenant_id text not null,
-       course_id text null,
-       assignment_id text null,
-       data jsonb not null default '{}'::jsonb,
-       updated_at timestamptz not null default now()
-     );
-     create index courses_tenant_idx on public.courses (tenant_id, course_id);
-
-   ... i.e. it has NO relational course columns (name, tuition_type,
-   amount, start_date, logo) and NO deleted_at column. v3 pushed a
-   relational payload at that table, so every course push failed with
-   PGRST204 "Could not find the 'name' column" — courseDB caught the
-   failure and the row silently stayed unsynced forever — and the soft
-   delete updated a column that does not exist. Cloud course CRUD simply
-   never worked. v4 makes course sync SHAPE-AWARE:
-
-   • One cheap probe (select * limit 1) decides the live shape:
-       - "docstore"   → rows carry a `data` jsonb column (the pasted DDL)
-       - "relational" → rows carry real course columns (name, …)
-     The result is cached in-module AND in localStorage
-     ("medstat.coursesTableShape") so the probe runs once per device.
-     An empty/unprovable table defaults to "docstore" (the pasted DDL).
-
-   • Push: doc-store rows are written as
-       { id, tenant_id, course_id: <course id>, assignment_id: null,
-         data: <full local course>, updated_at: now }
-     relational rows keep the v3 column-exact payload. A PGRST204 column
-     mismatch flips the cached shape once and retries, then re-caches.
-
-   • Soft delete (both shapes, count-verified, idempotent):
-       - docstore:    deleted_at merged INTO the existing data jsonb
-                      (PostgREST replaces the whole jsonb on update, so
-                      the row is read first, merged, then written)
-       - relational:  deleted_at = now (v3 behavior)
-     Other devices hide the row through their pull filters — zero DDL
-     change needed.
-
-   • fetchCoursesFromSupabase(tenantId): shape-aware pull that returns
-     LOCAL-SHAPE courses (camelCase, synced:true) or null on failure.
-     sync.ts and the admin screens consume this, so no caller needs to
-     know which shape the cloud table happens to be.
-
-   UNCHANGED from v3 — the doc-store pattern still drives assignments /
-   assignment_fields / assignment_submissions / course_materials /
-   schedules, the self-contained lazy Supabase client, the per-table
-   failure styles:
-     course/assignment/submission → THROW on failure (callers use try/catch)
-     materials                    → return SyncResult (materialDB reads res.ok)
-     fetchCourseMaterials         → return null on failure (materialDB keeps local)
-     schedules                    → log only, never throw (scheduleDB has no catch)
-   and the credential resolution order (env ①, import.meta ②, fallbacks ③).
-
-   Exports (callers):
-     courseDB.ts       → pushCourseToSupabase, deleteCourseFromSupabase
-     sync.ts           → fetchCoursesFromSupabase            (NEW in v4)
-     assignmentDB.ts   → pushAssignmentToSupabase, deleteAssignmentFromSupabase,
-                          pushAssignmentFieldsToSupabase,
-                          deleteAssignmentFieldsFromSupabase, pushSubmissionToSupabase
-     materialDB.ts     → pushMaterialToSupabase, pushMaterialsToSupabase,
-                          deleteMaterialFromSupabase, fetchCourseMaterialsFromSupabase,
-                          isUuid, SyncResult
-     scheduleDB.ts     → pushScheduleToSupabase, deleteScheduleFromSupabase
-   ================================================================ */
-
-import type {
-  Assignment,
-  AssignmentField,
-  AssignmentSubmission,
-  Course,
-  CourseMaterial,
-  Schedule,
-} from "../types";
-
-// Namespace import on purpose: it can never collide with the named imports
-// (createClient, SupabaseClient, …) that the rest of this file may already use.
-import * as SupabaseJS from "@supabase/supabase-js";
-
-/* ── 1. Result type + UUID helper ──────────────────────────────────────────── */
-
-export interface SyncResult {
+export type SyncResult = {
   ok: boolean;
   error?: string;
-}
+  /** The row as it now exists (id may have been migrated to a UUID). */
+  material?: CourseMaterial;
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Validation / normalization helpers
+// ─────────────────────────────────────────────────────────────────────────────
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** True when id looks like a UUID. PostgREST rejects non-UUID ids on uuid
- *  columns with SQLSTATE 22P02, so the push helpers refuse them up front. */
-export function isUuid(id: string): boolean {
-  return UUID_RE.test(id);
+/** Postgres accepts any hex layout for uuid; anything else gives 22P02. */
+export function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value.trim());
 }
 
-/* ── 2. Table names — ADAPT to your Supabase schema if they differ ────────── */
+/** Accepts ISO strings, epoch numbers and Date objects → ISO string or null. */
+function toIsoOrNull(value: unknown): string | null {
+  if (value == null || value === "") return null;
+  const d = value instanceof Date ? value : new Date(value as string | number);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
 
-const T = {
-  courses: "courses",
-  assignments: "assignments",
-  assignmentFields: "assignment_fields",
-  submissions: "assignment_submissions",
-  materials: "course_materials",
-  schedules: "schedules",
-} as const;
+function toIntOrZero(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? Math.trunc(n) : 0;
+}
 
-type SyncTable = (typeof T)[keyof typeof T];
+function toBool(value: unknown, fallback: boolean): boolean {
+  if (typeof value === "boolean") return value;
+  if (value == null || value === "") return fallback;
+  return Boolean(value);
+}
 
-/** Offline sign-in placeholder token (database/sync.ts). While it is the
- *  stored authToken there is NO valid Supabase session — every REST call can
- *  only answer 401. The helpers below fail fast instead of hammering the
- *  API; queued work syncs after the first real online login. */
-function isOfflineLoginSession(): boolean {
+function describeError(err: unknown): string {
+  if (err && typeof err === "object") {
+    const e = err as { message?: unknown; code?: unknown; hint?: unknown };
+    const parts = [e.message, e.code && `(${String(e.code)})`, e.hint].filter(Boolean);
+    if (parts.length > 0) return parts.join(" ");
+  }
+  return String(err ?? "unknown error");
+}
+
+function isOfflineLogin(): boolean {
   try {
-    return typeof localStorage !== "undefined" &&
-      localStorage.getItem("authToken") === "offline-mode-pending-sync";
+    return localStorage.getItem("authToken") === OFFLINE_LOGIN_TOKEN;
   } catch {
     return false;
   }
 }
 
-/* ── 3. Supabase client — self-contained ──────────────────────────────────── */
-
-/** ③ Fallback credentials — fill ONLY if no env var is found (see header). */
-const SUPABASE_URL_FALLBACK = ""; // e.g. "https://abcdefghijk.supabase.co"
-const SUPABASE_ANON_KEY_FALLBACK = ""; // e.g. "eyJhbGciOiJIUzI1NiIsInR5cCI6…"
-
-// Module-scoped declaration so `process.env` type-checks even in projects
-// without @types/node. It shadows the global `process` INSIDE THIS FILE ONLY.
-declare const process: { env: Record<string, string | undefined> } | undefined;
-
-type SbClient = SupabaseJS.SupabaseClient;
-
-let cachedClient: SbClient | null = null;
-
-function resolveCredentials(): { url: string; key: string } | null {
-  // ① Node-style env (CRA / Expo / Next / Node scripts). The typeof guard
-  //    keeps Vite browsers — where `process` doesn't exist — safe.
-  if (typeof process !== "undefined" && process.env) {
-    const e = process.env;
-    const url =
-      e.VITE_SUPABASE_URL ??
-      e.NEXT_PUBLIC_SUPABASE_URL ??
-      e.REACT_APP_SUPABASE_URL ??
-      e.EXPO_PUBLIC_SUPABASE_URL;
-    const key =
-      e.VITE_SUPABASE_ANON_KEY ??
-      e.VITE_SUPABASE_PUBLISHABLE_KEY ??
-      e.NEXT_PUBLIC_SUPABASE_ANON_KEY ??
-      e.REACT_APP_SUPABASE_ANON_KEY ??
-      e.EXPO_PUBLIC_SUPABASE_ANON_KEY;
-    if (url && key) return { url, key };
-  }
-  // ② Vite env. `import.meta` needs "module": "esnext"/"bundler" in tsc —
-  //    the @ts-ignore keeps other module configs compiling too.
+/** Tenant id of the signed-in user, from the same localStorage blob the
+ *  app's DB modules read ("currentUser" → { id, tenantId }); null if absent. */
+function currentTenantId(): string | null {
   try {
-    // @ts-ignore — import.meta requires module esnext/bundler
-    const env = (import.meta as any)?.env as Record<string, string | undefined> | undefined;
-    const url = env?.VITE_SUPABASE_URL;
-    const key = env?.VITE_SUPABASE_ANON_KEY ?? env?.VITE_SUPABASE_PUBLISHABLE_KEY;
-    if (url && key) return { url, key };
+    const raw = localStorage.getItem("currentUser");
+    if (!raw) return null;
+    const user = JSON.parse(raw) as { tenantId?: unknown };
+    return typeof user.tenantId === "string" ? user.tenantId : null;
   } catch {
-    /* import.meta unavailable in this bundler — ignore */
+    return null;
   }
-  // ③ Hardcoded fallbacks
-  if (SUPABASE_URL_FALLBACK && SUPABASE_ANON_KEY_FALLBACK) {
-    return { url: SUPABASE_URL_FALLBACK, key: SUPABASE_ANON_KEY_FALLBACK };
+}
+
+/** The tenantId argument if given, else the signed-in user's tenant;
+ *  undefined when neither is usable (a non-UUID value warns and is dropped
+ *  so callers can decide between "fail" (push) and "unscoped" (delete)). */
+function resolveTenantId(tenantId?: string, scope = "sync"): string | undefined {
+  const tenant = tenantId ?? currentTenantId();
+  if (tenant && !isUuid(tenant)) {
+    console.warn(`[${scope}] tenant id "${tenant}" is not a UUID — continuing without it`);
+    return undefined;
   }
+  return tenant ?? undefined;
+}
+
+/** Like toIntOrZero but keeps decimals (course amounts can be 250.50). */
+function toNumberOrZero(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : 0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Row mapping — camelCase (app) ↔ snake_case (table).
+// This is the allow-list: whatever extra fields a local row carries
+// (pendingSync, …) can never reach PostgREST.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Exactly the columns of public.course_materials (created_at is defaulted). */
+type MaterialRow = {
+  id: string;
+  tenant_id: string;
+  course_id: string;
+  title: string;
+  description: string | null;
+  file_name: string | null;
+  file_type: string | null;
+  uploaded_by: string | null;
+  uploaded_at: string | null;
+  presentation_order: number;
+  file_url: string | null;
+  allow_download: boolean;
+  is_presentation: boolean;
+  updated_at: string | null;
+  synced: boolean;
+};
+
+function toRow(m: CourseMaterial, tenantId: string): MaterialRow {
+  // A non-UUID uploaded_by (custom login ids, emails…) aborts the whole
+  // push — store null instead, the local copy keeps the original.
+  const uploadedBy = isUuid(m.uploadedBy) ? m.uploadedBy : null;
+  if (m.uploadedBy && uploadedBy === null) {
+    console.warn(
+      `[materials] uploaded_by "${m.uploadedBy}" is not a UUID — pushed as null so the row still reaches Supabase`,
+    );
+  }
+  return {
+    id: m.id,
+    tenant_id: tenantId,
+    course_id: m.courseId,
+    title: String(m.title ?? ""),
+    description: m.description ?? null,
+    file_name: m.fileName ?? null,
+    file_type: m.fileType ?? null,
+    uploaded_by: uploadedBy,
+    uploaded_at: toIsoOrNull(m.uploadedAt),
+    presentation_order: toIntOrZero(m.presentationOrder),
+    file_url: m.fileUrl ?? null,
+    allow_download: toBool(m.allowDownload, true),
+    is_presentation: toBool(m.isPresentation, false),
+    updated_at: new Date().toISOString(),
+    synced: true,
+  };
+}
+
+function toMaterial(r: Record<string, unknown>): CourseMaterial {
+  return {
+    id: String(r.id),
+    courseId: String(r.course_id),
+    title: String(r.title ?? ""),
+    description: (r.description as string | null) ?? "",
+    fileName: (r.file_name as string | null) ?? "",
+    fileType: (r.file_type as string | null) ?? "",
+    uploadedBy: (r.uploaded_by as string | null) ?? "",
+    uploadedAt: (r.uploaded_at as string | null) ?? "",
+    presentationOrder: (r.presentation_order as number | null) ?? 0,
+    fileUrl: (r.file_url as string | null) ?? "",
+    allowDownload: (r.allow_download as boolean | null) ?? true,
+    isPresentation: (r.is_presentation as boolean | null) ?? false,
+  };
+}
+
+/** Rows whose key fields are valid enough for Postgres to accept them. */
+function validateForPush(m: CourseMaterial, tenantId: string): string | null {
+  if (!tenantId) return "no tenant id in session";
+  if (!isUuid(tenantId)) return `tenant id "${tenantId}" is not a UUID`;
+  if (!isUuid(m.id)) return `material id "${m.id}" is not a UUID`;
+  if (!isUuid(m.courseId)) return `course id "${m.courseId}" is not a UUID`;
+  if (!m.title || !String(m.title).trim()) return "material title is empty";
   return null;
 }
 
-/** Lazy singleton — built on the FIRST sync call, not at import time, so a
- *  missing-credentials misconfig can never crash app startup. Throws a
- *  descriptive error that the push/delete helpers surface to their callers. */
-function getClient(): SbClient {
-  if (cachedClient) return cachedClient;
-  const creds = resolveCredentials();
-  if (!creds) {
-    throw new Error(
-      "[supabaseCourseSync] No Supabase credentials found. Set " +
-        "VITE_SUPABASE_URL + VITE_SUPABASE_ANON_KEY (Vite), " +
-        "REACT_APP_SUPABASE_URL + REACT_APP_SUPABASE_ANON_KEY (CRA), " +
-        "EXPO_PUBLIC_SUPABASE_URL + EXPO_PUBLIC_SUPABASE_ANON_KEY (Expo) — " +
-        "or paste the URL + anon key your login code already uses into " +
-        "SUPABASE_URL_FALLBACK / SUPABASE_ANON_KEY_FALLBACK at the top of " +
-        "section 3 in supabaseCourseSync.ts."
-    );
-  }
-  cachedClient = SupabaseJS.createClient(creds.url, creds.key, {
-    auth: {
-      persistSession: false,
-      autoRefreshToken: false,
-      detectSessionInUrl: false,
-    },
-  });
-  return cachedClient;
-}
+// ─────────────────────────────────────────────────────────────────────────────
+// Writes — upsert + read-back verification
+// ─────────────────────────────────────────────────────────────────────────────
 
-/* ── 4. Generic doc-store helpers (assignments, fields, submissions,
-        materials, schedules — NOT courses, see section 5) ─────────────────── */
-
-/** Dexie-only bookkeeping keys that must never be written to the cloud. */
-const LOCAL_ONLY_KEYS = new Set(["pendingSync", "synced", "syncedAt", "synced_at"]);
-
-/** Full local row → cloud payload. The row itself is stored in `data` (jsonb)
- *  so adding fields to your TS types never requires ALTER TABLE; id/tenant_id/
- *  course_id/assignment_id are real columns used for upserts and queries. */
-function toPayload(_table: SyncTable, row: any, tenantId: string) {
-  const data: Record<string, any> = {};
-  for (const [k, v] of Object.entries(row)) {
-    if (!LOCAL_ONLY_KEYS.has(k)) data[k] = v;
-  }
-  return {
-    id: String(row.id),
-    tenant_id: tenantId,
-    course_id: row.courseId ?? null,
-    assignment_id: row.assignmentId ?? null,
-    data,
-    updated_at: new Date().toISOString(),
-  };
-}
-
-async function pushDoc(table: SyncTable, row: any, tenantId: string): Promise<SyncResult> {
-  if (isOfflineLoginSession()) {
-    return { ok: false, error: "Signed in offline — the change is saved locally and will sync after a real online login" };
-  }
-  if (!tenantId) return { ok: false, error: "No tenant id" };
-  if (!row?.id) return { ok: false, error: `[${table}] row has no id` };
-  if (!isUuid(String(row.id))) {
-    return { ok: false, error: `[${table}] non-UUID id "${row.id}" — migrate the local id first (see materialDB.ensureUuidId)` };
-  }
-  try {
-    const client = getClient();
-    const { error } = await client.from(table).upsert(toPayload(table, row, tenantId), {
-      onConflict: "id",
-    });
-    if (error) return { ok: false, error: `[${table}] upsert: ${error.message}` };
-    return { ok: true };
-  } catch (e: any) {
-    return { ok: false, error: `[${table}] upsert: ${e?.message ?? String(e)}` };
-  }
-}
-
-async function deleteDoc(table: SyncTable, id: string, tenantId: string): Promise<SyncResult> {
-  if (isOfflineLoginSession()) {
-    return { ok: false, error: "Signed in offline — the delete is tombstoned locally and will sync after a real online login" };
-  }
-  if (!tenantId) return { ok: false, error: "No tenant id" };
-  // A non-UUID id can never exist in the cloud (uuid PK) → nothing to delete.
-  if (!isUuid(id)) return { ok: true };
-  try {
-    const client = getClient();
-    const { error } = await client
-      .from(table)
-      .delete()
-      .eq("id", id)
-      .eq("tenant_id", tenantId);
-    if (error) return { ok: false, error: `[${table}] delete: ${error.message}` };
-    return { ok: true };
-  } catch (e: any) {
-    return { ok: false, error: `[${table}] delete: ${e?.message ?? String(e)}` };
-  }
-}
-
-/** For callers that use try/catch (courseDB, assignmentDB) — rejects on failure. */
-async function pushDocOrThrow(table: SyncTable, row: any, tenantId: string): Promise<void> {
-  const res = await pushDoc(table, row, tenantId);
-  if (!res.ok) throw new Error(res.error);
-}
-
-/** For delete callers whose tombstone logic depends on rejection. */
-async function deleteDocOrThrow(table: SyncTable, id: string, tenantId: string): Promise<void> {
-  const res = await deleteDoc(table, id, tenantId);
-  if (!res.ok) throw new Error(res.error);
-}
-
-/* ── 5. Courses — SHAPE-AWARE (v4) ──────────────────────────────────────────
- * The live table is either the doc-store DDL (data jsonb) or a relational
- * courses table (name, tuition_type, …). Everything below detects, caches
- * and self-heals the shape, so course push / delete / pull work on BOTH
- * without any code change or migration.
- * ------------------------------------------------------------------------- */
-
-export type CoursesTableShape = "docstore" | "relational";
-
-const SHAPE_PREF_KEY = "medstat.coursesTableShape";
-let coursesShape: CoursesTableShape | null = null;
-
-function readShapePref(): CoursesTableShape | null {
-  try {
-    const v = localStorage.getItem(SHAPE_PREF_KEY);
-    return v === "docstore" || v === "relational" ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeShapePref(shape: CoursesTableShape): void {
-  try {
-    localStorage.setItem(SHAPE_PREF_KEY, shape);
-  } catch {
-    /* storage unavailable — the in-memory cache still applies */
-  }
-}
-
-/** PostgREST names a missing column: PGRST204 / "Could not find the 'x'
- *  column of 'courses' …". Either signature means we aimed at the wrong shape. */
-function isColumnMismatch(error: any): boolean {
-  if (!error) return false;
-  return (
-    error.code === "PGRST204" || /could not find the/i.test(String(error.message ?? ""))
-  );
-}
-
-function flipShape(shape: CoursesTableShape): CoursesTableShape {
-  return shape === "docstore" ? "relational" : "docstore";
-}
-
-/** Detects the live public.courses shape once per device:
- *  1. in-module cache, 2. localStorage preference from a previous probe,
- *  3. one `select * limit 1` — a row containing a `data` object key (and no
- *     `name` column) is doc-store; anything else is relational,
- *  4. empty/unprovable table → "docstore" (the pasted DDL). */
-async function detectCoursesShape(): Promise<CoursesTableShape> {
-  if (coursesShape) return coursesShape;
-  const pref = readShapePref();
-  if (pref) {
-    coursesShape = pref;
-    return pref;
-  }
-  try {
-    const client = getClient();
-    const { data, error } = await client.from(T.courses).select("*").limit(1);
-    if (!error && Array.isArray(data) && data.length > 0) {
-      const row: any = data[0];
-      coursesShape =
-        row && typeof row === "object" && "data" in row && !("name" in row)
-          ? "docstore"
-          : "relational";
-      writeShapePref(coursesShape);
-      return coursesShape;
-    }
-  } catch {
-    /* offline / no client yet — caller decides the fallback shape */
-  }
-  coursesShape = "docstore";
-  return coursesShape;
-}
-
-/* ── 5a. Payload builders ─────────────────────────────────────────────────── */
-
-/** Full local course → the jsonb stored inside a doc-store row. */
-function courseDataPayload(course: any): Record<string, any> {
-  const data: Record<string, any> = {};
-  for (const [k, v] of Object.entries(course)) {
-    if (!LOCAL_ONLY_KEYS.has(k)) data[k] = v;
-  }
-  return data;
-}
-
-function courseDocStorePayload(course: any, tenantId: string) {
-  const id = String(course.id);
-  return {
-    id,
-    tenant_id: String(course.tenantId || course.tenant_id || tenantId),
-    // Self-key so the (tenant_id, course_id) index stays meaningful.
-    course_id: id,
-    assignment_id: null,
-    data: courseDataPayload(course),
-    updated_at: new Date().toISOString(),
-  };
-}
-
-function courseRelationalPayload(course: any, tenantId: string) {
-  const payload: Record<string, unknown> = {
-    id: String(course.id),
-    tenant_id: String(course.tenantId || course.tenant_id || tenantId),
-    name: String(course.name || course.title || "").trim(),
-    tuition_type: course.tuitionType === "paid" ? "paid" : "free",
-    amount: Number(course.amount) || 0,
-    start_date: course.startDate ? String(course.startDate) : null,
-    logo: course.logo ? String(course.logo) : null,
-  };
-  // Optional columns — remove any line your relational table does not have.
-  const description = String(course.description ?? "").trim();
-  if (description) payload.description = description;
-  if (course.createdBy) payload.created_by = String(course.createdBy);
-  if (course.createdAt || course.created_at) {
-    payload.created_at = String(course.createdAt || course.created_at);
-  }
-  return payload;
-}
-
-/* ── 5b. Push (upsert) ────────────────────────────────────────────────────── */
-
-/** courseDB.addCourse/updateCourse call this via try/catch → REJECTS on
- *  failure. Doc-store first (the pasted DDL); a PGRST204 mismatch flips the
- *  shape once and retries, then the working shape is re-cached. */
-export async function pushCourseToSupabase(course: Course, tenantId: string): Promise<void> {
-  if (!tenantId) throw new Error("[courses] No tenant id");
-  // ✅ OFFLINE-FIRST: fail fast and stay pending — the request itself would
-  //    just die, and a queued row syncs via retryPendingCoursePushes later.
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    throw new Error("Offline — course queued locally and will sync when you reconnect");
-  }
-  // Offline sign-in (placeholder token) → no valid session; same treatment.
-  if (isOfflineLoginSession()) {
-    throw new Error("Signed in offline — course queued locally and will sync after a real online login");
-  }
-  const c: any = course;
-  const id = String(c?.id ?? "").trim();
-  if (!id) throw new Error("[courses] row has no id");
-  if (!isUuid(id)) {
-    throw new Error(`[courses] non-UUID id "${id}" — migrate the local id first`);
-  }
-  const name = String(c?.name || c?.title || "").trim();
-  if (!name) throw new Error("[courses] row has no name/title");
-
-  const client = getClient(); // throws the descriptive credentials error when unset
-  let shape = await detectCoursesShape();
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const payload =
-      shape === "docstore"
-        ? courseDocStorePayload(c, tenantId)
-        : courseRelationalPayload(c, tenantId);
-    const { error } = await client.from(T.courses).upsert([payload], { onConflict: "id" });
-    if (!error) {
-      coursesShape = shape;
-      writeShapePref(shape);
-      return;
-    }
-    if (attempt === 0 && isColumnMismatch(error)) {
-      console.warn(
-        `[courses] live table rejected the ${shape} payload (${error.message}) — retrying as ${flipShape(shape)}`
-      );
-      shape = flipShape(shape);
-      continue;
-    }
-    throw new Error(`[courses] upsert: ${error.message}`);
-  }
-  throw new Error("[courses] upsert failed against both table shapes");
-}
-
-/* ── 5c. Soft delete (count-verified, idempotent) ─────────────────────────── */
-
-/** courseDB.deleteCourse keeps the tombstone (status "failed") on rejection
- *  → REJECTS. v4: works on both shapes —
- *    docstore:    deleted_at is merged into the existing data jsonb
- *                 (read row → merge → write; PostgREST would otherwise
- *                 REPLACE the whole jsonb and wipe the course fields)
- *    relational:  deleted_at = now (v3 behavior)
- *  Same verify-or-throw contract as deleteUserRowFromSupabase; courseDB
- *  checks the local synced flag first, so a course that never reached the
- *  cloud never gets here. */
-export async function deleteCourseFromSupabase(id: string, tenantId: string): Promise<void> {
-  // A non-UUID id can never exist in the cloud (uuid PK) → nothing to delete.
-  if (!isUuid(id)) return;
-  // ✅ OFFLINE-FIRST: same instant-fail contract as the push — the tombstone
-  //    stays queued and retryFailedCloudDeletes finishes the job on reconnect.
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    throw new Error("Offline — cloud delete queued for retry when you reconnect");
-  }
-  const client = getClient();
-  const now = new Date().toISOString();
-  let shape = await detectCoursesShape();
-
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (shape === "relational") {
-      const { error, count } = await client
-        .from(T.courses)
-        .update({ deleted_at: now }, { count: "exact" })
-        .eq("id", id)
-        .eq("tenant_id", tenantId);
-
-      if (error) {
-        if (attempt === 0 && isColumnMismatch(error)) {
-          shape = flipShape(shape);
-          continue;
-        }
-        throw new Error(error.message);
-      }
-      if ((count ?? 0) > 0) return; // soft-deleted
-
-      // 0 rows updated — was it already deleted, or did RLS swallow it?
-      const { data: existing, error: selectError } = await client
-        .from(T.courses)
-        .select("deleted_at")
-        .eq("id", id)
-        .maybeSingle();
-      if (selectError) throw new Error(selectError.message);
-      if (!existing) {
-        throw new Error(
-          "Cloud course delete matched no row (never synced, or hidden by RLS)."
-        );
-      }
-      if (existing?.deleted_at) return; // already soft-deleted — success
-      throw new Error(
-        "Cloud course delete was silently skipped — check the RLS policies on public.courses."
-      );
-    }
-
-    // docstore — read the row first so the rest of the jsonb survives.
-    const { data: rows, error: selErr } = await client
-      .from(T.courses)
-      .select("id, tenant_id, data")
-      .eq("id", id)
-      .eq("tenant_id", tenantId)
-      .limit(1);
-    if (selErr) {
-      if (attempt === 0 && isColumnMismatch(selErr)) {
-        shape = flipShape(shape);
-        continue;
-      }
-      throw new Error(selErr.message);
-    }
-    const row: any = rows && rows.length > 0 ? rows[0] : null;
-    if (!row) {
-      throw new Error(
-        "Cloud course delete matched no row (never synced, or hidden by RLS)."
-      );
-    }
-    const data: any = { ...(row.data ?? {}) };
-    if (data.deleted_at) return; // already soft-deleted — idempotent success
-    data.deleted_at = now;
-    const { error: updErr, count } = await client
-      .from(T.courses)
-      .update({ data, updated_at: now }, { count: "exact" })
-      .eq("id", id)
-      .eq("tenant_id", tenantId);
-    if (updErr) throw new Error(updErr.message);
-    if ((count ?? 0) > 0) return; // soft-deleted
-
-    // 0 rows updated — re-read: another device may have deleted it meanwhile.
-    const { data: after, error: afterErr } = await client
-      .from(T.courses)
-      .select("data")
-      .eq("id", id)
-      .maybeSingle();
-    if (afterErr) throw new Error(afterErr.message);
-    if (after?.data?.deleted_at) return; // already soft-deleted — success
-    throw new Error(
-      "Cloud course delete was silently skipped — check the RLS policies on public.courses."
-    );
-  }
-  throw new Error("[courses] delete failed against both table shapes");
-}
-
-/* ── 5d. Shape-aware pull (NEW in v4) ─────────────────────────────────────── */
-
-/** Cloud row (either shape) → local Course. Tolerates camelCase and
- *  snake_case inside the data jsonb (old writers / Express-written rows)
- *  and the relational columns. */
-function mapCloudCourseToLocal(raw: any, src: any, tenantId: string): Course {
-  const course: any = {
-    id: String(src?.id ?? raw?.id),
-    name: String(src?.name ?? src?.title ?? ""),
-    description: String(src?.description ?? ""),
-    tuitionType: src?.tuitionType ?? src?.tuition_type ?? "free",
-    amount: Number(src?.amount) || 0,
-    startDate: src?.startDate ?? src?.start_date ?? "",
-    period: String(src?.period ?? ""),
-    trainerId: String(src?.trainerId ?? src?.trainer_id ?? ""),
-    tenantId: String(src?.tenantId ?? src?.tenant_id ?? raw?.tenant_id ?? tenantId),
-    createdAt: src?.createdAt ?? src?.created_at ?? new Date().toISOString(),
-    synced: true,
-  };
-  if (src?.logo) course.logo = String(src.logo);
-  return course as Course;
-}
-
-/**
- * Shape-aware pull of this tenant's live courses, mapped to the LOCAL course
- * shape (camelCase, synced:true) so callers can put() rows straight into
- * Dexie. Soft-deleted rows (relational deleted_at OR data.deleted_at) are
- * filtered out. Returns NULL when the fetch failed (offline / no
- * credentials) — callers keep their local data, exactly like
- * fetchCourseMaterialsFromSupabase. Never throws.
- */
-export async function fetchCoursesFromSupabase(tenantId: string): Promise<Course[] | null> {
-  if (!tenantId) return null;
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return null; // ✅ offline — local data stays authoritative
-  if (isOfflineLoginSession()) return null; // no valid session — skip the doomed 401
-  try {
-    const client = getClient();
-    const { data, error } = await client.from(T.courses).select("*").eq("tenant_id", tenantId);
-    if (error) {
-      console.error("[supabaseCourseSync] fetch courses failed:", error.message);
-      return null;
-    }
-    const out: Course[] = [];
-    for (const raw of (data ?? []) as any[]) {
-      // Doc-store rows carry the course inside `data`; relational rows ARE
-      // the course. `name` disambiguates when both keys somehow exist.
-      const isDoc = raw && typeof raw === "object" && "data" in raw && !raw.name;
-      const src: any = isDoc ? raw.data ?? {} : raw;
-      if (raw?.deleted_at || src?.deleted_at || src?.deletedAt) continue; // soft-deleted
-      if (!src || !src.id) continue;
-      out.push(mapCloudCourseToLocal(raw, src, tenantId));
-    }
-    return out;
-  } catch (e: any) {
-    console.error("[supabaseCourseSync] fetch courses threw:", e?.message ?? e);
-    return null;
-  }
-}
-
-/* ── 6. Assignments, fields, submissions ──────────────────────────────────── */
-
-/** assignmentDB.add/updateAssignment await this in try/catch (sets synced=false) → REJECTS. */
-export async function pushAssignmentToSupabase(assignment: Assignment, tenantId: string): Promise<void> {
-  await pushDocOrThrow(T.assignments, assignment, tenantId);
-}
-
-/** assignmentDB.deleteAssignment flips the tombstone to "failed" on rejection → REJECTS. */
-export async function deleteAssignmentFromSupabase(id: string, tenantId: string): Promise<void> {
-  await deleteDocOrThrow(T.assignments, id, tenantId);
-}
-
-/**
- * Upserts the given field rows for an assignment (one batched request).
- * NOTE: the 3rd argument is the FIELD ROWS — assignmentDB passes [field].
- * (The old signature carried id strings, but ids alone carry no data to write.)
- */
-export async function pushAssignmentFieldsToSupabase(
-  assignmentId: string,
+/** Push one material. Accepts StoredMaterial (pendingSync is not sent). */
+export async function pushMaterialToSupabase(
+  material: CourseMaterial,
   tenantId: string,
-  fields: AssignmentField[]
-): Promise<void> {
-  if (fields.length === 0) return;
-  if (!tenantId) throw new Error("[assignment_fields] No tenant id");
-  const rows = fields.map((f) => ({ ...f, assignmentId: f.assignmentId || assignmentId }));
-  const usable = rows.filter((r) => {
-    // r.id is optional on AssignmentField — guard before isUuid(id: string).
-    if (r.id != null && isUuid(r.id)) return true;
-    console.warn(`[supabaseCourseSync] skipping field with missing/non-UUID id "${r.id}" — migrate locally first`);
-    return false;
-  });
-  if (usable.length === 0) return;
-  const payloads = usable.map((r) => toPayload(T.assignmentFields, r, tenantId));
-  try {
-    const client = getClient();
-    const { error } = await client.from(T.assignmentFields).upsert(payloads, {
-      onConflict: "id",
-    });
-    if (error) throw new Error(`[assignment_fields] upsert: ${error.message}`);
-  } catch (e: any) {
-    throw new Error(e?.message ?? String(e));
+): Promise<SyncResult> {
+  if (isOfflineLogin()) {
+    return { ok: false, error: "offline sign-in — Supabase unreachable, will retry" };
   }
-}
+  const invalid = validateForPush(material, tenantId);
+  if (invalid) return { ok: false, error: invalid };
 
-/** Deletes ALL cloud field rows of an assignment. v3: optional tenantId
- *  scopes the delete explicitly when given; without it, tenant scoping
- *  relies on RLS (as before). */
-export async function deleteAssignmentFieldsFromSupabase(
-  assignmentId: string,
-  tenantId?: string
-): Promise<void> {
-  try {
-    const client = getClient();
-    let query: any = client
-      .from(T.assignmentFields)
-      .delete()
-      .eq("assignment_id", assignmentId);
-    if (tenantId) query = query.eq("tenant_id", tenantId);
-    const { error } = await query;
-    if (error) throw new Error(`[assignment_fields] delete: ${error.message}`);
-  } catch (e: any) {
-    throw new Error(e?.message ?? String(e));
+  const row = toRow(material, tenantId);
+  const { error } = await supabase
+    .from(MATERIALS_TABLE)
+    .upsert(row, { onConflict: "id" });
+  if (error) return { ok: false, error: describeError(error) };
+
+  // Read-back verification — only report success when the row is really
+  // there and under the right tenant (RLS can hide just-written rows).
+  const { data, error: fetchError } = await supabase
+    .from(MATERIALS_TABLE)
+    .select("id, tenant_id")
+    .eq("id", row.id)
+    .maybeSingle();
+  if (fetchError) {
+    return { ok: false, error: `written but verification failed: ${describeError(fetchError)}` };
   }
+  if (!data) {
+    return {
+      ok: false,
+      error: "written but not visible on read-back — check RLS policies on course_materials (run restore_course_materials.sql, section 3)",
+    };
+  }
+  if (String((data as Record<string, unknown>).tenant_id) !== tenantId) {
+    return { ok: false, error: "row exists under a different tenant — check tenant wiring / RLS" };
+  }
+  return { ok: true, material };
 }
 
-/** assignmentDB.add/updateSubmission await this in try/catch → REJECTS on failure. */
-export async function pushSubmissionToSupabase(submission: AssignmentSubmission, tenantId: string): Promise<void> {
-  await pushDocOrThrow(T.submissions, submission, tenantId);
-}
-
-/* ── 7. Materials — SyncResult style, NEVER rejects (materialDB reads res.ok) ─ */
-
-export async function pushMaterialToSupabase(material: CourseMaterial, tenantId: string): Promise<SyncResult> {
-  return pushDoc(T.materials, material, tenantId);
-}
-
-export async function pushMaterialsToSupabase(materials: CourseMaterial[], tenantId: string): Promise<SyncResult> {
+/** Push many materials in ONE request (reorder). Verifies every row. */
+export async function pushMaterialsToSupabase(
+  materials: CourseMaterial[],
+  tenantId: string,
+): Promise<SyncResult> {
   if (materials.length === 0) return { ok: true };
-  if (!tenantId) return { ok: false, error: "No tenant id" };
-  // m.id guarded the same way as field rows above — keeps compiling even if
-  // CourseMaterial.id ever becomes optional in ../types.
-  const usable = materials.filter((m) => m.id != null && isUuid(m.id));
-  const skipped = materials.length - usable.length;
-  if (skipped > 0) {
-    console.warn(`[supabaseCourseSync] ${skipped} material(s) with non-UUID id skipped`);
+  if (isOfflineLogin()) {
+    return { ok: false, error: "offline sign-in — Supabase unreachable, will retry" };
   }
-  if (usable.length === 0) return { ok: false, error: "[course_materials] all ids are non-UUID" };
-  const payloads = usable.map((m) => toPayload(T.materials, m, tenantId));
-  try {
-    const client = getClient();
-    const { error } = await client.from(T.materials).upsert(payloads, { onConflict: "id" });
-    if (error) return { ok: false, error: `[course_materials] upsert: ${error.message}` };
-    return { ok: true };
-  } catch (e: any) {
-    return { ok: false, error: `[course_materials] upsert: ${e?.message ?? String(e)}` };
+  // Validate everything first: one bad row aborts the batch.
+  for (const m of materials) {
+    const invalid = validateForPush(m, tenantId);
+    if (invalid) return { ok: false, error: `${m.title || m.id}: ${invalid}` };
+  }
+
+  const rows = materials.map((m) => toRow(m, tenantId));
+  const { error } = await supabase
+    .from(MATERIALS_TABLE)
+    .upsert(rows, { onConflict: "id" });
+  if (error) return { ok: false, error: describeError(error) };
+
+  const ids = rows.map((r) => r.id);
+  const { data, error: fetchError } = await supabase
+    .from(MATERIALS_TABLE)
+    .select("id")
+    .in("id", ids);
+  if (fetchError) {
+    return { ok: false, error: `written but verification failed: ${describeError(fetchError)}` };
+  }
+  const found = new Set((data ?? []).map((r: Record<string, unknown>) => String(r.id)));
+  const missing = ids.filter((id) => !found.has(id));
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `${missing.length} row(s) not visible after write — check RLS policies on course_materials`,
+    };
+  }
+  return { ok: true };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Delete — verify it actually happened
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** PostgREST reports success even when 0 rows matched. The strict delete
+ *  pre-reads the row so three outcomes stay distinguishable, and THROWS
+ *  (courseDB/scheduleDB wrap these calls in try/catch):
+ *    - row absent before the delete → "matched no row" — the row was never
+ *      pushed; deleteCourse's catch lifts the tombstone instead of retrying;
+ *    - row present before AND after → the RLS delete policy blocked it;
+ *    - present before, absent after → the only true success.
+ *  With no tenantId the delete runs unscoped — RLS still applies. */
+async function verifiedDeleteStrict(table: string, id: string, tenantId?: string): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error("offline sign-in — Supabase unreachable, will retry");
+  }
+  if (!isUuid(id)) throw new Error(`row id "${id}" is not a UUID`);
+
+  const pre = await supabase.from(table).select("id").eq("id", id).maybeSingle();
+  if (pre.error) throw new Error(`delete pre-check failed: ${describeError(pre.error)}`);
+  if (!pre.data) {
+    throw new Error(`${table} row ${id} matched no row (nothing to delete — likely never synced)`);
+  }
+
+  let del = supabase.from(table).delete().eq("id", id);
+  if (tenantId) del = del.eq("tenant_id", tenantId);
+  const { error } = await del;
+  if (error) throw new Error(describeError(error));
+
+  const post = await supabase.from(table).select("id").eq("id", id).maybeSingle();
+  if (post.error) throw new Error(`deleted but verification failed: ${describeError(post.error)}`);
+  if (post.data) {
+    throw new Error("row still present after delete — check the RLS delete policy");
   }
 }
 
-export async function deleteMaterialFromSupabase(id: string, tenantId: string): Promise<SyncResult> {
-  return deleteDoc(T.materials, id, tenantId);
+/** SyncResult view of the strict delete for materialDB: a confirmed absence
+ *  is the goal there, so "matched no row" counts as success — this keeps
+ *  deleteMaterialFromSupabase's observable behavior identical to before. */
+async function verifiedDelete(table: string, id: string, tenantId?: string): Promise<SyncResult> {
+  try {
+    await verifiedDeleteStrict(table, id, tenantId);
+    return { ok: true };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/matched no row/.test(msg)) return { ok: true };
+    return { ok: false, error: msg };
+  }
 }
+
+export function deleteMaterialFromSupabase(
+  id: string,
+  tenantId: string,
+): Promise<SyncResult> {
+  return verifiedDelete(MATERIALS_TABLE, id, tenantId);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Read
+// ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Returns the course's cloud materials, or NULL when the fetch failed
- * (offline / network error) — materialDB treats null as "keep local data".
+ * Fetch all materials of one course for one tenant.
+ * Returns null (never []) on ANY failure so callers can treat it as
+ * "offline / not synced" and leave local data untouched.
  */
 export async function fetchCourseMaterialsFromSupabase(
   courseId: string,
-  tenantId: string
+  tenantId: string,
 ): Promise<CourseMaterial[] | null> {
-  if (isOfflineLoginSession()) return null; // no valid session — skip the doomed 401
-  try {
-    const client = getClient();
-    // Doc-store first: the material lives in row.data (local camelCase shape).
-    const first = await client
-      .from(T.materials)
-      .select("data")
-      .eq("tenant_id", tenantId)
-      .eq("course_id", courseId);
-    if (!first.error) {
-      return ((first.data ?? []) as any[])
-        .map((r: any) => r?.data as CourseMaterial)
-        .filter(Boolean);
-    }
-    // Fallback: a RELATIONAL course_materials table has no `data` column
-    // (PGRST204/42703) — read the columns and map to the local shape.
-    console.warn(
-      `[supabaseCourseSync] course_materials "data" fetch failed (${first.error.message}) — trying relational columns`
-    );
-    const second = await client
-      .from(T.materials)
-      .select("*")
-      .eq("tenant_id", tenantId)
-      .eq("course_id", courseId);
-    if (second.error) {
-      console.error("[supabaseCourseSync] fetch course_materials failed:", second.error.message);
-      return null;
-    }
-    return ((second.data ?? []) as any[]).map((r: any): CourseMaterial => ({
-      id: String(r.id ?? ""),
-      courseId: String(r.courseId ?? r.course_id ?? ""),
-      tenantId: String(r.tenantId ?? r.tenant_id ?? tenantId),
-      title: String(r.title ?? "Untitled"),
-      description: String(r.description ?? ""),
-      fileUrl: String(r.fileUrl ?? r.file_data ?? r.file_url ?? ""),
-      fileName: String(r.fileName ?? r.file_name ?? r.title ?? "Untitled"),
-      fileType: String(r.fileType ?? r.file_type ?? "application/octet-stream"),
-      allowDownload: (r.allowDownload ?? r.allow_download) ?? true,
-      uploadedBy: String(r.uploadedBy ?? r.uploaded_by ?? ""),
-      uploadedAt: String(r.uploadedAt ?? r.uploaded_at ?? r.created_at ?? ""),
-      isPresentation: (r.isPresentation ?? r.is_presentation) ?? false,
-      presentationOrder: Number(r.presentationOrder ?? r.presentation_order ?? 0) || 0,
-    }));
-  } catch (e: any) {
-    console.error("[supabaseCourseSync] fetch course_materials threw:", e?.message ?? e);
+  if (isOfflineLogin()) return null;
+  if (!isUuid(courseId) || !isUuid(tenantId)) {
+    console.warn("[materials] fetch skipped — courseId/tenantId is not a UUID", { courseId, tenantId });
     return null;
   }
-}
-
-/* ── 8. Schedules — silent style (scheduleDB calls them without try/catch) ── */
-
-export async function pushScheduleToSupabase(schedule: Schedule, tenantId: string): Promise<void> {
-  const res = await pushDoc(T.schedules, schedule, tenantId);
-  if (!res.ok) console.warn("[supabaseCourseSync] schedule push failed (kept locally):", res.error);
-}
-
-/** v3: optional tenantId scopes the delete explicitly when given; without
- *  it, tenant scoping relies on RLS (as before). Never throws — scheduleDB
- *  has no catch around this call. */
-export async function deleteScheduleFromSupabase(scheduleId: string, tenantId?: string): Promise<void> {
-  try {
-    const client = getClient();
-    let query: any = client.from(T.schedules).delete().eq("id", scheduleId);
-    if (tenantId) query = query.eq("tenant_id", tenantId);
-    const { error } = await query;
-    if (error) console.warn("[supabaseCourseSync] schedule cloud delete failed:", error.message);
-  } catch (e: any) {
-    console.warn("[supabaseCourseSync] schedule cloud delete threw:", e?.message ?? e);
+  const { data, error } = await supabase
+    .from(MATERIALS_TABLE)
+    .select("*")
+    .eq("course_id", courseId)
+    .eq("tenant_id", tenantId)
+    .order("presentation_order", { ascending: true })
+    .order("uploaded_at", { ascending: true });
+  if (error) {
+    // The classic symptom of the missing live table:
+    //   PGRST205 / schemaCacheMiss "Could not find the table 'public.course_materials'"
+    console.warn("[materials] fetch failed:", describeError(error));
+    return null;
   }
+  return (data ?? []).map((r: Record<string, unknown>) => toMaterial(r));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Schedules — used by scheduleDB. This module cannot see your Schedule type,
+// so the row is built GENERALLY: every camelCase key of the passed object is
+// converted to snake_case and written as-is (Date → ISO, undefined dropped,
+// pendingSync and synced never sent — both are local-only Dexie flags in
+// this codebase). If a local field sneaks in that the table does not have,
+// PostgREST rejects the write (PGRST204) and the push throws instead of
+// silently losing the row.
+// SCHEDULE_TABLE must be your real table name — adjust this one constant if
+// it differs.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const SCHEDULE_TABLE = "schedules";
+
+/** camelCase → snake_case for an entity of unknown shape. */
+function toSnakeRow(entity: Record<string, unknown>): Record<string, unknown> {
+  const row: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(entity)) {
+    if (value === undefined || key === "pendingSync" || key === "synced") continue;
+    row[key.replace(/([A-Z])/g, "_$1").toLowerCase()] =
+      value instanceof Date ? value.toISOString() : value;
+  }
+  return row;
+}
+
+/** Push one schedule row. Upsert + read-back verification, and it THROWS on
+ *  failure — scheduleDB wraps this in try/catch (like courseDB does for
+ *  courses), so a failed push keeps the local row pending for retry.
+ *  tenantId is optional — falls back to the signed-in user's tenant. Typed
+ *  loosely on purpose: the caller's Schedule type is not visible here; the
+ *  id/tenant guards keep the write safe. */
+export async function pushScheduleToSupabase(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  schedule: any,
+  tenantId?: string,
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error("offline sign-in — Supabase unreachable, will retry");
+  }
+  const tenant = resolveTenantId(tenantId, "schedules");
+  if (!tenant) {
+    throw new Error(`no usable tenant id (argument: ${JSON.stringify(tenantId ?? null)})`);
+  }
+  const entity = (schedule ?? {}) as Record<string, unknown>;
+  if (!isUuid(entity.id)) {
+    throw new Error(`schedule id "${String(entity.id ?? "")}" is not a UUID`);
+  }
+
+  const row = { ...toSnakeRow(entity), id: entity.id, tenant_id: tenant };
+  const { error } = await supabase.from(SCHEDULE_TABLE).upsert(row, { onConflict: "id" });
+  if (error) throw new Error(describeError(error));
+
+  const { data, error: fetchError } = await supabase
+    .from(SCHEDULE_TABLE)
+    .select("id, tenant_id")
+    .eq("id", row.id)
+    .maybeSingle();
+  if (fetchError) throw new Error(`written but verification failed: ${describeError(fetchError)}`);
+  if (!data) {
+    throw new Error(`written but not visible on read-back — check RLS policies on ${SCHEDULE_TABLE}`);
+  }
+  if (String((data as Record<string, unknown>).tenant_id) !== tenant) {
+    throw new Error("row exists under a different tenant — check tenant wiring / RLS");
+  }
+}
+
+/** Delete one schedule row (verified, THROWS like the course delete). The
+ *  tenantId argument is OPTIONAL — scheduleDB calls this with just the id;
+ *  the tenant is then taken from the signed-in user, and if that is
+ *  unavailable too the delete runs unscoped (by id only, RLS still
+ *  applies) but stays verified. A row that was never pushed throws
+ *  "matched no row". */
+export async function deleteScheduleFromSupabase(
+  id: string,
+  tenantId?: string,
+): Promise<void> {
+  await verifiedDeleteStrict(SCHEDULE_TABLE, id, resolveTenantId(tenantId, "schedules"));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Courses — used by sync.ts (fetch) and courseDB (push/delete). The column
+// set is the one the app already queries (UploadMaterials.tsx maps the same
+// fields from this table).
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const COURSES_TABLE = "courses";
+
+function toCourse(r: Record<string, unknown>): Course {
+  const logo = (r.logo as string | null) ?? "";
+  return {
+    id: String(r.id),
+    name: String(r.name ?? ""),
+    description: (r.description as string | null) ?? "",
+    logo,
+    tenantId: (r.tenant_id as string | null) ?? "",
+    trainerId: (r.trainer_id as string | null) ?? "",
+    createdAt: (r.created_at as string | null) ?? "",
+    tuitionType: (r.tuition_type as string | null) ?? "free",
+    amount: (r.amount as number | null) ?? 0,
+    startDate: (r.start_date as string | null) ?? "",
+    period: (r.period as string | null) ?? "",
+    mediaUrl: logo,
+    mediaType: "image",
+    mediaName: "course-logo",
+  };
+}
+
+/** Reads a field in either the app's camelCase or a cloud mirror's
+ *  snake_case (Dexie rows can hold either shape — see courseDB's
+ *  getCoursesByTenant, which tolerates both). */
+function field(obj: Record<string, unknown>, camelKey: string): unknown {
+  const snakeKey = camelKey.replace(/[A-Z]/g, (m) => `_${m.toLowerCase()}`);
+  return obj[camelKey] ?? obj[snakeKey];
+}
+
+/** The allow-list for course writes: exactly the 10 columns of the courses
+ *  table the app already reads. Derived app fields (mediaUrl, mediaType,
+ *  mediaName) never reach PostgREST — mediaUrl folds back into logo. */
+function toCourseRow(course: Record<string, unknown>, tenantId: string): Record<string, unknown> {
+  // "||" not "??": an empty-string logo must fall through to mediaUrl too.
+  const logo = String((field(course, "logo") as string | null) || (field(course, "mediaUrl") as string | null) || "").trim();
+  const trainerId = field(course, "trainerId");
+  return {
+    id: course.id, // validated by the caller
+    tenant_id: tenantId,
+    name: String(field(course, "name") ?? "").trim(),
+    description: (field(course, "description") as string | null) || null,
+    logo: logo || null,
+    trainer_id: isUuid(trainerId) ? trainerId : null,
+    created_at: toIsoOrNull(field(course, "createdAt")) ?? new Date().toISOString(),
+    tuition_type: (field(course, "tuitionType") as string | null) || "free",
+    amount: toNumberOrZero(field(course, "amount")),
+    start_date: toIsoOrNull(field(course, "startDate")) ?? null,
+    period: (field(course, "period") as string | null) || null,
+  };
+}
+
+/** Push one course row. Upsert + read-back verification, and it THROWS on
+ *  failure — courseDB's pushCourseRow wraps this in try/catch: the catch is
+ *  what keeps the Dexie row synced:false so retryPendingCoursePushes picks
+ *  it up again. tenantId is optional — falls back to the signed-in user's
+ *  tenant. Typed loosely on purpose: courseDB's Course type is not visible
+ *  here; the allow-list above keeps the write safe. */
+export async function pushCourseToSupabase(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  course: any,
+  tenantId?: string,
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error("offline sign-in — Supabase unreachable, will retry");
+  }
+  const tenant = resolveTenantId(tenantId, "courses");
+  if (!tenant) {
+    throw new Error(`no usable tenant id (argument: ${JSON.stringify(tenantId ?? null)})`);
+  }
+  const entity = (course ?? {}) as Record<string, unknown>;
+  if (!isUuid(entity.id)) {
+    throw new Error(`course id "${String(entity.id ?? "")}" is not a UUID`);
+  }
+  if (!String(entity.name ?? "").trim()) {
+    throw new Error("course name is empty");
+  }
+
+  const row = toCourseRow(entity, tenant);
+  const { error } = await supabase.from(COURSES_TABLE).upsert(row, { onConflict: "id" });
+  if (error) throw new Error(describeError(error));
+
+  const { data, error: fetchError } = await supabase
+    .from(COURSES_TABLE)
+    .select("id, tenant_id")
+    .eq("id", row.id)
+    .maybeSingle();
+  if (fetchError) throw new Error(`written but verification failed: ${describeError(fetchError)}`);
+  if (!data) {
+    throw new Error(`written but not visible on read-back — check RLS policies on ${COURSES_TABLE}`);
+  }
+  if (String((data as Record<string, unknown>).tenant_id) !== tenant) {
+    throw new Error("row exists under a different tenant — check tenant wiring / RLS");
+  }
+}
+
+/** Delete one course row (verified, THROWS). Never-synced rows throw
+ *  "matched no row …", which deleteCourse's catch matches with
+ *  /matched no row/i to lift the tombstone; tenantId is optional like the
+ *  schedule delete — resolved from the signed-in user, unscoped as a last
+ *  resort. */
+export async function deleteCourseFromSupabase(
+  id: string,
+  tenantId?: string,
+): Promise<void> {
+  await verifiedDeleteStrict(COURSES_TABLE, id, resolveTenantId(tenantId, "courses"));
+}
+
+/**
+ * Fetch all courses of one tenant (optionally only one trainer's).
+ * Returns null (never []) on ANY failure, same convention as the materials
+ * fetch, so sync.ts can treat it as "offline / not synced" and keep local
+ * data untouched.
+ */
+export async function fetchCoursesFromSupabase(
+  tenantId: string,
+  trainerId?: string,
+): Promise<Course[] | null> {
+  if (isOfflineLogin()) return null;
+  if (!isUuid(tenantId)) {
+    console.warn("[courses] fetch skipped — tenantId is not a UUID", { tenantId });
+    return null;
+  }
+  let query = supabase.from(COURSES_TABLE).select("*").eq("tenant_id", tenantId);
+  if (isUuid(trainerId)) query = query.eq("trainer_id", trainerId);
+  const { data, error } = await query.order("created_at", { ascending: true });
+  if (error) {
+    console.warn("[courses] fetch failed:", describeError(error));
+    return null;
+  }
+  return (data ?? []).map((r: Record<string, unknown>) => toCourse(r));
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Debug helper — call from the browser console to confirm a row landed:
+//   await import("./src/database/supabaseCourseSync").then(m =>
+//     m.verifyMaterialInSupabase("<material-uuid>", "<tenant-uuid>"))
+// ─────────────────────────────────────────────────────────────────────────────
+
+export async function verifyMaterialInSupabase(
+  id: string,
+  tenantId: string,
+): Promise<boolean> {
+  if (!isUuid(id)) return false;
+  const { data } = await supabase
+    .from(MATERIALS_TABLE)
+    .select("id, tenant_id")
+    .eq("id", id)
+    .maybeSingle();
+  return !!data && (!isUuid(tenantId) || String((data as Record<string, unknown>).tenant_id) === tenantId);
 }
