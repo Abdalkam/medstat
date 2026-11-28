@@ -16,6 +16,16 @@
 import { db } from "./db";
 import type { User } from "../types";
 import { compareSync } from "bcryptjs";
+import {
+  deleteUserRowFromSupabase,
+  pushUserRowToSupabase,
+} from "./supabaseUserSync";
+import {
+  getDeletedIds,
+  markDeleted,
+  unmarkDeleted,
+  isDeleted,
+} from "./deletedIdsTracker";
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -1063,5 +1073,195 @@ export async function getRecentlyPushedUserIds(): Promise<string[]> {
       .map((entry) => entry.id);
   } catch {
     return [];
+  }
+}
+
+
+/* -------------------------------------------------------------------------- */
+/* Trainer operations — trainers share the same `db.users` table             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Trainer accounts are ordinary rows in `db.users` with role="trainer".
+ * These functions live here so account CRUD and authentication share one
+ * database module. They do not create or access a separate trainer table.
+ */
+
+function getActiveTenantId(): string {
+  try {
+    const current = JSON.parse(localStorage.getItem("currentUser") || "{}");
+    return String(
+      current?.tenantId ||
+      current?.tenant_id ||
+      localStorage.getItem("activeTenantId") ||
+      ""
+    );
+  } catch {
+    return localStorage.getItem("activeTenantId") || "";
+  }
+}
+
+function trainerTenantMatches(row: any, tenantId?: string): boolean {
+  if (!tenantId) return true;
+  return row?.tenantId === tenantId || row?.tenant_id === tenantId;
+}
+
+function trainerTenantOf(row: any): string {
+  return String(row?.tenantId || row?.tenant_id || getActiveTenantId());
+}
+
+/** Get trainers from the shared users table, scoped to an institution. */
+export async function getTrainers(tenantId?: string): Promise<User[]> {
+  let deletedIds = new Set<string>();
+  try {
+    deletedIds = new Set(await getDeletedIds("user"));
+  } catch {
+    // If the tombstone tracker is unavailable, return the non-deleted rows.
+  }
+
+  const all = await db.users
+    .filter((user: any) => user.role === "trainer")
+    .toArray();
+
+  return all.filter(
+    (user: any) =>
+      !deletedIds.has(String(user.id)) &&
+      trainerTenantMatches(user, tenantId)
+  ) as User[];
+}
+
+/** Get one trainer by ID from the shared users table. */
+export async function getTrainer(id: string): Promise<User | undefined> {
+  return (await db.users.get(id)) as User | undefined;
+}
+
+/** Create a trainer locally, then attempt the cloud push. */
+export async function addTrainer(trainer: User): Promise<void> {
+  const tenantId = trainerTenantOf(trainer);
+  const username = String(trainer.username || "").trim().toLowerCase();
+
+  if (username) {
+    const clash = await db.users
+      .filter(
+        (row: any) =>
+          row.id !== trainer.id &&
+          String(row.username || "").trim().toLowerCase() === username &&
+          trainerTenantMatches(row, tenantId)
+      )
+      .first();
+
+    if (clash) {
+      throw new Error(
+        "A user with this username already exists in this institution (names that differ only by capitalization are not allowed)."
+      );
+    }
+  }
+
+  if (await isDeleted("user", trainer.id)) {
+    await unmarkDeleted("user", trainer.id);
+  }
+
+  // Keep the row locally even if the cloud is temporarily unavailable.
+  await db.users.put({ ...trainer, synced: false } as User);
+
+  if (!tenantId) return;
+
+  try {
+    await pushUserRowToSupabase(trainer, tenantId);
+    await db.users.update(trainer.id, {
+      synced: true,
+      syncedAt: new Date().toISOString(),
+    } as any);
+    noteUserPushed(trainer.id);
+  } catch (error: any) {
+    console.warn(
+      "Supabase trainer push failed (kept locally as pending):",
+      error?.message || error
+    );
+  }
+}
+
+/** Update a trainer locally, then attempt the cloud push. */
+export async function updateTrainer(trainer: User): Promise<void> {
+  if (await isDeleted("user", trainer.id)) {
+    console.warn(`Cannot update trainer ${trainer.id}: the row is tombstoned.`);
+    return;
+  }
+
+  const tenantId = trainerTenantOf(trainer);
+  const username = String(trainer.username || "").trim().toLowerCase();
+
+  if (username) {
+    const clash = await db.users
+      .filter(
+        (row: any) =>
+          row.id !== trainer.id &&
+          String(row.username || "").trim().toLowerCase() === username &&
+          trainerTenantMatches(row, tenantId)
+      )
+      .first();
+
+    if (clash) {
+      throw new Error(
+        "That username is already taken by another user in this institution."
+      );
+    }
+  }
+
+  await db.users.put({ ...trainer, synced: false } as User);
+
+  if (!tenantId) return;
+
+  try {
+    await pushUserRowToSupabase(trainer, tenantId);
+    await db.users.update(trainer.id, {
+      synced: true,
+      syncedAt: new Date().toISOString(),
+    } as any);
+    noteUserPushed(trainer.id);
+  } catch (error: any) {
+    console.warn(
+      "Supabase trainer update failed (kept locally as pending):",
+      error?.message || error
+    );
+  }
+}
+
+/**
+ * Delete a trainer locally and in Supabase. The tombstone is written first
+ * to prevent a later sync pull from resurrecting the row.
+ */
+export async function deleteTrainer(id: string): Promise<void> {
+  if (!id) throw new Error("Trainer ID is required.");
+
+  const tenantId = getActiveTenantId();
+  const local: any = await db.users.get(id).catch(() => null);
+  const everSynced = !local || local.synced !== false;
+
+  await markDeleted("user", id, tenantId, "pending");
+
+  // Best-effort local cascade; some tables may not exist in older DB versions.
+  try { await db.enrollments.where("userId").equals(id).delete(); } catch { /* optional table */ }
+  try { await db.assignmentSubmissions.where("userId").equals(id).delete(); } catch { /* optional table */ }
+  try { await db.chatMessages.where("userId").equals(id).delete(); } catch { /* optional table */ }
+  try { await db.schedules.where("trainerId").equals(id).delete(); } catch { /* optional table */ }
+
+  await db.users.delete(id);
+
+  if (tenantId && everSynced) {
+    try {
+      await deleteUserRowFromSupabase(id, tenantId);
+      await unmarkDeleted("user", id);
+      console.log(`Trainer ${id} deleted locally and from Supabase.`);
+    } catch (error: any) {
+      const message = error?.message || "Unknown error";
+      await markDeleted("user", id, tenantId, "failed", message);
+      throw new Error(
+        `Trainer deleted locally, but the cloud delete failed: ${message}. The cloud delete will be retried automatically.`
+      );
+    }
+  } else {
+    await unmarkDeleted("user", id);
+    console.log(`Trainer ${id} deleted locally; no cloud row required deletion.`);
   }
 }
