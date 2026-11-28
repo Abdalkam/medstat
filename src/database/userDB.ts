@@ -1,17 +1,4 @@
-// src/database/userDB.ts
-//
-// Clean architecture:
-// - Login: Supabase `verify_login` SECURITY DEFINER RPC (RLS-proof, bcrypt via
-//   pgcrypto). Dexie local cache is an offline fallback only.
-// - Tenant resolution: Supabase `resolve_tenant` RPC.
-// - New institution registration: NOT here. RegisterAdmin calls
-//   authApi.registerTenant, which hits the Supabase `register_tenant` RPC
-//   (OTP JWT verified server-side). Render's only job is SMS send/verify.
-// - User creation by an admin: local Dexie write (pending), pushed to Supabase
-//   by the sync engine. Render is never involved in user creation.
-//
-// NO RENDER BACKEND — Supabase RPC + Dexie only.
-
+// src/database/userDB.ts — v6: 
 
 import { db } from "./db";
 import type { User } from "../types";
@@ -1085,6 +1072,8 @@ export async function getRecentlyPushedUserIds(): Promise<string[]> {
  * Trainer accounts are ordinary rows in `db.users` with role="trainer".
  * These functions live here so account CRUD and authentication share one
  * database module. They do not create or access a separate trainer table.
+ * Ported 1:1 from trainerDB.ts v5; trainerDB.ts re-exports them for backward
+ * compatibility until its importers are migrated.
  */
 
 function getActiveTenantId(): string {
@@ -1157,7 +1146,12 @@ export async function addTrainer(trainer: User): Promise<void> {
     }
   }
 
+  // Re-creating a previously deleted trainer is legitimate — lift the
+  // tombstone (v5 parity: warn so the resurrection is traceable in logs).
   if (await isDeleted("user", trainer.id)) {
+    console.warn(
+      `Trainer ${trainer.id} was tombstoned. Removing the tombstone to allow re-creation.`
+    );
     await unmarkDeleted("user", trainer.id);
   }
 
