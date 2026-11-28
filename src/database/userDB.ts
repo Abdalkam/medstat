@@ -1,8 +1,8 @@
-// src/database/userDB.ts — v6: 
+// src/database/userDB.ts — v6: single home for ALL user-row CRUD.
 
 import { db } from "./db";
 import type { User } from "../types";
-import { compareSync } from "bcryptjs";
+import { compareSync, genSaltSync, hashSync } from "bcryptjs";
 import {
   deleteUserRowFromSupabase,
   pushUserRowToSupabase,
@@ -1124,6 +1124,55 @@ export async function getTrainer(id: string): Promise<User | undefined> {
   return (await db.users.get(id)) as User | undefined;
 }
 
+/**
+ * Password normalizer for the trainer CRUD.
+ *
+ * verify_login checks the Supabase password column with pgcrypto's
+ * crypt(), which verifies the $2a$ bcrypt variant (what gen_salt('bf')
+ * produces). The column must therefore hold a $2a$ bcrypt hash — never
+ * plaintext, and never a $2b$/$2y$-prefixed bcryptjs hash (pgcrypto
+ * cannot verify those; that mismatch is why trainers created through
+ * this push path could not log in while admins/trainees — whose rows
+ * are hashed by the sync engine — could). See fix_trainer_passwords.sql
+ * for the server-side repair of the rows already stored.
+ *
+ *   plaintext        → hashed with bcryptjs (10 rounds), prefix $2a$
+ *   $2b$ / $2y$ hash → prefix rewritten to $2a$ (byte-identical output for
+ *                      passwords up to bcrypt's 72-byte limit; the
+ *                      variants differ only on a legacy edge case)
+ *   $2a$ hash        → untouched (idempotent)
+ *   empty            → "" (row has no password yet — set one in the UI)
+ *
+ * Dexie stores the same normalized hash, so the offline fallback
+ * (verifyPassword → compareSync) keeps working: bcryptjs verifies $2a$.
+ *
+ * Assumption: pushUserRowToSupabase passes values that already look like
+ * bcrypt hashes ($2…$) through unchanged instead of hashing them again —
+ * that is what the addUser header means by "handles password hashing
+ * correctly". If it re-hashes, rows would be double-hashed; the DIAGNOSE
+ * block in fix_trainer_passwords.sql surfaces that (all trainer rows look
+ * like proper $2a$ yet login still fails).
+ */
+function normalizeTrainerPassword(raw: unknown): string {
+  const value = String(raw ?? "");
+  if (!value) return "";
+
+  // Already a bcrypt hash → force the one prefix pgcrypto verifies.
+  if (/^\$2[abxy]\$/.test(value)) {
+    if (/^\$2[by]\$/.test(value)) return "$2a$" + value.slice(4);
+    return value; // $2a$ (good) or legacy $2x$ (left untouched)
+  }
+
+  // Plaintext from the create/edit form → hash now, force $2a$.
+  try {
+    return hashSync(value, genSaltSync(10)).replace(/^\$2[abxy]\$/, "$2a$");
+  } catch {
+    // bcryptjs failed — store as-is; fix_trainer_passwords.sql's REPAIR B
+    // converts plaintext trainer rows server-side with crypt().
+    return value;
+  }
+}
+
 /** Create a trainer locally, then attempt the cloud push. */
 export async function addTrainer(trainer: User): Promise<void> {
   const tenantId = trainerTenantOf(trainer);
@@ -1156,12 +1205,19 @@ export async function addTrainer(trainer: User): Promise<void> {
   }
 
   // Keep the row locally even if the cloud is temporarily unavailable.
-  await db.users.put({ ...trainer, synced: false } as User);
+  // The password is normalized BEFORE both writes — Dexie and the cloud
+  // push must never receive plaintext (see normalizeTrainerPassword).
+  const row: any = {
+    ...trainer,
+    password: normalizeTrainerPassword((trainer as any)?.password),
+    synced: false,
+  };
+  await db.users.put(row as User);
 
   if (!tenantId) return;
 
   try {
-    await pushUserRowToSupabase(trainer, tenantId);
+    await pushUserRowToSupabase(row, tenantId);
     await db.users.update(trainer.id, {
       synced: true,
       syncedAt: new Date().toISOString(),
@@ -1202,12 +1258,23 @@ export async function updateTrainer(trainer: User): Promise<void> {
     }
   }
 
-  await db.users.put({ ...trainer, synced: false } as User);
+  // Merge with the stored row first: a profile edit that does not touch
+  // the password field must not blank it. A typed password is normalized
+  // before both writes (see normalizeTrainerPassword).
+  const existing: any = await db.users.get(trainer.id).catch(() => null);
+  const row: any = { ...(existing || {}), ...trainer, synced: false };
+  const incoming = (trainer as any)?.password;
+  if (incoming && String(incoming).trim() !== "") {
+    row.password = normalizeTrainerPassword(incoming);
+  } else if (existing?.password != null) {
+    row.password = existing.password; // no password typed — keep the current one
+  }
+  await db.users.put(row as User);
 
   if (!tenantId) return;
 
   try {
-    await pushUserRowToSupabase(trainer, tenantId);
+    await pushUserRowToSupabase(row, tenantId);
     await db.users.update(trainer.id, {
       synced: true,
       syncedAt: new Date().toISOString(),
