@@ -1,65 +1,26 @@
-// src/database/enrollmentDB.ts — v4: single source of truth for course assignment
+
+// src/database/enrollmentDB.ts
+// v5 — normalized, tenant-aware, offline-first course assignments.
+// Dexie is the local source of truth. Authenticated Render API handles cloud writes.
 
 import { db } from "./db";
 import type { Enrollment } from "../types";
-import { supabase } from "../auth/supabase";
-import { markDeleted, unmarkDeleted, isDeleted, getDeletedIds } from "./deletedIdsTracker";
+import {
+  markDeleted,
+  unmarkDeleted,
+  isDeleted,
+  getDeletedIds,
+} from "./deletedIdsTracker";
 
-// v3: honor VITE_API_URL like userDB.ts does — one source of truth for the
-// backend host per environment instead of a hardcoded Render URL.
 const API_BASE_URL = (
   import.meta.env.VITE_API_URL ||
   (import.meta.env.PROD ? "https://medstat-3rxl.onrender.com" : "")
 ).replace(/\/+$/, "");
+
 const PENDING_DELETES_KEY = "enrollmentPendingDeletes";
 const PENDING_DELETES_MAX = 500;
 
-/* ============================= small helpers ============================= */
-
-function getTenantId(): string {
-  try {
-    const user: any = JSON.parse(localStorage.getItem("currentUser") || "{}");
-    return user?.tenantId || user?.tenant_id || "";
-  } catch {
-    return "";
-  }
-}
-
-/** Tenant match that tolerates camelCase (local writes) and snake_case
- *  (rows mirrored straight from Supabase). Rows with NO tenant at all are
- *  treated as belonging to this tenant (legacy local rows). */
-function sameTenant(row: any, tenantId?: string): boolean {
-  if (!tenantId) return true;
-  return row?.tenantId === tenantId || row?.tenant_id === tenantId ||
-    (!row?.tenantId && !row?.tenant_id);
-}
-
-function makeId(): string {
-  try {
-    const c: any = typeof crypto !== "undefined" ? (crypto as any) : null;
-    if (c && typeof c.randomUUID === "function") return c.randomUUID();
-  } catch { /* ignore */ }
-  return `e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function authHeaders(): Record<string, string> {
-  const token = localStorage.getItem("authToken");
-  return {
-    "Content-Type": "application/json",
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  };
-}
-
-function roleOf(user: any): "trainer" | "trainee" {
-  return user?.role === "trainer" ? "trainer" : "trainee";
-}
-
-/* ================== pending cloud-removal log (retryable) ==================
- * A removal tombstones local rows, but the cloud delete can fail (offline,
- * RLS). The pull guard checks tombstoned ROW ids — a cloud-only row we have
- * never seen has an id we don't know. This log stores (userId, courseId)
- * pairs so removals stay hidden and retry until the cloud confirms.
- * ------------------------------------------------------------------------ */
+type EnrollmentRole = "trainer" | "trainee";
 
 interface PendingDelete {
   userId: string;
@@ -69,10 +30,114 @@ interface PendingDelete {
   ts: number;
 }
 
+interface RemovedPair {
+  userId: string;
+  courseId: string;
+  rowIds: string[];
+}
+
+interface CoreOutcome {
+  addedRows: any[];
+  removedPairs: RemovedPair[];
+  added: string[];
+  removed: string[];
+  skipped: string[];
+  errors: string[];
+}
+
+/* ============================= HELPERS ============================= */
+
+function getTenantId(): string {
+  try {
+    const user = JSON.parse(localStorage.getItem("currentUser") || "{}");
+    return user?.tenantId || user?.tenant_id || "";
+  } catch {
+    return "";
+  }
+}
+
+function sameTenant(row: any, tenantId?: string): boolean {
+  if (!tenantId) return true;
+
+  const rowTenant = row?.tenantId || row?.tenant_id;
+
+  // Preserve compatibility with legacy local rows that have no tenant field.
+  return !rowTenant || rowTenant === tenantId;
+}
+
+function normalizeEnrollment(row: any): any {
+  if (!row) return null;
+
+  return {
+    ...row,
+    id: row.id == null ? "" : String(row.id),
+    userId: row.userId || row.user_id || "",
+    courseId: row.courseId || row.course_id || "",
+    tenantId: row.tenantId || row.tenant_id || "",
+    role: row.role === "trainer" ? "trainer" : "trainee",
+    status: row.status || "active",
+    enrolledAt: row.enrolledAt || row.enrolled_at || row.createdAt || row.created_at || "",
+    createdAt: row.createdAt || row.created_at || row.enrolledAt || row.enrolled_at || "",
+    deletedAt: row.deletedAt || row.deleted_at || null,
+    synced: row.synced === true,
+  };
+}
+
+function makeId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // Use fallback below.
+  }
+
+  return `e-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function authHeaders(): Record<string, string> {
+  const token = localStorage.getItem("authToken");
+
+  return {
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+}
+
+function roleOf(user: any): EnrollmentRole {
+  return user?.role === "trainer" ? "trainer" : "trainee";
+}
+
+function uniqueStrings(values: any[]): string[] {
+  const result: string[] = [];
+
+  for (const value of values || []) {
+    if (typeof value === "string" && value.trim() && !result.includes(value)) {
+      result.push(value);
+    }
+  }
+
+  return result;
+}
+
+function getCourseId(course: any): string {
+  return String(course?.id || course?.course_id || course?.courseId || "");
+}
+
+/* ======================== PENDING REMOVALS ======================== */
+
 function loadPendingDeletes(): PendingDelete[] {
   try {
     const raw = JSON.parse(localStorage.getItem(PENDING_DELETES_KEY) || "[]");
-    return Array.isArray(raw) ? raw.filter((d: any) => d && d.userId && d.courseId) : [];
+
+    if (!Array.isArray(raw)) return [];
+
+    return raw.filter(
+      (item: any) =>
+        item &&
+        item.userId &&
+        item.courseId
+    );
   } catch {
     return [];
   }
@@ -80,344 +145,502 @@ function loadPendingDeletes(): PendingDelete[] {
 
 function savePendingDeletes(list: PendingDelete[]): void {
   try {
-    localStorage.setItem(PENDING_DELETES_KEY, JSON.stringify(list.slice(0, PENDING_DELETES_MAX)));
-  } catch { /* storage unavailable — retry simply loses visibility */ }
+    localStorage.setItem(
+      PENDING_DELETES_KEY,
+      JSON.stringify(list.slice(0, PENDING_DELETES_MAX))
+    );
+  } catch {
+    // A failed localStorage write must not crash assignment operations.
+  }
 }
 
-function logPendingDelete(userId: string, courseId: string, tenantId: string, rowIds: string[]): void {
-  const list = loadPendingDeletes().filter((d) => !(d.userId === userId && d.courseId === courseId));
-  list.unshift({ userId, courseId, tenantId, rowIds, ts: Date.now() });
+function logPendingDelete(
+  userId: string,
+  courseId: string,
+  tenantId: string,
+  rowIds: string[]
+): void {
+  const list = loadPendingDeletes().filter(
+    (item) => !(item.userId === userId && item.courseId === courseId)
+  );
+
+  list.unshift({
+    userId,
+    courseId,
+    tenantId,
+    rowIds,
+    ts: Date.now(),
+  });
+
   savePendingDeletes(list);
 }
 
 function clearPendingDelete(userId: string, courseId: string): void {
-  savePendingDeletes(loadPendingDeletes().filter((d) => !(d.userId === userId && d.courseId === courseId)));
+  savePendingDeletes(
+    loadPendingDeletes().filter(
+      (item) => !(item.userId === userId && item.courseId === courseId)
+    )
+  );
 }
 
 export function getPendingRemovals(): Set<string> {
-  return new Set(loadPendingDeletes().map((d) => `${d.userId}:${d.courseId}`));
+  return new Set(
+    loadPendingDeletes().map((item) => `${item.userId}:${item.courseId}`)
+  );
 }
 
 /* ============================= READS ============================= */
 
-/** All enrollments visible in this tenant — tombstoned rows, pending
- *  removals and rows from other tenants are filtered out. */
-export async function getEnrollments(tenantId?: string): Promise<Enrollment[]> {
+/**
+ * Returns normalized enrollment rows for the current tenant.
+ * Handles both camelCase Dexie rows and legacy snake_case rows.
+ */
+export async function getEnrollments(
+  tenantId?: string
+): Promise<Enrollment[]> {
   try {
     const tid = tenantId ?? getTenantId();
-    const [all, tombstoned] = await Promise.all([
+
+    const [rawRows, tombstoned] = await Promise.all([
       db.enrollments.toArray() as Promise<any[]>,
       getDeletedIds("enrollment"),
     ]);
+
     const dead = new Set(tombstoned);
     const pending = getPendingRemovals();
-    return all.filter((e: any) =>
-      !dead.has(e.id) &&
-      !dead.has(`${e.userId}:${e.courseId}`) &&
-      !pending.has(`${e.userId}:${e.courseId}`) &&
-      sameTenant(e, tid)
-    );
+
+    return rawRows
+      .map(normalizeEnrollment)
+      .filter((row: any) => {
+        if (!row || !row.id || !row.userId || !row.courseId) return false;
+
+        if (row.deletedAt) return false;
+        if (dead.has(row.id)) return false;
+
+        const pair = `${row.userId}:${row.courseId}`;
+
+        if (dead.has(pair)) return false;
+        if (pending.has(pair)) return false;
+        if (!sameTenant(row, tid)) return false;
+
+        return true;
+      }) as Enrollment[];
+  } catch (error) {
+    console.warn("[enrollmentDB] Could not read enrollments:", error);
+    return [];
+  }
+}
+
+export async function getEnrollmentsForUser(
+  userId: string,
+  tenantId?: string
+): Promise<Enrollment[]> {
+  if (!userId) return [];
+
+  return (await getEnrollments(tenantId)).filter(
+    (row: any) => row.userId === userId
+  );
+}
+
+export async function getEnrollmentsForCourse(
+  courseId: string,
+  tenantId?: string
+): Promise<Enrollment[]> {
+  if (!courseId) return [];
+
+  return (await getEnrollments(tenantId)).filter(
+    (row: any) => row.courseId === courseId
+  );
+}
+
+/**
+ * Enrollment rows are the primary source.
+ * The user assignment mirror is used only when no enrollment rows exist.
+ */
+export async function getAssignedCourseIdsForUser(
+  userId: string,
+  tenantId?: string
+): Promise<string[]> {
+  const rows = await getEnrollmentsForUser(userId, tenantId);
+  const enrollmentIds = uniqueStrings(
+    rows.map((row: any) => row.courseId)
+  );
+
+  if (enrollmentIds.length > 0) return enrollmentIds;
+
+  try {
+    const user: any = await db.users.get(userId);
+
+    // Do not let an empty camelCase array hide a populated snake_case array.
+    const camel = Array.isArray(user?.assignedCourses)
+      ? user.assignedCourses
+      : [];
+
+    const snake = Array.isArray(user?.assigned_courses)
+      ? user.assigned_courses
+      : [];
+
+    return uniqueStrings(camel.length > 0 ? camel : snake);
   } catch {
-    return []; // table missing / private mode
+    return [];
   }
 }
 
-export async function getEnrollmentsForUser(userId: string, tenantId?: string): Promise<Enrollment[]> {
-  return (await getEnrollments(tenantId)).filter((e: any) => e.userId === userId);
+export async function getCourseMemberIds(
+  courseId: string,
+  tenantId?: string
+): Promise<string[]> {
+  const rows = await getEnrollmentsForCourse(courseId, tenantId);
+
+  return uniqueStrings(rows.map((row: any) => row.userId));
 }
 
-export async function getEnrollmentsForCourse(courseId: string, tenantId?: string): Promise<Enrollment[]> {
-  return (await getEnrollments(tenantId)).filter((e: any) => e.courseId === courseId);
-}
-
-/** Deduped course-id list for one user, read from the canonical enrollments
- *  table. Falls back to the user.assignedCourses mirror ONLY when the
- *  enrollments table has nothing for the user (fresh device, pre-first-pull),
- *  so the two sources can never show different things once rows exist. */
-export async function getAssignedCourseIdsForUser(userId: string, tenantId?: string): Promise<string[]> {
-  const rows = (await getEnrollmentsForUser(userId, tenantId)) as any[];
-  const ids: string[] = [];
-  for (const r of rows) {
-    if (r.courseId && !ids.includes(r.courseId)) ids.push(r.courseId);
-  }
-  if (ids.length === 0) {
-    try {
-      const u: any = await db.users.get(userId);
-      const mirror = u?.assignedCourses || u?.assigned_courses || [];
-      for (const c of mirror) if (c && !ids.includes(c)) ids.push(c);
-    } catch { /* ignore */ }
-  }
-  return ids;
-}
-
-/** Deduped member userIds of one course (any role). */
-export async function getCourseMemberIds(courseId: string, tenantId?: string): Promise<string[]> {
-  const rows = (await getEnrollmentsForCourse(courseId, tenantId)) as any[];
-  const ids: string[] = [];
-  for (const r of rows) {
-    if (r.userId && !ids.includes(r.userId)) ids.push(r.userId);
-  }
-  return ids;
-}
-
-/** Roster split by role — matches courseDB.getTrainerCourses() semantics
- *  (role:'trainer' rows are how trainers attach to courses). */
 export async function getCourseRoster(
   courseId: string,
   tenantId?: string
 ): Promise<{ trainers: string[]; trainees: string[] }> {
-  const rows = (await getEnrollmentsForCourse(courseId, tenantId)) as any[];
+  const rows = await getEnrollmentsForCourse(courseId, tenantId);
+
   const trainers: string[] = [];
   const trainees: string[] = [];
-  for (const r of rows) {
-    if (!r.userId) continue;
-    if (r.role === "trainer") {
-      if (!trainers.includes(r.userId)) trainers.push(r.userId);
-    } else if (!trainees.includes(r.userId)) {
-      trainees.push(r.userId);
+
+  for (const row of rows as any[]) {
+    if (!row.userId) continue;
+
+    if (row.role === "trainer") {
+      if (!trainers.includes(row.userId)) trainers.push(row.userId);
+    } else if (!trainees.includes(row.userId)) {
+      trainees.push(row.userId);
     }
   }
+
   return { trainers, trainees };
 }
 
 /* ============================= CLOUD I/O ============================= */
 
-/** Push newly-created enrollment rows. Express first (the existing
- *  /api/enrollments/sync endpoint, with id/role/tenant_id so rows are
- *  reconcilable), direct Supabase upsert as fallback. Throws on failure —
- *  callers keep the rows as synced:false and retry later. */
-async function pushEnrollmentRows(rows: any[], tenantId: string): Promise<void> {
+/**
+ * Cloud writes go through the authenticated Render API.
+ *
+ * The frontend MedStat token is not a Supabase Auth access token.
+ * Therefore, direct Supabase writes using the frontend anon client are
+ * deliberately avoided.
+ *
+ * Failed requests throw so local rows remain pending and can be retried.
+ */
+async function pushEnrollmentRows(
+  rows: any[],
+  tenantId: string
+): Promise<void> {
   if (rows.length === 0) return;
 
-  // 1) Express — same endpoint UserManagement already uses, richer payload
-  try {
-    const payload = rows.map((r) => ({
-      id: r.id,
-      userId: r.userId,
-      courseId: r.courseId,
-      role: r.role || "trainee",
-      status: "active",
-      tenant_id: r.tenantId || tenantId,
-      enrolled_at: r.enrolledAt,
-      created_at: r.createdAt,
-    }));
-    const res = await fetch(`${API_BASE_URL}/api/enrollments/sync`, {
-      method: "PUT",
-      headers: authHeaders(),
-      body: JSON.stringify({ enrollments: payload }),
-    });
-    if (res.ok) return;
-    if (res.status !== 404) {
-      console.warn(`[enrollmentDB] /api/enrollments/sync failed: ${res.status} — trying Supabase directly`);
-    }
-    // 404 → route missing in this deployment — fall through to Supabase
-  } catch { /* offline / API down — Supabase fallback below */ }
+  const payload = rows.map((raw) => {
+    const row = normalizeEnrollment(raw);
 
-  // 2) Direct Supabase upsert
-  const sbRows = rows.map((r) => ({
-    id: r.id,
-    user_id: r.userId,
-    course_id: r.courseId,
-    role: r.role || "trainee",
-    status: "active",
-    tenant_id: r.tenantId || tenantId,
-    enrolled_at: r.enrolledAt || new Date().toISOString(),
-    created_at: r.createdAt || new Date().toISOString(),
-    deleted_at: null,
-  }));
-  const { error } = await supabase.from("enrollments").upsert(sbRows, { onConflict: "id" });
-  if (error) throw error;
+    return {
+      id: row.id,
+      userId: row.userId,
+      courseId: row.courseId,
+      role: row.role,
+      status: row.status || "active",
+      tenant_id: row.tenantId || tenantId,
+      enrolled_at: row.enrolledAt || new Date().toISOString(),
+      created_at: row.createdAt || new Date().toISOString(),
+    };
+  });
+
+  const response = await fetch(`${API_BASE_URL}/api/enrollments/sync`, {
+    method: "PUT",
+    headers: authHeaders(),
+    body: JSON.stringify({ enrollments: payload }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(
+      `Enrollment sync failed (${response.status})${body ? `: ${body}` : ""}`
+    );
+  }
 }
 
-/** Cloud-delete EVERY enrollment row for a (userId, courseId) pair,
- *  regardless of which device generated the row ids:
- *    1. POST /api/enrollments/remove (service role, RLS-immune) — preferred.
- *    2. Fallback: direct Supabase soft-delete (deleted_at = now), matching the
- *       pull's is:deleted_at:null filter. If the table has no such column,
- *       hard-delete instead.
- *  Throws on failure so the caller keeps the tombstone + retry log. */
-async function removeEnrollmentsInCloud(userId: string, courseId: string, tenantId: string): Promise<void> {
+/**
+ * Removes all cloud enrollment rows for a user/course pair.
+ * The API must confirm the operation before local tombstones are cleared.
+ */
+async function removeEnrollmentsInCloud(
+  userId: string,
+  courseId: string,
+  tenantId: string
+): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/api/enrollments/remove`, {
+    method: "POST",
+    headers: authHeaders(),
+    body: JSON.stringify({ userId, courseId, tenantId }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => "");
+    throw new Error(
+      `Enrollment removal failed (${response.status})${body ? `: ${body}` : ""}`
+    );
+  }
+}
+
+async function clearRemovalTombstones(
+  userId: string,
+  courseId: string,
+  rowIds: string[]
+): Promise<void> {
   try {
-    const res = await fetch(`${API_BASE_URL}/api/enrollments/remove`, {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify({ userId, courseId, tenantId }),
-    });
-    if (res.ok) return;
-    if (res.status !== 404) throw new Error(`API remove failed: ${res.status}`);
-    // 404 → route not deployed — fall through to Supabase
-  } catch (e: any) {
-    const msg = String(e?.message || e);
-    if (msg.startsWith("API remove failed")) throw e; // auth/5xx — surface, keep tombstone
-    // network error (offline) — try Supabase anyway; if it also fails the
-    // tombstone + retry log keep the removal alive for the next sync tick
+    await unmarkDeleted("enrollment", `${userId}:${courseId}`);
+  } catch {
+    // No composite tombstone to clear.
   }
 
-  const now = new Date().toISOString();
-  let q: any = supabase.from("enrollments").update({ deleted_at: now });
-  if (tenantId) q = q.eq("tenant_id", tenantId);
-  const { error } = await q.eq("user_id", userId).eq("course_id", courseId);
-  if (!error) return;
-
-  // deleted_at column may not exist on enrollments — hard delete instead
-  let q2: any = supabase.from("enrollments").delete();
-  if (tenantId) q2 = q2.eq("tenant_id", tenantId);
-  const { error: err2 } = await q2.eq("user_id", userId).eq("course_id", courseId);
-  if (err2) throw err2;
-}
-
-/** After the cloud confirms a removal, lift the tombstones (row ids + composite)
- *  and clear the retry-log entry. */
-async function clearRemovalTombstones(userId: string, courseId: string, rowIds: string[]): Promise<void> {
-  try { await unmarkDeleted("enrollment", `${userId}:${courseId}`); } catch { /* not tombstoned */ }
   for (const id of rowIds) {
-    try { await unmarkDeleted("enrollment", id); } catch { /* not tombstoned */ }
+    try {
+      await unmarkDeleted("enrollment", id);
+    } catch {
+      // Continue clearing the remaining IDs.
+    }
   }
+
   clearPendingDelete(userId, courseId);
 }
 
-/** Local part of a removal: tombstone FIRST (row ids AND the composite key, so
- *  no pull can resurrect mid-delete), then delete every local row for the pair. */
-async function removeEnrollmentRows(userId: string, courseId: string, tenantId: string): Promise<string[]> {
-  let rowIds: string[] = [];
+/**
+ * Tombstone first, then remove local rows.
+ * The composite tombstone prevents cloud pulls from resurrecting the pair.
+ */
+async function removeEnrollmentRows(
+  userId: string,
+  courseId: string,
+  tenantId: string
+): Promise<string[]> {
+  let rows: any[] = [];
+
   try {
-    const rows = (await db.enrollments.where("userId").equals(userId).toArray()) as any[];
-    rowIds = rows.filter((r) => r.courseId === courseId).map((r) => r.id);
-  } catch { /* table may not exist */ }
+    rows = (await db.enrollments.toArray() as any[])
+      .map(normalizeEnrollment)
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          row.courseId === courseId &&
+          sameTenant(row, tenantId)
+      );
+  } catch {
+    rows = [];
+  }
+
+  const rowIds = uniqueStrings(rows.map((row) => row.id));
 
   for (const id of rowIds) {
-    try { await markDeleted("enrollment", id, tenantId, "pending"); } catch { /* ignore */ }
+    try {
+      await markDeleted("enrollment", id, tenantId, "pending");
+    } catch {
+      // Continue; composite tombstone is also recorded below.
+    }
   }
-  try { await markDeleted("enrollment", `${userId}:${courseId}`, tenantId, "pending"); } catch { /* ignore */ }
+
+  try {
+    await markDeleted(
+      "enrollment",
+      `${userId}:${courseId}`,
+      tenantId,
+      "pending"
+    );
+  } catch {
+    // Continue with the retry log.
+  }
 
   logPendingDelete(userId, courseId, tenantId, rowIds);
 
   for (const id of rowIds) {
-    try { await db.enrollments.delete(id); } catch { /* ignore */ }
+    try {
+      await db.enrollments.delete(id);
+    } catch {
+      // Tombstones prevent deleted rows from being displayed.
+    }
   }
+
   return rowIds;
 }
 
 /* ============================= CORE DIFF ENGINE ============================= */
 
 export interface AssignResult {
-  added: string[];                 // courseIds newly assigned
-  removed: string[];               // courseIds un-assigned
-  skipped: string[];               // desired ids rejected (unknown / deleted course or user)
-  touchedUsers: string[];          // users whose mirror changed (push /api/users/update for these)
-  cloudSynced: boolean;            // true when every add + remove reached the cloud
-  errors: string[];
-}
-
-interface CoreOutcome {
-  addedRows: any[];
-  removedPairs: { userId: string; courseId: string; rowIds: string[] }[];
   added: string[];
   removed: string[];
   skipped: string[];
+  touchedUsers: string[];
+  cloudSynced: boolean;
   errors: string[];
 }
 
-/** Diff one user's enrollments against the desired course-id list and apply it
- *  locally (adds as synced:false rows, removals tombstone-first). Cloud commit
- *  is the caller's job (commitCloud) so batched flows pay one network pass. */
+/**
+ * Applies the desired course list for one user.
+ * Local changes are committed first; cloud changes are handled separately.
+ */
 async function applyUserAssignmentsCore(
   userId: string,
   desiredCourseIds: string[],
-  role: "trainer" | "trainee",
+  role: EnrollmentRole,
   tenantId: string
 ): Promise<CoreOutcome> {
   const errors: string[] = [];
 
-  // Dedupe the desired list, dropping unknown or tombstoned courses —
-  // never (re)assign a deleted course.
-  const desired: string[] = [];
-  for (const id of desiredCourseIds || []) {
-    if (id && !desired.includes(id)) desired.push(id);
-  }
-  let validCourseIds = new Set<string>();
-  try {
-    validCourseIds = new Set((await db.courses.toArray() as any[]).map((c) => c.id));
-  } catch { /* table may not exist */ }
+  const desired = uniqueStrings(desiredCourseIds || []);
 
-  // ✅ FIX v2: only filter "unknown course" when the courses table actually has
-  // data — on a fresh device (pre-first-pull) an empty table would skip EVERY
-  // course and silently drop the whole assignment.
+  // Validate course IDs when the local course table has been populated.
+  let validCourseIds = new Set<string>();
+
+  try {
+    const courses = await db.courses.toArray();
+    validCourseIds = new Set(
+      (courses as any[]).map(getCourseId).filter(Boolean)
+    );
+  } catch {
+    // The course table may not yet exist on a fresh installation.
+  }
+
   const haveCourseData = validCourseIds.size > 0;
   const skipped: string[] = [];
-  for (const id of desired) {
-    if ((haveCourseData && !validCourseIds.has(id)) || (await isDeleted("course", id))) skipped.push(id);
-  }
-  const finalDesired = desired.filter((id) => !skipped.includes(id));
 
-  // Current visible rows for this user, deduped per (userId, courseId):
-  // keep the row that matches this user's role, else the cloud-known one;
-  // delete local ghosts.
+  for (const courseId of desired) {
+    const unknown = haveCourseData && !validCourseIds.has(courseId);
+    const deleted = await isDeleted("course", courseId);
+
+    if (unknown || deleted) skipped.push(courseId);
+  }
+
+  const finalDesired = desired.filter(
+    (id) => !skipped.includes(id)
+  );
+
+  // Read all rows so legacy snake_case rows are not missed by a userId index.
   let rows: any[] = [];
+
   try {
-    rows = ((await db.enrollments.where("userId").equals(userId).toArray()) as any[])
-      .filter((r) => sameTenant(r, tenantId));
-  } catch { rows = []; }
+    rows = (await db.enrollments.toArray() as any[])
+      .map(normalizeEnrollment)
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          sameTenant(row, tenantId)
+      );
+  } catch {
+    rows = [];
+  }
 
   const dead = new Set(await getDeletedIds("enrollment"));
   const pending = getPendingRemovals();
-  const alive = rows.filter((r) =>
-    !dead.has(r.id) &&
-    !dead.has(`${r.userId}:${r.courseId}`) &&
-    !pending.has(`${r.userId}:${r.courseId}`)
-  );
 
-  const roleMatches = (r: any) => r.role === role;
+  const alive = rows.filter((row) => {
+    const pair = `${row.userId}:${row.courseId}`;
+
+    return (
+      !dead.has(row.id) &&
+      !dead.has(pair) &&
+      !pending.has(pair) &&
+      !row.deletedAt
+    );
+  });
+
+  // Deduplicate local rows by course, preferring the correct role.
   const byCourse = new Map<string, any>();
-  for (const r of alive) {
-    const prev = byCourse.get(r.courseId);
-    if (!prev) { byCourse.set(r.courseId, r); continue; }
-    // ✅ FIX v2: prefer the duplicate whose role matches this user's role —
-    // keeping a wrong-role row is what made trainers' courses invisible
-    if (roleMatches(r) && !roleMatches(prev)) {
-      byCourse.set(r.courseId, r);
-      try { await db.enrollments.delete(prev.id); } catch { /* ignore */ }
+
+  for (const row of alive) {
+    if (!row.courseId) continue;
+
+    const previous = byCourse.get(row.courseId);
+
+    if (!previous) {
+      byCourse.set(row.courseId, row);
       continue;
     }
-    if (!roleMatches(r) && roleMatches(prev)) {
-      try { await db.enrollments.delete(r.id); } catch { /* ignore */ }
+
+    const rowMatchesRole = row.role === role;
+    const previousMatchesRole = previous.role === role;
+
+    if (rowMatchesRole && !previousMatchesRole) {
+      byCourse.set(row.courseId, row);
+      try {
+        await db.enrollments.delete(previous.id);
+      } catch {
+        // Best-effort local deduplication.
+      }
       continue;
     }
-    if (r.synced && !prev.synced) {
-      byCourse.set(r.courseId, r);
-      try { await db.enrollments.delete(prev.id); } catch { /* ignore */ }
+
+    if (!rowMatchesRole && previousMatchesRole) {
+      try {
+        await db.enrollments.delete(row.id);
+      } catch {
+        // Best-effort local deduplication.
+      }
+      continue;
+    }
+
+    if (row.synced && !previous.synced) {
+      byCourse.set(row.courseId, row);
+      try {
+        await db.enrollments.delete(previous.id);
+      } catch {
+        // Best-effort local deduplication.
+      }
     } else {
-      try { await db.enrollments.delete(r.id); } catch { /* ignore */ }
+      try {
+        await db.enrollments.delete(row.id);
+      } catch {
+        // Best-effort local deduplication.
+      }
     }
   }
 
   const currentCourseIds = [...byCourse.keys()];
   const toAdd = finalDesired.filter((id) => !byCourse.has(id));
-  const toRemove = currentCourseIds.filter((id) => !finalDesired.includes(id));
+  const toRemove = currentCourseIds.filter(
+    (id) => !finalDesired.includes(id)
+  );
 
   const now = new Date().toISOString();
   const addedRows: any[] = [];
 
-  // ✅ FIX v2: heal kept rows whose role doesn't match this user's role.
-  // All enrollments of a user carry the user's own role; legacy rows with a
-  // wrong/missing role are exactly why getTrainerCourses() came back empty.
-  // Healed rows ride the same cloud pass (synced:false → commitCloud).
-  for (const [courseId, r] of byCourse) {
-    if (r.role !== role) {
+  // Heal legacy rows whose role is incorrect.
+  for (const [courseId, row] of byCourse) {
+    if (row.role !== role) {
       try {
-        await db.enrollments.update(r.id, { role, synced: false } as any);
-        const healed = { ...r, role, synced: false };
+        await db.enrollments.update(row.id, {
+          role,
+          synced: false,
+        } as any);
+
+        const healed = {
+          ...row,
+          role,
+          synced: false,
+        };
+
         byCourse.set(courseId, healed);
         addedRows.push(healed);
-      } catch { /* ignore */ }
+      } catch (error: any) {
+        errors.push(
+          `Could not repair enrollment ${userId}:${courseId}: ${error?.message || error}`
+        );
+      }
     }
   }
 
-  // Adds — re-adding a previously removed pairing is legitimate: lift the
-  // composite tombstone + retry-log entry first, then write synced:false.
+  // Add missing enrollment rows.
   for (const courseId of toAdd) {
-    try { await unmarkDeleted("enrollment", `${userId}:${courseId}`); } catch { /* none */ }
+    try {
+      await unmarkDeleted("enrollment", `${userId}:${courseId}`);
+    } catch {
+      // No old composite tombstone.
+    }
+
     clearPendingDelete(userId, courseId);
+
     const row: any = {
       id: makeId(),
       userId,
@@ -429,35 +652,68 @@ async function applyUserAssignmentsCore(
       createdAt: now,
       synced: false,
     };
+
     try {
       await db.enrollments.put(row);
       addedRows.push(row);
-    } catch (e: any) {
-      errors.push(`local add ${userId}:${courseId} failed: ${e?.message || e}`);
+    } catch (error: any) {
+      errors.push(
+        `Local enrollment add failed for ${userId}:${courseId}: ${error?.message || error}`
+      );
     }
   }
 
-  // Removals — tombstone-first, cloud commit deferred to commitCloud()
-  const removedPairs: { userId: string; courseId: string; rowIds: string[] }[] = [];
+  // Remove courses no longer in the desired list.
+  const removedPairs: RemovedPair[] = [];
+
   for (const courseId of toRemove) {
-    const rowIds = await removeEnrollmentRows(userId, courseId, tenantId);
-    removedPairs.push({ userId, courseId, rowIds });
+    const rowIds = await removeEnrollmentRows(
+      userId,
+      courseId,
+      tenantId
+    );
+
+    removedPairs.push({
+      userId,
+      courseId,
+      rowIds,
+    });
   }
 
-  // Mirror — keep user.assignedCourses in step (order-insensitive compare)
+  // Keep both user assignment mirror spellings synchronized.
   try {
-    const u: any = await db.users.get(userId);
-    if (u) {
-      const cur = u.assignedCourses || u.assigned_courses || [];
-      const norm = (a: string[]) => JSON.stringify([...a].sort());
-      if (norm(cur) !== norm(finalDesired)) {
-        // ✅ FIX v2: flag the user unsynced so the normal user push carries the
-        // refreshed assigned_courses to the cloud automatically.
-        // ✅ FIX v3: write BOTH key spellings. The snake_case copy is what
-        // the pull mapper and getUsersDetailed leave in Dexie and legacy
-        // readers prefer it — updating only the camelCase key left a stale
-        // mirror that let the user form show (and re-save) superseded
-        // assignments.
+    const user: any = await db.users.get(userId);
+
+    if (user) {
+      const currentCamel = Array.isArray(user.assignedCourses)
+        ? user.assignedCourses
+        : [];
+
+      const currentSnake = Array.isArray(user.assigned_courses)
+        ? user.assigned_courses
+        : [];
+
+      const current =
+        currentCamel.length > 0 ? currentCamel : currentSnake;
+
+      const normalizedCurrent = uniqueStrings(current);
+
+      const same =
+        JSON.stringify([...normalizedCurrent].sort()) ===
+        JSON.stringify([...finalDesired].sort());
+
+      if (!same) {
+        await db.users.update(userId, {
+          assignedCourses: finalDesired,
+          assigned_courses: finalDesired,
+          synced: false,
+        } as any);
+      } else if (
+        JSON.stringify(currentCamel) !== JSON.stringify(finalDesired) ||
+        JSON.stringify(currentSnake) !== JSON.stringify(finalDesired)
+      ) {
+        // Repair a stale/missing mirror spelling even if the effective list
+        // is already correct.
         await db.users.update(userId, {
           assignedCourses: finalDesired,
           assigned_courses: finalDesired,
@@ -465,17 +721,27 @@ async function applyUserAssignmentsCore(
         } as any);
       }
     }
-  } catch { /* mirror is best-effort */ }
+  } catch {
+    // The enrollment rows remain the primary assignment record.
+  }
 
-  return { addedRows, removedPairs, added: toAdd, removed: toRemove, skipped, errors };
+  return {
+    addedRows,
+    removedPairs,
+    added: toAdd,
+    removed: toRemove,
+    skipped,
+    errors,
+  };
 }
 
-/** One network pass for a batch of local changes: push adds, then confirm
- *  removals in the cloud. Adds that fail stay synced:false (retried by
- *  syncPendingEnrollments); removals that fail stay tombstoned (retried too). */
+/**
+ * One cloud pass for a batch of changes.
+ * Failed additions remain synced:false; failed removals retain tombstones.
+ */
 async function commitCloud(
   addedRows: any[],
-  removedPairs: { userId: string; courseId: string; rowIds: string[] }[],
+  removedPairs: RemovedPair[],
   tenantId: string
 ): Promise<{ ok: boolean; errors: string[] }> {
   const errors: string[] = [];
@@ -484,22 +750,42 @@ async function commitCloud(
   if (addedRows.length > 0) {
     try {
       await pushEnrollmentRows(addedRows, tenantId);
-      for (const r of addedRows) {
-        try { await db.enrollments.update(r.id, { synced: true } as any); } catch { /* ignore */ }
+
+      for (const row of addedRows) {
+        try {
+          await db.enrollments.update(row.id, {
+            synced: true,
+          } as any);
+        } catch {
+          // The cloud write succeeded; a later sync can repair this flag.
+        }
       }
-    } catch (e: any) {
+    } catch (error: any) {
       ok = false;
-      errors.push(`enrollment add sync failed: ${e?.message || e} (kept as pending, will retry)`);
+      errors.push(
+        `Enrollment add sync failed: ${error?.message || error}. Changes remain pending.`
+      );
     }
   }
 
-  for (const p of removedPairs) {
+  for (const pair of removedPairs) {
     try {
-      await removeEnrollmentsInCloud(p.userId, p.courseId, tenantId);
-      await clearRemovalTombstones(p.userId, p.courseId, p.rowIds);
-    } catch (e: any) {
+      await removeEnrollmentsInCloud(
+        pair.userId,
+        pair.courseId,
+        tenantId
+      );
+
+      await clearRemovalTombstones(
+        pair.userId,
+        pair.courseId,
+        pair.rowIds
+      );
+    } catch (error: any) {
       ok = false;
-      errors.push(`enrollment remove sync failed ${p.userId}:${p.courseId}: ${e?.message || e} (tombstone kept, will retry)`);
+      errors.push(
+        `Enrollment removal sync failed for ${pair.userId}:${pair.courseId}: ${error?.message || error}. Removal remains pending.`
+      );
     }
   }
 
@@ -508,29 +794,48 @@ async function commitCloud(
 
 /* ============================= PUBLIC WRITES ============================= */
 
-/** Assign a set of courses to ONE user (diff-based). Checking a course adds an
- *  enrollment; unchecking REMOVES it (tombstoned locally + soft-deleted in the
- *  cloud) — this is what stops unchecked courses resurrecting after a refresh. */
 export async function applyUserAssignments(opts: {
   userId: string;
   courseIds: string[];
-  role?: "trainer" | "trainee";   // defaults to the stored user's role
-  pushCloud?: boolean;            // default true — set false to batch yourself
+  role?: EnrollmentRole;
+  pushCloud?: boolean;
   tenantId?: string;
 }): Promise<AssignResult> {
-  if (!opts?.userId) throw new Error("userId is required");
+  if (!opts?.userId) {
+    throw new Error("userId is required");
+  }
+
   if (await isDeleted("user", opts.userId)) {
     throw new Error("Cannot assign courses to a deleted user.");
   }
+
   const tenantId = opts.tenantId || getTenantId();
+
   let user: any = null;
-  try { user = await db.users.get(opts.userId); } catch { /* ignore */ }
+
+  try {
+    user = await db.users.get(opts.userId);
+  } catch {
+    // Explicit role can still be used if the local user record is unavailable.
+  }
+
   const role = opts.role || roleOf(user);
 
-  const core = await applyUserAssignmentsCore(opts.userId, opts.courseIds || [], role, tenantId);
-  const cloud = opts.pushCloud === false
-    ? { ok: true, errors: [] as string[] }
-    : await commitCloud(core.addedRows, core.removedPairs, tenantId);
+  const core = await applyUserAssignmentsCore(
+    opts.userId,
+    opts.courseIds || [],
+    role,
+    tenantId
+  );
+
+  const cloud =
+    opts.pushCloud === false
+      ? { ok: true, errors: [] as string[] }
+      : await commitCloud(
+          core.addedRows,
+          core.removedPairs,
+          tenantId
+        );
 
   return {
     added: core.added,
@@ -542,85 +847,141 @@ export async function applyUserAssignments(opts: {
   };
 }
 
-/** Roster direction: make `userIds` the FULL member list of one course.
- *  Everyone ticked gets enrolled (role derived from their user record),
- *  everyone currently enrolled but not ticked gets removed. Other courses a
- *  user has are untouched. One cloud pass for the whole roster. */
+/**
+ * Makes userIds the complete member list for a course.
+ * Existing course assignments for those users are preserved.
+ */
 export async function applyCourseAssignments(opts: {
   courseId: string;
   userIds: string[];
   pushCloud?: boolean;
   tenantId?: string;
 }): Promise<AssignResult> {
-  if (!opts?.courseId) throw new Error("courseId is required");
+  if (!opts?.courseId) {
+    throw new Error("courseId is required");
+  }
+
   if (await isDeleted("course", opts.courseId)) {
     throw new Error("Cannot assign members to a deleted course.");
   }
+
   const tenantId = opts.tenantId || getTenantId();
 
   let users: any[] = [];
-  try { users = await db.users.toArray(); } catch { /* ignore */ }
-  const userMap = new Map(users.map((u: any) => [u.id, u]));
 
-  const desired: string[] = [];
-  for (const id of opts.userIds || []) if (id && !desired.includes(id)) desired.push(id);
+  try {
+    users = await db.users.toArray();
+  } catch {
+    // No local users available.
+  }
 
-  const currentMemberIds = await getCourseMemberIds(opts.courseId, tenantId);
-  const toRemoveUsers = currentMemberIds.filter((id) => !desired.includes(id));
+  const userMap = new Map(
+    users.map((user: any) => [user.id, user])
+  );
+
+  const desired = uniqueStrings(opts.userIds || []);
+
+  const currentMemberIds = await getCourseMemberIds(
+    opts.courseId,
+    tenantId
+  );
+
+  const toRemoveUsers = currentMemberIds.filter(
+    (id) => !desired.includes(id)
+  );
 
   const added: string[] = [];
   const removed: string[] = [];
   const skipped: string[] = [];
   const errors: string[] = [];
+
   const allAddedRows: any[] = [];
-  const allRemovedPairs: { userId: string; courseId: string; rowIds: string[] }[] = [];
+  const allRemovedPairs: RemovedPair[] = [];
   const touchedUsers: string[] = [];
 
-  for (const uid of desired) {
-    const u = userMap.get(uid);
-    // ✅ FIX v4: admins are never enrolled — roleOf() would map them to a
-    // phantom "trainee" row. (Bulk callers may not filter like the UI does.)
-    if (!u || u.role === "admin" || (await isDeleted("user", uid))) { skipped.push(uid); continue; }
-    const cur = await getAssignedCourseIdsForUser(uid, tenantId);
-    if (cur.includes(opts.courseId)) continue; // already a member — nothing to do
-    const core = await applyUserAssignmentsCore(
-      uid,
-      [...cur, opts.courseId],
-      roleOf(u),
+  for (const userId of desired) {
+    const user: any = userMap.get(userId);
+
+    if (
+      !user ||
+      user.role === "admin" ||
+      (await isDeleted("user", userId))
+    ) {
+      skipped.push(userId);
+      continue;
+    }
+
+    const current = await getAssignedCourseIdsForUser(
+      userId,
       tenantId
     );
+
+    const merged = uniqueStrings([...current, opts.courseId]);
+
+    // Always run the diff engine. It will create a missing enrollment row
+    // even if the user's legacy assignedCourses mirror already contains it.
+    const core = await applyUserAssignmentsCore(
+      userId,
+      merged,
+      roleOf(user),
+      tenantId
+    );
+
     allAddedRows.push(...core.addedRows);
     allRemovedPairs.push(...core.removedPairs);
     added.push(...core.added);
     removed.push(...core.removed);
     skipped.push(...core.skipped);
     errors.push(...core.errors);
-    touchedUsers.push(uid);
+
+    if (core.addedRows.length > 0 || core.removedPairs.length > 0) {
+      touchedUsers.push(userId);
+    }
   }
 
-  for (const uid of toRemoveUsers) {
-    const u = userMap.get(uid);
-    if (!u || (await isDeleted("user", uid))) continue;
-    const cur = await getAssignedCourseIdsForUser(uid, tenantId);
-    if (!cur.includes(opts.courseId)) continue;
-    const core = await applyUserAssignmentsCore(
-      uid,
-      cur.filter((c) => c !== opts.courseId),
-      roleOf(u),
+  for (const userId of toRemoveUsers) {
+    const user: any = userMap.get(userId);
+
+    if (!user || (await isDeleted("user", userId))) {
+      continue;
+    }
+
+    const current = await getAssignedCourseIdsForUser(
+      userId,
       tenantId
     );
+
+    const next = current.filter(
+      (courseId) => courseId !== opts.courseId
+    );
+
+    const core = await applyUserAssignmentsCore(
+      userId,
+      next,
+      roleOf(user),
+      tenantId
+    );
+
     allAddedRows.push(...core.addedRows);
     allRemovedPairs.push(...core.removedPairs);
     added.push(...core.added);
     removed.push(...core.removed);
     skipped.push(...core.skipped);
     errors.push(...core.errors);
-    touchedUsers.push(uid);
+
+    if (core.addedRows.length > 0 || core.removedPairs.length > 0) {
+      touchedUsers.push(userId);
+    }
   }
 
-  const cloud = opts.pushCloud === false
-    ? { ok: true, errors: [] as string[] }
-    : await commitCloud(allAddedRows, allRemovedPairs, tenantId);
+  const cloud =
+    opts.pushCloud === false
+      ? { ok: true, errors: [] as string[] }
+      : await commitCloud(
+          allAddedRows,
+          allRemovedPairs,
+          tenantId
+        );
 
   return {
     added,
@@ -632,9 +993,10 @@ export async function applyCourseAssignments(opts: {
   };
 }
 
-/** Cohort assign: every user in `userIds` gets every course in `courseIds`
- *  (add-only per user — existing enrollments untouched). Onboard a whole class
- *  in one action with one cloud pass. */
+/**
+ * Assigns every requested course to every requested user.
+ * Existing assignments are retained.
+ */
 export async function bulkAssignCourses(opts: {
   userIds: string[];
   courseIds: string[];
@@ -642,34 +1004,96 @@ export async function bulkAssignCourses(opts: {
   tenantId?: string;
 }): Promise<AssignResult> {
   const tenantId = opts.tenantId || getTenantId();
+
   let users: any[] = [];
-  try { users = await db.users.toArray(); } catch { /* ignore */ }
-  const userMap = new Map(users.map((u: any) => [u.id, u]));
+
+  try {
+    users = await db.users.toArray();
+  } catch {
+    // No local users available.
+  }
+
+  const userMap = new Map(
+    users.map((user: any) => [user.id, user])
+  );
 
   const added: string[] = [];
   const skipped: string[] = [];
   const errors: string[] = [];
+
   const allAddedRows: any[] = [];
+  const allRemovedPairs: RemovedPair[] = [];
   const touchedUsers: string[] = [];
 
-  for (const uid of opts.userIds || []) {
-    const u = userMap.get(uid);
-    if (!u || u.role === "admin" || (await isDeleted("user", uid))) { skipped.push(uid); continue; }
-    const cur = await getAssignedCourseIdsForUser(uid, tenantId);
-    const merged = [...cur];
-    for (const cid of opts.courseIds || []) if (!merged.includes(cid)) merged.push(cid);
-    if (merged.length === cur.length) continue; // nothing new
-    const core = await applyUserAssignmentsCore(uid, merged, roleOf(u), tenantId);
+  const requestedUsers = uniqueStrings(opts.userIds || []);
+  const requestedCourses = uniqueStrings(opts.courseIds || []);
+
+  for (const userId of requestedUsers) {
+    const user: any = userMap.get(userId);
+
+    if (
+      !user ||
+      user.role === "admin" ||
+      (await isDeleted("user", userId))
+    ) {
+      skipped.push(userId);
+      continue;
+    }
+
+    const current = await getAssignedCourseIdsForUser(
+      userId,
+      tenantId
+    );
+
+    const merged = uniqueStrings([
+      ...current,
+      ...requestedCourses,
+    ]);
+
+    if (merged.length === current.length) {
+      // Still repair missing enrollment rows for courses in the mirror.
+      const existingRows = await getEnrollmentsForUser(
+        userId,
+        tenantId
+      );
+
+      const existingIds = new Set(
+        existingRows.map((row: any) => row.courseId)
+      );
+
+      const missingEnrollment = merged.some(
+        (courseId) => !existingIds.has(courseId)
+      );
+
+      if (!missingEnrollment) continue;
+    }
+
+    const core = await applyUserAssignmentsCore(
+      userId,
+      merged,
+      roleOf(user),
+      tenantId
+    );
+
     allAddedRows.push(...core.addedRows);
+    allRemovedPairs.push(...core.removedPairs);
     added.push(...core.added);
     skipped.push(...core.skipped);
     errors.push(...core.errors);
-    touchedUsers.push(uid);
+
+    if (core.addedRows.length > 0 || core.removedPairs.length > 0) {
+      touchedUsers.push(userId);
+    }
   }
 
-  const cloud = opts.pushCloud === false
-    ? { ok: true, errors: [] as string[] }
-    : await commitCloud(allAddedRows, [], tenantId);
+  const cloud =
+    opts.pushCloud === false
+      ? { ok: true, errors: [] as string[] }
+      : await commitCloud(
+          allAddedRows,
+          allRemovedPairs,
+          tenantId
+        );
 
   return {
     added,
@@ -683,139 +1107,239 @@ export async function bulkAssignCourses(opts: {
 
 /* ============================= MAINTENANCE ============================= */
 
-/** Retry every pending enrollment change: pushes adds that are synced:false,
- *  re-attempts cloud removals from the retry log. Called from
- *  pullAllTenantData every sync tick — cheap and safe to run often. */
-export async function syncPendingEnrollments(tenantId?: string): Promise<void> {
+/**
+ * Retries unsynced additions and pending removals.
+ * Called by the main sync engine.
+ */
+export async function syncPendingEnrollments(
+  tenantId?: string
+): Promise<void> {
   const tid = tenantId || getTenantId();
+
   if (!tid || !localStorage.getItem("authToken")) return;
 
-  // 1) unsynced adds
+  // 1. Retry unsynced enrollment additions.
   try {
-    const rows = ((await db.enrollments.toArray()) as any[]).filter(
-      (r) => r.synced === false && sameTenant(r, tid)
-    );
+    const rawRows = await db.enrollments.toArray();
+
+    const rows = (rawRows as any[])
+      .map(normalizeEnrollment)
+      .filter(
+        (row) =>
+          row.synced === false &&
+          sameTenant(row, tid)
+      );
+
     if (rows.length > 0) {
       const dead = new Set(await getDeletedIds("enrollment"));
       const pending = getPendingRemovals();
-      const pushable = rows.filter((r) =>
-        !dead.has(r.id) &&
-        !dead.has(`${r.userId}:${r.courseId}`) &&
-        !pending.has(`${r.userId}:${r.courseId}`)
-      );
+
+      const pushable = rows.filter((row) => {
+        const pair = `${row.userId}:${row.courseId}`;
+
+        return (
+          !dead.has(row.id) &&
+          !dead.has(pair) &&
+          !pending.has(pair) &&
+          !row.deletedAt
+        );
+      });
+
       if (pushable.length > 0) {
         try {
           await pushEnrollmentRows(pushable, tid);
-          for (const r of pushable) {
-            try { await db.enrollments.update(r.id, { synced: true } as any); } catch { /* ignore */ }
+
+          for (const row of pushable) {
+            try {
+              await db.enrollments.update(row.id, {
+                synced: true,
+              } as any);
+            } catch {
+              // Cloud write succeeded; local flag can be repaired later.
+            }
           }
-        } catch { /* stay pending — retried on the next tick */ }
+        } catch (error) {
+          console.warn(
+            "[enrollmentDB] Pending enrollment push failed:",
+            error
+          );
+        }
       }
     }
-  } catch { /* table may not exist */ }
+  } catch (error) {
+    console.warn(
+      "[enrollmentDB] Could not retry pending enrollment additions:",
+      error
+    );
+  }
 
-  // 2) pending cloud removals
-  const list = loadPendingDeletes();
+  // 2. Retry pending cloud removals.
+  const pendingDeletes = loadPendingDeletes();
   const remaining: PendingDelete[] = [];
-  for (const d of list) {
+
+  for (const item of pendingDeletes) {
     try {
-      await removeEnrollmentsInCloud(d.userId, d.courseId, d.tenantId);
-      await clearRemovalTombstones(d.userId, d.courseId, d.rowIds || []);
-    } catch {
-      remaining.push(d); // keep for the next retry
+      await removeEnrollmentsInCloud(
+        item.userId,
+        item.courseId,
+        item.tenantId || tid
+      );
+
+      await clearRemovalTombstones(
+        item.userId,
+        item.courseId,
+        item.rowIds || []
+      );
+    } catch (error) {
+      console.warn(
+        "[enrollmentDB] Pending enrollment removal failed:",
+        error
+      );
+
+      remaining.push(item);
     }
   }
+
   savePendingDeletes(remaining);
 }
 
-/** Repair drift for one user: collapses duplicate (userId, courseId) rows —
- *  keeps the cloud-known row locally and soft-deletes the duplicate cloud rows
- *  (online only). This is what stops rosters listing the same course twice. */
-export async function reconcileUserEnrollments(userId: string, tenantId?: string): Promise<void> {
+/**
+ * Removes duplicate local rows for one user/course pair.
+ *
+ * This function deliberately does not write directly to Supabase.
+ * Cloud duplicate cleanup must be performed by the authenticated API.
+ */
+export async function reconcileUserEnrollments(
+  userId: string,
+  tenantId?: string
+): Promise<void> {
   const tid = tenantId || getTenantId();
-  let rows: any[] = [];
-  try {
-    rows = ((await db.enrollments.where("userId").equals(userId).toArray()) as any[])
-      .filter((r) => sameTenant(r, tid));
-  } catch { return; }
 
-  const groups = new Map<string, any[]>();
-  for (const r of rows) {
-    if (!r.courseId) continue;
-    const arr = groups.get(r.courseId) || [];
-    arr.push(r);
-    groups.set(r.courseId, arr);
+  let rows: any[] = [];
+
+  try {
+    rows = (await db.enrollments.toArray() as any[])
+      .map(normalizeEnrollment)
+      .filter(
+        (row) =>
+          row.userId === userId &&
+          row.courseId &&
+          sameTenant(row, tid) &&
+          !row.deletedAt
+      );
+  } catch {
+    return;
   }
 
-  for (const [courseId, group] of groups) {
+  const groups = new Map<string, any[]>();
+
+  for (const row of rows) {
+    const group = groups.get(row.courseId) || [];
+    group.push(row);
+    groups.set(row.courseId, group);
+  }
+
+  for (const [, group] of groups) {
     if (group.length <= 1) continue;
-    // Prefer the cloud-confirmed row; oldest wins as a tiebreak.
-    group.sort((a, b) =>
-      ((b.synced ? 1 : 0) - (a.synced ? 1 : 0)) ||
-      String(a.createdAt || "").localeCompare(String(b.createdAt || ""))
+
+    // Prefer cloud-confirmed rows; oldest row wins as a tiebreaker.
+    group.sort(
+      (a, b) =>
+        (Number(b.synced) - Number(a.synced)) ||
+        String(a.createdAt || "").localeCompare(
+          String(b.createdAt || "")
+        )
     );
-    const keep = group[0];
 
-    try {
-      let q: any = supabase
-        .from("enrollments")
-        .update({ deleted_at: new Date().toISOString() })
-        .eq("user_id", userId)
-        .eq("course_id", courseId)
-        .neq("id", keep.id);
-      if (tid) q = q.eq("tenant_id", tid);
-      await q; // best-effort — offline falls back to local dedupe only
-    } catch { /* ignore */ }
-
-    for (const r of group.slice(1)) {
-      try { await db.enrollments.delete(r.id); } catch { /* ignore */ }
+    for (const duplicate of group.slice(1)) {
+      try {
+        await db.enrollments.delete(duplicate.id);
+      } catch {
+        // Continue with other duplicates.
+      }
     }
   }
 }
 
-/** Reconcile every local user — run once after a remote merge in your admin
- *  screens (cheap at MedStat tenant scale). */
-export async function reconcileAllEnrollments(tenantId?: string): Promise<void> {
+export async function reconcileAllEnrollments(
+  tenantId?: string
+): Promise<void> {
   try {
     const users = await db.users.toArray();
-    for (const u of users) await reconcileUserEnrollments((u as any).id, tenantId);
-  } catch { /* ignore */ }
+
+    for (const user of users as any[]) {
+      if (user?.id) {
+        await reconcileUserEnrollments(user.id, tenantId);
+      }
+    }
+  } catch (error) {
+    console.warn(
+      "[enrollmentDB] Could not reconcile all enrollments:",
+      error
+    );
+  }
 }
 
-/** Push the full user row (with the refreshed assigned_courses mirror) through
- *  the existing PUT /api/users/update — same payload shape as
- *  UserManagement.saveInlineUser, so the server contract is unchanged.
- *  Best-effort: returns false when offline; the local mirror is already saved. */
-export async function pushUserAssignmentsMirror(userId: string): Promise<boolean> {
+/**
+ * Pushes the updated assigned_courses mirror through the authenticated API.
+ * The local user record remains saved if the device is offline.
+ */
+export async function pushUserAssignmentsMirror(
+  userId: string
+): Promise<boolean> {
   try {
-    const u: any = await db.users.get(userId);
-    if (!u) return false;
-    const assigned = u.assignedCourses || u.assigned_courses || [];
-    const num = (v: any) => {
-      const n = parseFloat(String(v ?? "0").replace(/,/g, ""));
-      return isNaN(n) ? 0 : n;
+    const user: any = await db.users.get(userId);
+
+    if (!user) return false;
+
+    const camel = Array.isArray(user.assignedCourses)
+      ? user.assignedCourses
+      : [];
+
+    const snake = Array.isArray(user.assigned_courses)
+      ? user.assigned_courses
+      : [];
+
+    const assigned = uniqueStrings(
+      camel.length > 0 ? camel : snake
+    );
+
+    const numberValue = (value: any): number => {
+      const parsed = parseFloat(
+        String(value ?? "0").replace(/,/g, "")
+      );
+
+      return Number.isNaN(parsed) ? 0 : parsed;
     };
-    const res = await fetch(`${API_BASE_URL}/api/users/update`, {
-      method: "PUT",
-      headers: authHeaders(),
-      body: JSON.stringify({
-        id: u.id,
-        username: u.username,
-        phone: u.phone || "",
-        email: u.email || "",
-        password: u.password || "",
-        role: u.role,
-        assigned_courses: assigned,
-        profile_pic: u.profilePic || null,
-        tuition: { expected: num(u.tuition?.expected), paid: num(u.tuition?.paid) },
-        remuneration: {
-          net_salary: num(u.remuneration?.netSalary),
-          per_diem: num(u.remuneration?.perDiem),
-        },
-      }),
-    });
-    return res.ok;
+
+    const response = await fetch(
+      `${API_BASE_URL}/api/users/update`,
+      {
+        method: "PUT",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          id: user.id,
+          username: user.username,
+          phone: user.phone || "",
+          email: user.email || "",
+          password: user.password || "",
+          role: user.role,
+          assigned_courses: assigned,
+          profile_pic: user.profilePic || user.profile_pic || null,
+          tuition: {
+            expected: numberValue(user.tuition?.expected),
+            paid: numberValue(user.tuition?.paid),
+          },
+          remuneration: {
+            net_salary: numberValue(user.remuneration?.netSalary),
+            per_diem: numberValue(user.remuneration?.perDiem),
+          },
+        }),
+      }
+    );
+
+    return response.ok;
   } catch {
-    return false; // offline — the mirror is saved locally and rides the next user push
+    return false;
   }
 }
