@@ -1,220 +1,459 @@
-// src/database/courseDB.ts — v6: OFFLINE-FIRST (retryPendingCoursePushes)
+
+// src/database/courseDB.ts — v7.1: OFFLINE-FIRST, TENANT-SCOPED COURSE RETRIEVAL
 
 import { db } from "./db";
 import type { Course } from "../types";
-import { pushCourseToSupabase, deleteCourseFromSupabase } from "./supabaseCourseSync";
-import { markDeleted, unmarkDeleted, isDeleted } from "./deletedIdsTracker";
+import {
+  pushCourseToSupabase,
+  deleteCourseFromSupabase,
+} from "./supabaseCourseSync";
+import {
+  markDeleted,
+  unmarkDeleted,
+  isDeleted,
+} from "./deletedIdsTracker";
+import { getEnrollmentsForUser } from "./enrollmentDB";
+
+/* ============================= HELPERS ============================= */
 
 function getTenantId(): string {
   try {
-    const user: any = JSON.parse(localStorage.getItem("currentUser") || "{}");
+    const user: any = JSON.parse(
+      localStorage.getItem("currentUser") || "{}"
+    );
     return user?.tenantId || user?.tenant_id || "";
   } catch {
     return "";
   }
 }
 
+function courseTenantMatches(course: any, tenantId: string): boolean {
+  if (!tenantId) return true;
+
+  const courseTenant = course?.tenantId || course?.tenant_id;
+  return !courseTenant || courseTenant === tenantId;
+}
+
+function enrollmentIsActive(enrollment: any): boolean {
+  const status = String(enrollment?.status || "active").toLowerCase();
+
+  return (
+    status === "active" &&
+    !enrollment?.deleted_at &&
+    !enrollment?.deletedAt
+  );
+}
+
+function getCourseIdentifiers(course: any): string[] {
+  return [
+    course?.id,
+    course?.course_id,
+    course?.courseId,
+  ].filter(
+    (value): value is string =>
+      typeof value === "string" && value.length > 0
+  );
+}
+
+async function resolveCourse(
+  courseId: string,
+  tenantId: string
+): Promise<Course | undefined> {
+  if (!courseId) return undefined;
+
+  let course: any;
+
+  try {
+    course = await db.courses.get(courseId);
+  } catch {
+    course = undefined;
+  }
+
+  if (!course) {
+    try {
+      const all = await db.courses.toArray();
+
+      course = all.find((item: any) =>
+        getCourseIdentifiers(item).includes(courseId)
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (!course || !courseTenantMatches(course, tenantId)) {
+    return undefined;
+  }
+
+  const primaryId = course.id || course.course_id || course.courseId;
+
+  if (primaryId && await isDeleted("course", primaryId)) {
+    return undefined;
+  }
+
+  if (courseId !== primaryId && await isDeleted("course", courseId)) {
+    return undefined;
+  }
+
+  return course as Course;
+}
+
+async function getCoursesForRole(
+  userId: string,
+  role: "trainer" | "trainee",
+  tenantId?: string
+): Promise<Course[]> {
+  if (!userId) return [];
+
+  const tid = tenantId ?? getTenantId();
+
+  try {
+    const enrollments = await getEnrollmentsForUser(userId, tid);
+
+    const matchingEnrollments = enrollments.filter((enrollment: any) =>
+      enrollment.role === role &&
+      enrollmentIsActive(enrollment) &&
+      !!enrollment.courseId
+    );
+
+    const results: Course[] = [];
+    const seen = new Set<string>();
+
+    for (const enrollment of matchingEnrollments) {
+      const courseId = String(enrollment.courseId);
+
+      if (seen.has(courseId)) continue;
+      seen.add(courseId);
+
+      const course = await resolveCourse(courseId, tid);
+
+      if (course) results.push(course);
+    }
+
+    return results;
+  } catch (error) {
+    console.warn(
+      `[courseDB] Failed to retrieve ${role} courses:`,
+      error
+    );
+    return [];
+  }
+}
+
+/* ============================= COURSE READS ============================= */
+
 export async function getCourses(): Promise<Course[]> {
-  return await db.courses.toArray();
+  return db.courses.toArray();
 }
 
-export async function getCourseById(id: string): Promise<Course | undefined> {
-  return await db.courses.get(id);
+export async function getCourseById(
+  id: string
+): Promise<Course | undefined> {
+  return db.courses.get(id);
 }
 
-/** Tenant-scoped course list (tolerates camelCase local rows and snake_case
- *  cloud mirrors; rows with no tenant at all count as legacy local rows). */
-export async function getCoursesByTenant(tenantId?: string): Promise<Course[]> {
+export async function getCoursesByTenant(
+  tenantId?: string
+): Promise<Course[]> {
   const tid = tenantId ?? getTenantId();
   const all = await db.courses.toArray();
+
   if (!tid) return all;
-  return all.filter((c: any) =>
-    c?.tenantId === tid || c?.tenant_id === tid || (!c?.tenantId && !c?.tenant_id)
+
+  return all.filter((course: any) =>
+    courseTenantMatches(course, tid)
   ) as Course[];
 }
 
-/** Push + stamp: the row is marked synced:false BEFORE the request so the
- *  flag always tells the truth — false means "there are local changes the
- *  cloud has not confirmed", true means "the cloud accepted this version".
- *  Failures keep synced:false so deleteCourse's never-synced guard knows the
- *  row may be cloud-absent (mirrors trainerDB's push handling). */
-async function pushCourseRow(course: Course, tenantId: string): Promise<void> {
-  try {
-    await db.courses.update(course.id as string, { synced: false } as any);
-  } catch {
-    /* row may have been deleted mid-flight — the push below will fail too */
+/* ============================= CLOUD PUSH ============================= */
+
+async function pushCourseRow(
+  course: Course,
+  tenantId: string
+): Promise<void> {
+  const courseId = course.id;
+
+  if (!courseId) {
+    throw new Error("Cannot sync a course without an ID.");
   }
+
+  try {
+    await db.courses.update(courseId, {
+      synced: false,
+    } as any);
+  } catch {
+    // The row may have been deleted during the operation.
+  }
+
   try {
     await pushCourseToSupabase(course, tenantId);
-    await db.courses.update(course.id as string, { synced: true } as any);
-  } catch (e: unknown) {
-    console.warn("Supabase push failed (kept as pending, will retry):", e);
+
+    await db.courses.update(courseId, {
+      synced: true,
+    } as any);
+  } catch (error) {
+    console.warn(
+      `[courseDB] Course ${courseId} push failed; retained for retry:`,
+      error
+    );
   }
 }
 
-/** ✅ OFFLINE-FIRST: drain every course row that was created or edited while
- *  offline (or while a push failed). Rows keep synced:false until the cloud
- *  confirms, so this is idempotent — safe to call as often as you like.
- *  Called by sync.ts on every tick AND on the browser "online" event. */
 export async function retryPendingCoursePushes(): Promise<void> {
   const tenantId = getTenantId();
+
   if (!tenantId) return;
-  if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.onLine === false
+  ) {
+    return;
+  }
+
   let pending: Course[] = [];
+
   try {
     pending = (await db.courses.toArray()).filter(
-      (c: any) => c?.synced === false && (c?.tenantId === tenantId || c?.tenant_id === tenantId)
+      (course: any) =>
+        course?.synced === false &&
+        courseTenantMatches(course, tenantId)
     );
   } catch {
     return;
   }
-  for (const c of pending) {
-    if (!c.id) continue; // defensive — id-less rows cannot push
-    if (await isDeleted("course", c.id)) continue; // tombstoned — the delete flow owns it
-    try {
-      await pushCourseRow(c, tenantId); // swallows failures — stays pending
-    } catch (e) {
-      console.warn(`Course ${c.id} still pending:`, e);
-    }
+
+  for (const course of pending) {
+    if (!course.id) continue;
+    if (await isDeleted("course", course.id)) continue;
+
+    await pushCourseRow(course, tenantId);
   }
 }
+
+/* ============================= COURSE WRITES ============================= */
 
 export async function addCourse(course: Course): Promise<string> {
   if (!course.id) {
-    course.id = crypto.randomUUID?.() || "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => { const r = (Math.random() * 16) | 0; const v = c === "x" ? r : (r & 0x3) | 0x8; return v.toString(16); });
+    const cryptoApi: any =
+      typeof crypto !== "undefined" ? crypto : null;
+
+    course.id =
+      cryptoApi?.randomUUID?.() ||
+      "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(
+        /[xy]/g,
+        (c) => {
+          const r = Math.random() * 16 | 0;
+          const v = c === "x" ? r : (r & 0x3) | 0x8;
+          return v.toString(16);
+        }
+      );
   }
 
-  // Re-creating a previously deleted course is legitimate — lift the tombstone.
-  if (await isDeleted("course", course.id)) {
-    console.warn(`Course ${course.id} was tombstoned. Removing tombstone to allow re-creation.`);
-    await unmarkDeleted("course", course.id);
+  const courseId = course.id;
+
+  if (!courseId) {
+    throw new Error("Unable to generate a valid course ID.");
+  }
+
+  if (await isDeleted("course", courseId)) {
+    await unmarkDeleted("course", courseId);
   }
 
   const tenantId = getTenantId();
-  if (!tenantId) {
-    // No institution linked — keep the course strictly local. It stays
-    // unsynced, so a later delete never attempts a doomed cloud delete.
-    (course as any).synced = false;
-    if (!course.createdAt) course.createdAt = new Date().toISOString();
-    const existing = await db.courses.get(course.id);
-    if (existing) {
-      await db.courses.put({ ...(existing as any), ...(course as any), id: course.id });
-    } else {
-      await db.courses.add(course);
-    }
-    return course.id;
+  const c: any = course;
+
+  if (tenantId) {
+    c.tenantId = c.tenantId || c.tenant_id || tenantId;
   }
 
-  const c: any = course;
-  c.tenantId = c.tenantId || c.tenant_id || tenantId;
-  const existing = await db.courses.get(course.id);
-  if (existing) {
-    const merged = { ...existing, ...course, id: course.id } as Course;
-    await db.courses.put(merged);
-    await pushCourseRow(merged, tenantId);
-    return course.id;
+  c.synced = false;
+
+  if (!course.createdAt) {
+    course.createdAt = new Date().toISOString();
   }
-  if (!course.createdAt) course.createdAt = new Date().toISOString();
+
+  const existing = await db.courses.get(courseId);
+
+  if (existing) {
+    const merged = {
+      ...existing,
+      ...course,
+      id: courseId,
+      synced: false,
+    } as Course;
+
+    await db.courses.put(merged);
+
+    if (tenantId) {
+      await pushCourseRow(merged, tenantId);
+    }
+
+    return courseId;
+  }
+
   await db.courses.add(course);
-  await pushCourseRow(course, tenantId);
-  return course.id;
+
+  if (tenantId) {
+    await pushCourseRow(course, tenantId);
+  }
+
+  return courseId;
 }
 
 export async function updateCourse(course: Course): Promise<void> {
-  if (!course.createdAt) course.createdAt = new Date().toISOString();
-  await db.courses.put(course);
+  const courseId = course.id;
+
+  if (!courseId) {
+    throw new Error("Cannot update a course without an ID.");
+  }
+
+  if (!course.createdAt) {
+    course.createdAt = new Date().toISOString();
+  }
+
   const tenantId = getTenantId();
-  if (tenantId) await pushCourseRow(course, tenantId);
+
+  const updated: any = {
+    ...course,
+    synced: false,
+  };
+
+  if (tenantId) {
+    updated.tenantId =
+      updated.tenantId || updated.tenant_id || tenantId;
+  }
+
+  await db.courses.put(updated);
+
+  if (tenantId) {
+    await pushCourseRow(updated as Course, tenantId);
+  }
 }
+
+/* ============================= COURSE DELETE ============================= */
 
 export async function deleteCourse(id: string): Promise<void> {
   const tenantId = getTenantId();
 
-  // Read BEFORE the cascade — whether this course was ever pushed decides
-  // whether a cloud delete is meaningful at all (see header).
   const local: any = await db.courses.get(id).catch(() => null);
   const everSynced = !local || local.synced !== false;
 
-  // Tombstone FIRST — same ordering as userDB.deleteUser. Writing it after
-  // the local delete left a resurrection window on every pull/realtime event.
   await markDeleted("course", id, tenantId, "pending");
 
-  // Local cascade (each step guarded — a missing table must not abort)
-  try { await db.materials.where("courseId").equals(id).delete(); } catch { /* table may not exist */ }
+  // Remove local materials.
   try {
-    const assignments = await db.assignments.where("courseId").equals(id).toArray();
-    for (const a of assignments) {
-      if (!a.id) continue; // Assignment.id is optional — skip instead of feeding undefined to Dexie
-      await db.assignmentFields.where("assignmentId").equals(a.id).delete();
-      await db.assignmentSubmissions.where("assignmentId").equals(a.id).delete();
+    await db.materials.where("courseId").equals(id).delete();
+  } catch {}
+
+  // Remove assignments and related records.
+  try {
+    const assignments = await db.assignments
+      .where("courseId")
+      .equals(id)
+      .toArray();
+
+    for (const assignment of assignments) {
+      const assignmentId = assignment.id;
+
+      if (typeof assignmentId !== "string" || !assignmentId) {
+        continue;
+      }
+
+      await db.assignmentFields
+        .where("assignmentId")
+        .equals(assignmentId)
+        .delete();
+
+      await db.assignmentSubmissions
+        .where("assignmentId")
+        .equals(assignmentId)
+        .delete();
     }
+
     await db.assignments.where("courseId").equals(id).delete();
-  } catch { /* table may not exist */ }
-  try { await db.enrollments.where("courseId").equals(id).delete(); } catch { /* table may not exist */ }
-  try { await db.schedules.where("courseId").equals(id).delete(); } catch { /* table may not exist */ }
-  try { await db.chatMessages.where("courseId").equals(id).delete(); } catch { /* table may not exist */ }
-  try { await db.liveSessions.where("courseId").equals(id).delete(); } catch { /* table may not exist */ }
-  try { await db.livePresentations.where("courseId").equals(id).delete(); } catch { /* table may not exist */ }
+  } catch {}
+
+  try {
+    await db.enrollments.where("courseId").equals(id).delete();
+  } catch {}
+
+  try {
+    await db.schedules.where("courseId").equals(id).delete();
+  } catch {}
+
+  try {
+    await db.chatMessages.where("courseId").equals(id).delete();
+  } catch {}
+
+  try {
+    await db.liveSessions.where("courseId").equals(id).delete();
+  } catch {}
+
+  try {
+    await db.livePresentations.where("courseId").equals(id).delete();
+  } catch {}
 
   await db.courses.delete(id);
 
-  if (tenantId && everSynced) {
-    // ✅ OFFLINE-FIRST: don't even attempt the cloud delete without a
-    //    network — the request would die and the tombstone must survive
-    //    anyway. Status "failed" is the retry loop's queue:
-    //    retryFailedCloudDeletes soft-deletes in the cloud on the first
-    //    online tick. NO throw — the local delete already did the
-    //    user-visible job.
-    if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      await markDeleted("course", id, tenantId, "failed", "Offline — cloud delete queued for retry");
-      console.log(`Course ${id} deleted locally (offline — cloud delete queued)`);
+  if (!tenantId || !everSynced) {
+    await unmarkDeleted("course", id);
+    return;
+  }
+
+  if (
+    typeof navigator !== "undefined" &&
+    navigator.onLine === false
+  ) {
+    await markDeleted(
+      "course",
+      id,
+      tenantId,
+      "failed",
+      "Offline — cloud delete queued for retry"
+    );
+    return;
+  }
+
+  try {
+    await deleteCourseFromSupabase(id, tenantId);
+    await unmarkDeleted("course", id);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown error";
+
+    if (
+      local?.synced !== true &&
+      /matched no row/i.test(message)
+    ) {
+      await unmarkDeleted("course", id);
       return;
     }
-    try {
-      await deleteCourseFromSupabase(id, tenantId);
-      await unmarkDeleted("course", id);
-      console.log(`Course ${id} fully deleted (local + cloud)`);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : "Unknown error";
-      // v5: the cloud says there is no row. For a course whose pushes never
-      // succeeded (offline creation, every push failing, pre-v4 rows without
-      // a synced stamp) that is the NORMAL outcome — there is nothing to
-      // delete there. Lift the tombstone so the retry loop never chases a
-      // row that cannot exist. A cloud-confirmed row (synced === true) takes
-      // the strict path instead: a "matched no row" there is suspicious
-      // (RLS/another device) and stays a retryable "failed" tombstone.
-      if (local?.synced !== true && /matched no row/i.test(msg)) {
-        await unmarkDeleted("course", id);
-        console.log(`Course ${id} deleted locally (cloud has no row to remove — never synced)`);
-        return;
-      }
-      console.warn(`Course ${id} deleted locally but cloud delete failed: ${msg}`);
-      await markDeleted("course", id, tenantId, "failed", msg);
-      throw new Error(`Course deleted locally but cloud delete failed: ${msg}`);
-    }
-  } else {
-    // No institution linked, or the row has unconfirmed local changes —
-    // there is nothing to delete in the cloud. Lift the tombstone so the
-    // retry loop never chases a row that cannot exist.
-    await unmarkDeleted("course", id);
-    console.log(`Course ${id} deleted locally (never synced — no cloud row to remove)`);
+
+    await markDeleted(
+      "course",
+      id,
+      tenantId,
+      "failed",
+      message
+    );
+
+    throw new Error(
+      `Course deleted locally but cloud delete failed: ${message}`
+    );
   }
 }
 
-export async function getTrainerCourses(trainerId: string): Promise<Course[]> {
-  try {
-    const ens = await db.enrollments.where("userId").equals(trainerId).and((e: any) => e.role === "trainer").toArray();
-    const courses: Course[] = [];
-    for (const id of ens.map((e: any) => e.courseId)) { const c = await db.courses.get(id); if (c) courses.push(c); }
-    return courses;
-  } catch { /* enrollments table may not exist */ return []; }
+/* ============================= ROLE-SPECIFIC RETRIEVAL ============================= */
+
+export async function getTrainerCourses(
+  trainerId: string
+): Promise<Course[]> {
+  return getCoursesForRole(trainerId, "trainer");
 }
 
-export async function getTraineeCourses(traineeId: string): Promise<Course[]> {
-  try {
-    const ens = await db.enrollments.where("userId").equals(traineeId).and((e: any) => e.role === "trainee").toArray();
-    const courses: Course[] = [];
-    for (const id of ens.map((e: any) => e.courseId)) { const c = await db.courses.get(id); if (c) courses.push(c); }
-    return courses;
-  } catch { /* enrollments table may not exist */ return []; }
+export async function getTraineeCourses(
+  traineeId: string
+): Promise<Course[]> {
+  return getCoursesForRole(traineeId, "trainee");
 }
