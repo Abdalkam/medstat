@@ -1,34 +1,4 @@
 // src/database/supabaseCourseSync.ts
-// ─────────────────────────────────────────────────────────────────────────────
-// The ONLY module that talks to Supabase for course materials, class
-// schedules and the course list (single-writer principle: materialDB,
-// scheduleDB, courseDB and sync.ts are the only callers, each through its
-// own section).
-//
-// Two contracts, on purpose:
-//  - the materials functions return SyncResult (materialDB checks res.ok);
-//  - the schedule/course functions THROW on failure — courseDB and
-//    scheduleDB wrap them in try/catch: a failed push must throw so the
-//    local row stays synced:false (retryPendingCoursePushes retries it),
-//    and a cloud delete of a never-synced row must throw "matched no row"
-//    so deleteCourse lifts the tombstone instead of retrying forever.
-//
-// What this module guarantees, so an uploaded material really enters BOTH
-// the local Dexie store and Supabase:
-//   1. Rows sent over the wire contain ONLY real course_materials columns.
-//      Local-only bookkeeping (pendingSync, …) is dropped by the explicit
-//      row mapping — an unknown column makes PostgREST reject the whole
-//      write (PGRST204), which is one way materials silently stopped
-//      reaching the cloud.
-//   2. Values are normalized before the push: non-UUID ids / uploaded_by,
-//      and unparseable dates would abort the write (22P02 / 22007). Bad
-//      values are corrected or nulled with a console warning instead.
-//   3. Every write is verified by reading the row back before success is
-//      reported — "the upsert returned no error" is not proof the row is
-//      actually there (RLS can make a written row invisible).
-//   4. Failures return a plain SyncResult so materialDB can keep the row
-//      locally with pendingSync = true and retry on the next reconcile.
-// ─────────────────────────────────────────────────────────────────────────────
 
 import { supabase } from "../auth/supabase";
 import type { Course, CourseMaterial } from "../types";
@@ -117,6 +87,16 @@ function resolveTenantId(tenantId?: string, scope = "sync"): string | undefined 
     return undefined;
   }
   return tenant ?? undefined;
+}
+
+/** Course-table tenant: courses.tenant_id is TEXT, so ANY non-empty id is
+ *  usable. The UUID-only guard above (correct for uuid columns) silently
+ *  disabled the whole course section when a tenant id was not a UUID. */
+function resolveCourseTenantId(tenantId?: string): string | undefined {
+  const tenant = tenantId ?? currentTenantId();
+  if (typeof tenant !== "string") return undefined;
+  const trimmed = tenant.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 /** Like toIntOrZero but keeps decimals (course amounts can be 250.50). */
@@ -459,34 +439,59 @@ export async function deleteScheduleFromSupabase(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Courses — used by sync.ts (fetch) and courseDB (push/delete). The column
-// set is the one the app already queries (UploadMaterials.tsx maps the same
-// fields from this table).
+// Courses — used by CourseManagement/sync.ts (fetch) and courseDB
+// (push/delete).
+//
+// v2: MATCHES THE REAL TABLE. The live public.courses table keeps the whole
+// course object in ONE `data` jsonb column and derives `name` from it:
+//
+//   create table public.courses (
+//     id uuid not null primary key,
+//     tenant_id text not null,
+//     course_id text null,
+//     assignment_id text null,
+//     data jsonb not null default '{}'::jsonb,
+//     updated_at timestamptz not null default now(),
+//     name text generated always as (nullif(btrim(data->>'name'), '')) stored,
+//     daily_room_url text null
+//   );
+//
+// The v1 section assumed a flat table with name/description/logo/
+// trainer_id/created_at/tuition_type/amount/start_date/period columns that
+// do not exist here. Consequences, all fixed below:
+//   - fetch: .order("created_at") (and the optional .eq("trainer_id", …))
+//     referenced non-existent columns → PostgREST PGRST204 → the fetch
+//     returned null → CourseManagement's cloud merge silently skipped →
+//     "No courses yet" although the rows sat in the database;
+//   - fetch: toCourse read flat columns → even a successful select mapped
+//     everything except id/tenant_id to empty strings;
+//   - push: toCourseRow wrote the flat columns AND inserted into `name`,
+//     which is GENERATED and can never be written → every push failed →
+//     locally created courses stayed "Pending" forever;
+//   - fetch/push guarded tenant ids with isUuid, but the column is TEXT —
+//     a non-UUID tenant id silently disabled the whole section.
+//
+// The v2 contract:
+//   - writes touch ONLY id, tenant_id, data, updated_at. Every course
+//     field lives inside data jsonb; name (generated), course_id,
+//     assignment_id and daily_room_url belong to whatever else writes this
+//     table and are never sent;
+//   - before overwriting, the existing row's data is pre-read and spread
+//     under ours, so re-pushing an imported course cannot DELETE jsonb
+//     keys the app does not know about — our keys win, theirs survive;
+//   - reads take fields out of data (camelCase or snake_case keys — an
+//     import may have written either), flat columns as a fallback for a
+//     future flat mirror, r.name (the generated column) as the last
+//     resort for the course name;
+//   - ordering is by updated_at, the only real timestamp column;
+//   - the trainer filter runs locally — the trainer id lives inside data
+//     and its key case varies, so a server-side jsonb filter would
+//     silently miss rows written with the other case.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const COURSES_TABLE = "courses";
 
-function toCourse(r: Record<string, unknown>): Course {
-  const logo = (r.logo as string | null) ?? "";
-  return {
-    id: String(r.id),
-    name: String(r.name ?? ""),
-    description: (r.description as string | null) ?? "",
-    logo,
-    tenantId: (r.tenant_id as string | null) ?? "",
-    trainerId: (r.trainer_id as string | null) ?? "",
-    createdAt: (r.created_at as string | null) ?? "",
-    tuitionType: (r.tuition_type as string | null) ?? "free",
-    amount: (r.amount as number | null) ?? 0,
-    startDate: (r.start_date as string | null) ?? "",
-    period: (r.period as string | null) ?? "",
-    mediaUrl: logo,
-    mediaType: "image",
-    mediaName: "course-logo",
-  };
-}
-
-/** Reads a field in either the app's camelCase or a cloud mirror's
+/** Reads a key in either the app's camelCase or a cloud mirror's
  *  snake_case (Dexie rows can hold either shape — see courseDB's
  *  getCoursesByTenant, which tolerates both). */
 function field(obj: Record<string, unknown>, camelKey: string): unknown {
@@ -494,25 +499,59 @@ function field(obj: Record<string, unknown>, camelKey: string): unknown {
   return obj[camelKey] ?? obj[snakeKey];
 }
 
-/** The allow-list for course writes: exactly the 10 columns of the courses
- *  table the app already reads. Derived app fields (mediaUrl, mediaType,
- *  mediaName) never reach PostgREST — mediaUrl folds back into logo. */
+/** Cloud row → Course. Fields come out of the `data` jsonb first (camelCase
+ *  or snake_case keys), flat columns as a fallback, and the generated
+ *  r.name as the last resort for the course name. */
+function toCourse(r: Record<string, unknown>): Course {
+  const data = (r.data ?? {}) as Record<string, unknown>;
+  const pick = (camelKey: string): unknown => field(data, camelKey) ?? field(r, camelKey);
+  const logo = String((pick("logo") as string | null) || (pick("mediaUrl") as string | null) || "");
+  return {
+    id: String(r.id),
+    name: String(pick("name") ?? ""),
+    description: (pick("description") as string | null) ?? "",
+    logo,
+    tenantId: (r.tenant_id as string | null) ?? "",
+    trainerId: (pick("trainerId") as string | null) ?? "",
+    createdAt: toIsoOrNull(pick("createdAt")) ?? (r.updated_at as string | null) ?? "",
+    tuitionType: (pick("tuitionType") as string | null) ?? "free",
+    amount: toNumberOrZero(pick("amount")),
+    startDate: (pick("startDate") as string | null) ?? "",
+    period: (pick("period") as string | null) ?? "",
+    mediaUrl: logo,
+    mediaType: "image",
+    mediaName: "course-logo",
+  };
+}
+
+/** The allow-list for course writes against the REAL table: exactly id,
+ *  tenant_id, data, updated_at. Every course field goes INSIDE the data
+ *  jsonb; the flat columns (name — generated, course_id, assignment_id,
+ *  daily_room_url) are never written. Derived app fields (mediaUrl,
+ *  mediaType, mediaName) fold back into logo. */
 function toCourseRow(course: Record<string, unknown>, tenantId: string): Record<string, unknown> {
   // "||" not "??": an empty-string logo must fall through to mediaUrl too.
-  const logo = String((field(course, "logo") as string | null) || (field(course, "mediaUrl") as string | null) || "").trim();
-  const trainerId = field(course, "trainerId");
-  return {
-    id: course.id, // validated by the caller
-    tenant_id: tenantId,
+  const logo = String(
+    (field(course, "logo") as string | null) || (field(course, "mediaUrl") as string | null) || "",
+  ).trim();
+  const data: Record<string, unknown> = {
     name: String(field(course, "name") ?? "").trim(),
     description: (field(course, "description") as string | null) || null,
     logo: logo || null,
-    trainer_id: isUuid(trainerId) ? trainerId : null,
-    created_at: toIsoOrNull(field(course, "createdAt")) ?? new Date().toISOString(),
-    tuition_type: (field(course, "tuitionType") as string | null) || "free",
+    // jsonb has no uuid constraint — a custom trainer id survives here even
+    // though the old flat trainer_id column could not hold it.
+    trainerId: (field(course, "trainerId") as string | null) ?? null,
+    createdAt: toIsoOrNull(field(course, "createdAt")) ?? new Date().toISOString(),
+    tuitionType: (field(course, "tuitionType") as string | null) || "free",
     amount: toNumberOrZero(field(course, "amount")),
-    start_date: toIsoOrNull(field(course, "startDate")) ?? null,
+    startDate: toIsoOrNull(field(course, "startDate")),
     period: (field(course, "period") as string | null) || null,
+  };
+  return {
+    id: course.id, // validated by the caller
+    tenant_id: tenantId,
+    data,
+    updated_at: new Date().toISOString(),
   };
 }
 
@@ -520,8 +559,9 @@ function toCourseRow(course: Record<string, unknown>, tenantId: string): Record<
  *  failure — courseDB's pushCourseRow wraps this in try/catch: the catch is
  *  what keeps the Dexie row synced:false so retryPendingCoursePushes picks
  *  it up again. tenantId is optional — falls back to the signed-in user's
- *  tenant. Typed loosely on purpose: courseDB's Course type is not visible
- *  here; the allow-list above keeps the write safe. */
+ *  tenant, and ANY non-empty id is accepted (courses.tenant_id is TEXT).
+ *  Typed loosely on purpose: courseDB's Course type is not visible here;
+ *  the allow-list above keeps the write safe. */
 export async function pushCourseToSupabase(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   course: any,
@@ -530,7 +570,7 @@ export async function pushCourseToSupabase(
   if (isOfflineLogin()) {
     throw new Error("offline sign-in — Supabase unreachable, will retry");
   }
-  const tenant = resolveTenantId(tenantId, "courses");
+  const tenant = resolveCourseTenantId(tenantId);
   if (!tenant) {
     throw new Error(`no usable tenant id (argument: ${JSON.stringify(tenantId ?? null)})`);
   }
@@ -538,11 +578,31 @@ export async function pushCourseToSupabase(
   if (!isUuid(entity.id)) {
     throw new Error(`course id "${String(entity.id ?? "")}" is not a UUID`);
   }
-  if (!String(entity.name ?? "").trim()) {
+  if (!String(field(entity, "name") ?? "").trim()) {
     throw new Error("course name is empty");
   }
 
   const row = toCourseRow(entity, tenant);
+
+  // Pre-read the existing row and spread its data under ours: a re-push of
+  // an imported course must not DELETE jsonb keys the app does not know
+  // about — our keys win, unknown keys survive.
+  const { data: existing, error: preError } = await supabase
+    .from(COURSES_TABLE)
+    .select("id, data")
+    .eq("id", row.id)
+    .maybeSingle();
+  if (preError) throw new Error(`pre-read failed: ${describeError(preError)}`);
+  if (existing) {
+    const cloudData = (existing as Record<string, unknown>).data;
+    if (cloudData && typeof cloudData === "object") {
+      row.data = {
+        ...(cloudData as Record<string, unknown>),
+        ...(row.data as Record<string, unknown>),
+      };
+    }
+  }
+
   const { error } = await supabase.from(COURSES_TABLE).upsert(row, { onConflict: "id" });
   if (error) throw new Error(describeError(error));
 
@@ -563,38 +623,52 @@ export async function pushCourseToSupabase(
 /** Delete one course row (verified, THROWS). Never-synced rows throw
  *  "matched no row …", which deleteCourse's catch matches with
  *  /matched no row/i to lift the tombstone; tenantId is optional like the
- *  schedule delete — resolved from the signed-in user, unscoped as a last
- *  resort. */
+ *  schedule delete — resolved from the signed-in user, any non-empty id
+ *  accepted (the column is text). */
 export async function deleteCourseFromSupabase(
   id: string,
   tenantId?: string,
 ): Promise<void> {
-  await verifiedDeleteStrict(COURSES_TABLE, id, resolveTenantId(tenantId, "courses"));
+  await verifiedDeleteStrict(COURSES_TABLE, id, resolveCourseTenantId(tenantId));
 }
 
 /**
  * Fetch all courses of one tenant (optionally only one trainer's).
  * Returns null (never []) on ANY failure, same convention as the materials
- * fetch, so sync.ts can treat it as "offline / not synced" and keep local
+ * fetch, so callers can treat it as "offline / not synced" and keep local
  * data untouched.
+ *
+ * v2 details that matter against the real table:
+ *  - orders by updated_at — .order("created_at") hit a column that does
+ *    not exist and made this whole fetch fail with PGRST204, which is why
+ *    CourseManagement showed nothing while the rows were in the database;
+ *  - the trainer filter is LOCAL: the trainer id lives inside the data
+ *    jsonb and its key case varies (we write trainerId, an import may have
+ *    written trainer_id), so a server-side jsonb filter would silently
+ *    miss rows. Course lists are small — one round trip, then filter.
  */
 export async function fetchCoursesFromSupabase(
   tenantId: string,
   trainerId?: string,
 ): Promise<Course[] | null> {
   if (isOfflineLogin()) return null;
-  if (!isUuid(tenantId)) {
-    console.warn("[courses] fetch skipped — tenantId is not a UUID", { tenantId });
+  const tenant = (tenantId ?? "").trim();
+  if (!tenant) {
+    console.warn("[courses] fetch skipped — no tenant id in session");
     return null;
   }
-  let query = supabase.from(COURSES_TABLE).select("*").eq("tenant_id", tenantId);
-  if (isUuid(trainerId)) query = query.eq("trainer_id", trainerId);
-  const { data, error } = await query.order("created_at", { ascending: true });
+  const { data, error } = await supabase
+    .from(COURSES_TABLE)
+    .select("id, tenant_id, data, updated_at, name")
+    .eq("tenant_id", tenant)
+    .order("updated_at", { ascending: true });
   if (error) {
     console.warn("[courses] fetch failed:", describeError(error));
     return null;
   }
-  return (data ?? []).map((r: Record<string, unknown>) => toCourse(r));
+  const courses = (data ?? []).map((r: Record<string, unknown>) => toCourse(r));
+  const trainer = (trainerId ?? "").trim();
+  return trainer ? courses.filter((c) => c.trainerId === trainer) : courses;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -615,3 +689,5 @@ export async function verifyMaterialInSupabase(
     .maybeSingle();
   return !!data && (!isUuid(tenantId) || String((data as Record<string, unknown>).tenant_id) === tenantId);
 }
+
+
