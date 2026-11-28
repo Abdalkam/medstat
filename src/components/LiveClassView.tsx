@@ -1,388 +1,306 @@
-/* ============================================================================
- * src/components/LiveClassView.tsx
- * Renders the material that is live right now: PDF (page N), video, audio,
- * image — and a download card for PPTX/Word which browsers cannot render.
- *
- * Accepts EVERY source shape the app produces:
- *   - data: URLs                     ("data:application/pdf;base64,…")
- *   - raw base64                     ("JVBER…" / "iVBORw0KGgo…" / "SUQz…")
- *   - raw PDF text                   ("%PDF-1.7 …")
- *   - http(s) URLs                   (Supabase Storage signed/public URLs)
- *
- * FIXES over the previous version:
- *   1. PDFs / media are converted from base64 or data: URLs into Blob object
- *      URLs before being handed to <iframe>/<video>. Chrome and Safari are
- *      far more reliable rendering blob: PDFs inside an iframe than giant
- *      data: URLs (and raw "%PDF" text never worked at all).
- *   2. A small "Open in new tab" escape hatch sits on the PDF — iOS Safari
- *      cannot render PDFs in an iframe at all, so users can always get to
- *      the document.
- *   3. Image/PDF/audio sniffing from the base64 header when file_type is
- *      generic ("application/octet-stream").
- *   4. A dedicated "syncing" state when the material row is known but its
- *      file bytes have not arrived yet (large base64 rows take a moment).
- *   5. Office files hosted on http(s) get an optional in-browser preview via
- *      Microsoft's Office viewer (opt-in click; only for already-public URLs).
- * ========================================================================== */
-import { useEffect, useMemo, useState } from "react";
+// src/components/LiveClassView.tsx
+// ─────────────────────────────────────────────────────────────────────────────
+// The live-class CONTENT window. Renders ONLY the material itself — by
+// design it shows NO material/document title and NO "Open PDF / Open PPT"-
+// style links or buttons anywhere: the classroom chrome (app bar, page
+// pill) already says where you are, and the viewer's own file-name header
+// is hidden where the browser allows it (Chrome's built-in PDF viewer
+// honors #toolbar=0, which is what kept displaying the document name
+// inside the classroom).
+//
+// Rendering map:
+//   PDF    → inline viewer, jumps to props.page (#page=N) so trainer and
+//            trainees all sit on the same page (the trainer's stepper
+//            pushes live_presentations.current_page)
+//   image / video / audio → native elements, contained
+//   Word / PowerPoint / Excel → Microsoft's Office web viewer (needs the
+//            file's public http URL; embedded base64 copies cannot be
+//            fetched by that service)
+//   anything else / no URL → a neutral placeholder with NO file details
+//
+// Drop-in compatible with the previous component: same two props
+// (material, page), used by TrainerLiveClassroom and the trainee
+// Classroom.
+// ─────────────────────────────────────────────────────────────────────────────
+
+import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
 import type { CourseMaterial } from "../types";
 
-interface Props {
-  material: CourseMaterial & { file_data?: string };
-  page: number;
+/* Material Design 3 (Material You) light scheme — same tokens as
+   CourseManagement, so the whole app reads as one system. */
+const C = {
+  primary: "#0B57D0",
+  primaryContainer: "#D3E3FD",
+  onPrimaryContainer: "#041E49",
+  surface: "#FFFFFF",
+  onSurface: "#1F1F1F",
+  onSurfaceVariant: "#444746",
+  surfaceVariant: "#E9EEF6",
+  outlineVariant: "#C4C7C5",
+};
+const FONT =
+  "'Google Sans', 'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+
+const OFFICE_TYPE_RE =
+  /(powerpoint|presentation|msword|wordprocessing|spreadsheet|excel|officedocument)/i;
+const OFFICE_NAME_RE = /\.(pptx?|docx?|xlsx?)$/i;
+const PDF_NAME_RE = /\.pdf$/i;
+
+function isHttpUrl(u?: string | null): boolean {
+  return !!u && /^https?:\/\//i.test(u);
 }
 
-/* ---------------- source resolution helpers ---------------- */
+type Kind = "pdf" | "image" | "video" | "audio" | "office" | "none";
 
-function base64Body(value: string): string {
-  return value.replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
+function classify(m: CourseMaterial | null): Kind {
+  if (!m) return "none";
+  const type = String(m.fileType ?? "").toLowerCase();
+  const name = String(m.fileName ?? "").toLowerCase();
+  if (type.includes("pdf") || PDF_NAME_RE.test(name)) return "pdf";
+  if (type.startsWith("image/")) return "image";
+  if (type.startsWith("video/")) return "video";
+  if (type.startsWith("audio/")) return "audio";
+  if (OFFICE_TYPE_RE.test(type) || OFFICE_NAME_RE.test(name)) return "office";
+  return "none";
 }
 
-function isProbablyBase64(value: string): boolean {
-  return value.length > 64 && /^[A-Za-z0-9+/]+={0,2}$/.test(value);
-}
-
-const IMAGE_BASE64_HEADERS = ["/9j/", "iVBORw0KGgo", "R0lGOD", "UklGR"]; // jpeg/png/gif/webp
-const AUDIO_BASE64_HEADERS = ["SUQz", "//u"]; // mp3 (ID3 / frame sync)
-
-function blobFrom(bytes: Uint8Array, mime: string): Blob {
-  // Copy into a plain ArrayBuffer-backed view (TS 5.7+ BlobPart typing).
-  const copy = new Uint8Array(bytes.length);
-  copy.set(bytes);
-  return new Blob([copy.buffer as ArrayBuffer], { type: mime });
-}
-
-function base64ToBlob(base64: string, mime: string): Blob | null {
-  try {
-    const bin = atob(base64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return blobFrom(bytes, mime);
-  } catch {
-    return null;
-  }
-}
-
-/* ---------------- component ---------------- */
-
-export default function LiveClassView({ material, page }: Props) {
-  // Aggressively check for file data. Sometimes it's mapped to file_data,
-  // fileUrl, or file_url — accept all three (plus title/fileName fallbacks).
-  const rawFileData: string =
-    material.file_data || material.fileUrl || (material as { file_url?: string }).file_url || "";
-  const fileType: string =
-    material.fileType || (material as { file_type?: string }).file_type || "";
-  const fileName: string =
-    material.fileName || (material as { file_name?: string }).file_name || material.title || "file";
-
-  // FIX: support direct URLs (Supabase Storage signed/public URLs) alongside
-  // data: URLs and raw base64 — without this, URL-based materials never render.
-  const isHttpUrl = rawFileData.startsWith("http");
-  const isDataUrl = rawFileData.startsWith("data:");
-
-  // ---- type detection (field first, then base64/data-URL header sniffing) --
-  const isPdf =
-    fileType.includes("pdf") ||
-    rawFileData.startsWith("data:application/pdf") ||
-    rawFileData.startsWith("JVBER") ||
-    rawFileData.startsWith("%PDF");
-
-  const isVideo =
-    fileType.includes("video") || rawFileData.startsWith("data:video/");
-
-  const isAudio =
-    fileType.includes("audio") ||
-    rawFileData.startsWith("data:audio/") ||
-    (!isPdf && AUDIO_BASE64_HEADERS.some((h) => rawFileData.startsWith(h)));
-
-  const isImage =
-    fileType.includes("image") ||
-    rawFileData.startsWith("data:image/") ||
-    (!isPdf && !isVideo && !isAudio && IMAGE_BASE64_HEADERS.some((h) => rawFileData.startsWith(h)));
-
-  const isPptx =
-    fileType.includes("presentation") ||
-    fileType.includes("powerpoint") ||
-    fileType.includes("ppt") ||
-    fileName.toLowerCase().endsWith(".pptx") ||
-    fileName.toLowerCase().endsWith(".ppt");
-  const isWord =
-    fileType.includes("word") ||
-    fileType.includes("officedocument.wordprocessingml") ||
-    fileName.toLowerCase().endsWith(".docx") ||
-    fileName.toLowerCase().endsWith(".doc");
-
-  const mime = isPdf
-    ? "application/pdf"
-    : isVideo
-      ? "video/mp4"
-      : isAudio
-        ? "audio/mpeg"
-        : isImage
-          ? "image/png"
-          : "application/octet-stream";
-
-  /* FIX: convert data:/base64/%PDF sources into a blob: object URL once per
-   * payload. blob: URLs render far more reliably in iframes (PDF viewers)
-   * and <video>/<audio> elements across Chrome / Edge / Safari / Firefox. */
-  const [blobSrc, setBlobSrc] = useState<string>("");
-  useEffect(() => {
-    if (!rawFileData || isHttpUrl || !(isPdf || isVideo || isAudio || isImage)) {
-      setBlobSrc("");
-      return;
-    }
-    let cancelled = false;
-    let created: string | null = null;
-
-    (async () => {
-      try {
-        if (isDataUrl) {
-          const res = await fetch(rawFileData); // data: URLs are fetchable
-          created = URL.createObjectURL(await res.blob());
-        } else if (rawFileData.startsWith("%PDF")) {
-          // Raw PDF text (not base64) — encode the bytes directly.
-          created = URL.createObjectURL(blobFrom(new TextEncoder().encode(rawFileData), mime));
-        } else if (isProbablyBase64(rawFileData)) {
-          created = URL.createObjectURL(base64ToBlob(base64Body(rawFileData), mime) as Blob);
-        }
-      } catch {
-        created = null; // fall back to the inline src below
-      }
-      if (!cancelled && created) setBlobSrc(created);
-    })();
-
-    return () => {
-      cancelled = true;
-      if (created) URL.revokeObjectURL(created);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rawFileData]);
-
-  const containerStyle: React.CSSProperties = {
-    width: "100%",
-    height: "100%",
-    display: "flex",
-    overflow: "hidden",
-    borderRadius: "12px",
-    background: "#FFFFFF",
-  };
-
-  /* The src a media element should use, given a preferred prefix fallback. */
-  const resolvedSrc = useMemo(
-    () =>
-      blobSrc ||
-      (isHttpUrl || isDataUrl
-        ? rawFileData
-        : isPdf
-          ? `data:application/pdf;base64,${base64Body(rawFileData)}`
-          : `data:${mime};base64,${base64Body(rawFileData)}`),
-    [blobSrc, isHttpUrl, isDataUrl, isPdf, rawFileData, mime]
+/* ── Neutral placeholder — deliberately shows NO file name / title and no
+      open/download wording, per the live-classroom content contract. ── */
+function Placeholder({ icon, message }: { icon: ReactNode; message: string }) {
+  return (
+    <div
+      style={{
+        flex: 1,
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 12,
+        padding: 24,
+        textAlign: "center",
+        minWidth: 0,
+        minHeight: 0,
+      }}
+    >
+      <div
+        style={{
+          width: 56,
+          height: 56,
+          borderRadius: 18,
+          background: C.surfaceVariant,
+          color: C.onSurfaceVariant,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        {icon}
+      </div>
+      <p style={{ margin: 0, fontSize: 13.5, fontWeight: 500, color: C.onSurfaceVariant, maxWidth: 380, lineHeight: 1.55 }}>
+        {message}
+      </p>
+    </div>
   );
+}
 
-  /* ---- material known but bytes not synced yet ---- */
-  if (!rawFileData) {
+/* MD3 linear active indicator (indeterminate). */
+function LinearProgress() {
+  return (
+    <div style={{ height: 4, background: C.surfaceVariant, borderRadius: 2, overflow: "hidden", flexShrink: 0 }}>
+      <div
+        style={{
+          width: "40%",
+          height: "100%",
+          borderRadius: 2,
+          background: C.primary,
+          animation: "lcvSlide 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite",
+        }}
+      />
+    </div>
+  );
+}
+
+/* ── PDF pane ── the #page fragment syncs everyone to the same page and
+      toolbar=0 / navpanes=0 hide the built-in header (which would display
+      the FILE NAME inside the classroom). Chrome's viewer honors the
+      fragment on http(s) and blob URLs; a data: URL (offline embedded
+      copy) is converted to a blob URL first so the fragment works. ── */
+function PdfPane({ material, page }: { material: CourseMaterial; page: number }) {
+  const [src, setSrc] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    let objectUrl: string | null = null;
+    const url = String(material.fileUrl ?? "");
+    setSrc("");
+    setFailed(false);
+    setLoading(true);
+    (async () => {
+      if (!url) {
+        if (alive) {
+          setLoading(false);
+          setFailed(true);
+        }
+        return;
+      }
+      try {
+        let base = url;
+        if (url.startsWith("data:")) {
+          const blob = await (await fetch(url)).blob();
+          if (!alive) return;
+          objectUrl = URL.createObjectURL(blob);
+          base = objectUrl;
+        }
+        if (!alive) return;
+        setSrc(`${base}#page=${Math.max(1, page || 1)}&toolbar=0&navpanes=0`);
+      } catch {
+        if (!alive) return;
+        setLoading(false);
+        setFailed(true);
+      }
+    })();
+    return () => {
+      alive = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [material.id, material.fileUrl, page]);
+
+  if (failed || (!loading && !src)) {
     return (
-      <div style={{ ...containerStyle, justifyContent: "center", alignItems: "center", background: "#F2F2F7" }}>
-        <div style={{ textAlign: "center", color: "#1C1C1E", background: "#FFFFFF", padding: "40px", borderRadius: "16px", boxShadow: "0 4px 12px rgba(0,0,0,0.05)", maxWidth: "400px" }}>
-          <div style={{ width: 48, height: 48, margin: "0 auto 16px", border: "4px solid rgba(10,132,255,0.2)", borderTopColor: "#0A84FF", borderRadius: "50%", animation: "lcvspin 0.9s linear infinite" }} />
-          <h3 style={{ margin: "0 0 8px 0", fontSize: "18px", fontWeight: "600" }}>{material.title || "File"}</h3>
-          <p style={{ margin: 0, fontSize: "14px", color: "#8E8E93" }}>Syncing file from the trainer… this can take a moment for large documents.</p>
-        </div>
-        <style>{`@keyframes lcvspin { to { transform: rotate(360deg); } }`}</style>
-      </div>
+      <Placeholder
+        icon={<PageIcon />}
+        message="This page needs its online copy — reconnect to display it."
+      />
     );
   }
-
-  /* ---- PDF ---- */
-  if (isPdf) {
-    return (
-      <div style={{ width: "100%", height: "100%", overflow: "hidden", background: "#FFFFFF", borderRadius: 0, position: "relative" }}>
+  return (
+    <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
+      {loading && <LinearProgress />}
+      {src && (
         <iframe
-          key={material.id}
-          src={`${resolvedSrc}#page=${page}&zoom=page-width&view=FitH&toolbar=0&navpanes=0`}
-          title={material.title || "PDF"}
-          style={{
-            width: "100%",
-            height: "100%",
-            border: "none",
-            outline: "none",
-            display: "block",
-            background: "#FFFFFF",
-            colorScheme: "light",
-          }}
-          allowFullScreen
+          key={`${material.id}-${page}`}
+          src={src}
+          title="Page"
+          onLoad={() => setLoading(false)}
+          style={{ flex: 1, width: "100%", border: "none", background: C.surface }}
         />
-        {/* FIX: iOS Safari cannot show PDFs inside an iframe — always give an
-            escape hatch that opens the document in a real tab. */}
-        <a
-          href={resolvedSrc}
-          target="_blank"
-          rel="noreferrer"
-          title="Open PDF in a new tab"
-          style={{
-            position: "absolute",
-            top: 10,
-            right: 10,
-            zIndex: 5,
-            display: "inline-flex",
-            alignItems: "center",
-            gap: 6,
-            padding: "7px 12px",
-            background: "rgba(28,28,30,0.75)",
-            backdropFilter: "blur(12px)",
-            color: "#FFFFFF",
-            borderRadius: 10,
-            fontSize: 12,
-            fontWeight: "600",
-            textDecoration: "none",
-          }}
-        >
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-            <polyline points="15 3 21 3 21 9" />
-            <line x1="10" y1="14" x2="21" y2="3" />
-          </svg>
-          Open PDF
-        </a>
-      </div>
+      )}
+    </div>
+  );
+}
+
+/* ── Office pane ── Word / PowerPoint / Excel render through the Office
+      web viewer, which needs the file's public http URL. NO title bar and
+      NO "Open original"/"Download file" links — just the document. ── */
+function OfficePane({ material }: { material: CourseMaterial }) {
+  const src = String(material.fileUrl ?? "");
+  if (isHttpUrl(src)) {
+    const embed = `https://view.officeapps.live.com/op/embed.aspx?src=${encodeURIComponent(src)}`;
+    return (
+      <iframe
+        key={material.id}
+        src={embed}
+        title="Page"
+        style={{ flex: 1, width: "100%", border: "none", background: C.surface }}
+        allowFullScreen
+      />
     );
   }
+  return (
+    <Placeholder
+      icon={<PageIcon />}
+      message="This page needs its online copy — reconnect to display it."
+    />
+  );
+}
 
-  /* ---- Video ---- */
-  if (isVideo) {
-    return (
-      <div style={{ ...containerStyle, alignItems: "center", justifyContent: "center", background: "#000000" }}>
-        <video
-          key={material.id}
-          src={resolvedSrc}
-          controls
-          autoPlay
-          style={{
-            width: "100%",
-            height: "100%",
-            objectFit: "contain",
-            border: "none",
-            outline: "none",
-            display: "block",
-            borderRadius: "12px",
-          }}
-        >
-          Your browser does not support the video tag.
-        </video>
-      </div>
-    );
-  }
+/* MD3 outline icons. */
+function PageIcon() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+      <polyline points="14 2 14 8 20 8" />
+    </svg>
+  );
+}
+function SlideIcon() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2" y="4" width="20" height="14" rx="2" />
+      <line x1="8" y1="21" x2="16" y2="21" />
+      <line x1="12" y1="18" x2="12" y2="21" />
+    </svg>
+  );
+}
 
-  /* ---- Audio ---- */
-  if (isAudio) {
-    return (
-      <div style={{ ...containerStyle, justifyContent: "center", alignItems: "center", background: "#F2F2F7" }}>
-        <div style={{ textAlign: "center", color: "#1C1C1E", background: "#FFFFFF", padding: "32px", borderRadius: "16px", boxShadow: "0 4px 12px rgba(0,0,0,0.05)" }}>
-          <svg width="64" height="64" viewBox="0 0 24 24" fill="#AF52DE" style={{ marginBottom: 16 }}>
-            <path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z" />
-          </svg>
-          <h3 style={{ margin: "0 0 16px 0", fontSize: "18px", fontWeight: "600" }}>{material.title || "Audio"}</h3>
-          <audio src={resolvedSrc} controls autoPlay style={{ width: "300px", outline: "none" }}>
-            Your browser does not support the audio element.
-          </audio>
+export default function LiveClassView({
+  material,
+  page = 1,
+}: {
+  material?: CourseMaterial | null;
+  page?: number;
+}) {
+  const m = material ?? null;
+  const kind = classify(m);
+  return (
+    <div
+      style={{
+        flex: 1,
+        display: "flex",
+        flexDirection: "column",
+        background: C.surface,
+        minWidth: 0,
+        minHeight: 0,
+        fontFamily: FONT,
+      }}
+    >
+      <style>{`@keyframes lcvSlide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }`}</style>
+      {kind === "pdf" && m && <PdfPane material={m} page={page} />}
+      {kind === "image" && m && (
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", padding: 12, minWidth: 0, minHeight: 0 }}>
+          <img
+            src={String(m.fileUrl ?? "")}
+            alt="Page"
+            style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", borderRadius: 6 }}
+          />
         </div>
-      </div>
-    );
-  }
-
-  /* ---- Image ---- */
-  if (isImage) {
-    return (
-      <div style={{ ...containerStyle, background: "#FFFFFF" }}>
-        <img
-          key={material.id}
-          src={resolvedSrc}
-          alt={material.title || "Image"}
-          style={{
-            width: "100%",
-            height: "100%",
-            objectFit: "contain",
-            border: "none",
-            outline: "none",
-            display: "block",
-            borderRadius: "12px",
-          }}
-        />
-      </div>
-    );
-  }
-
-  /* ---- PPTX / Word — not natively renderable in browsers ---- */
-  if ((isPptx || isWord) && rawFileData) {
-    const downloadSrc =
-      isHttpUrl || isDataUrl
-        ? rawFileData
-        : isProbablyBase64(rawFileData)
-          ? `data:application/octet-stream;base64,${base64Body(rawFileData)}`
-          : rawFileData;
-    const officeViewerSrc = isHttpUrl
-      ? `https://view.officeapps.live.com/op/view.aspx?src=${encodeURIComponent(resolvedSrc)}`
-      : "";
-    return (
-      <div style={{ ...containerStyle, justifyContent: "center", alignItems: "center", background: "#F2F2F7" }}>
-        <div style={{ textAlign: "center", color: "#1C1C1E", background: "#FFFFFF", padding: "40px", borderRadius: "16px", boxShadow: "0 4px 12px rgba(0,0,0,0.05)", maxWidth: "400px" }}>
-          <svg width="64" height="64" viewBox="0 0 24 24" fill={isPptx ? "#FF9F0A" : "#0A84FF"} style={{ marginBottom: 16 }}>
-            {isPptx ? (
-              <path d="M4 5a2 2 0 0 1 2-2h8l6 6v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5z" opacity="0.9" />
-            ) : (
-              <path d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" opacity="0.9" />
-            )}
-          </svg>
-          <h3 style={{ margin: "0 0 8px 0", fontSize: "18px", fontWeight: "600" }}>{material.title || "File"}</h3>
-          <p style={{ margin: "0 0 16px 0", fontSize: "14px", color: "#8E8E93" }}>Web browsers cannot natively render PowerPoint or Word files.</p>
-          <p style={{ margin: "0 0 24px 0", fontSize: "14px", color: "#8E8E93" }}>
-            For the best live presentation experience, please upload <strong>PDFs</strong> or <strong>Images</strong>.
-          </p>
-          <div style={{ display: "flex", flexDirection: "column", gap: "10px", alignItems: "center" }}>
-            <a
-              href={downloadSrc}
-              download={fileName}
-              target={isHttpUrl ? "_blank" : undefined}
-              rel={isHttpUrl ? "noreferrer" : undefined}
-              style={{
-                display: "inline-block",
-                padding: "12px 24px",
-                background: "#0A84FF",
-                color: "#fff",
-                textDecoration: "none",
-                borderRadius: "10px",
-                fontWeight: "600",
-                fontSize: "15px",
-              }}
-            >
-              Download File
-            </a>
-            {officeViewerSrc && (
-              <a
-                href={officeViewerSrc}
-                target="_blank"
-                rel="noreferrer"
-                style={{ fontSize: "13px", color: "#0A84FF", textDecoration: "none", fontWeight: "600" }}
-              >
-                Preview in browser (Office viewer)
-              </a>
-            )}
+      )}
+      {kind === "video" && m && (
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", background: "#000000", minWidth: 0, minHeight: 0 }}>
+          <video controls playsInline src={String(m.fileUrl ?? "")} style={{ maxWidth: "100%", maxHeight: "100%" }} />
+        </div>
+      )}
+      {kind === "audio" && m && (
+        <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24, minWidth: 0, minHeight: 0 }}>
+          <div
+            style={{
+              background: C.surfaceVariant,
+              borderRadius: 24,
+              padding: "28px 32px",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 18,
+              boxShadow: "0 1px 2px 0 rgba(0,0,0,0.10), 0 1px 3px 1px rgba(0,0,0,0.07)",
+              maxWidth: "100%",
+            }}
+          >
+            <SlideIcon />
+            <audio controls src={String(m.fileUrl ?? "")} style={{ width: 300, maxWidth: "70vw" }} />
           </div>
         </div>
-      </div>
-    );
-  }
-
-  /* ---- Fallback ---- */
-  return (
-    <div style={{ ...containerStyle, justifyContent: "center", alignItems: "center", background: "#F2F2F7" }}>
-      <div style={{ textAlign: "center", color: "#1C1C1E", background: "#FFFFFF", padding: "40px", borderRadius: "16px", boxShadow: "0 4px 12px rgba(0,0,0,0.05)", maxWidth: "400px" }}>
-        <svg width="64" height="64" viewBox="0 0 24 24" fill="#8E8E93" style={{ marginBottom: 16 }}>
-          <path d="M6 2h9l5 5v13a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm8 1.5V8h4.5L14 3.5z" />
-        </svg>
-        <h3 style={{ margin: "0 0 8px 0", fontSize: "18px", fontWeight: "600" }}>{material.title || "File"}</h3>
-        <p style={{ margin: "0 0 24px 0", fontSize: "14px", color: "#8E8E93" }}>Live preview is not available for this file type.</p>
-      </div>
+      )}
+      {kind === "office" && m && <OfficePane material={m} />}
+      {kind === "none" && (
+        <Placeholder
+          icon={<PageIcon />}
+          message={m ? "This page type is not shown in the live view yet." : "Nothing is being presented right now."}
+        />
+      )}
     </div>
   );
 }

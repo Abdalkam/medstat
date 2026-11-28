@@ -1,7 +1,11 @@
 // src/trainer/TrainerLiveClassroom.tsx
-// TRAINER live classroom: session control, blackboard with drawing tools,
-// uploaded-material (lesson pages) controls, per-learner mic/cam permissions,
-// raised hands, and the trainer's own AV bar.
+// v2 — Material You (MD3) restyle + clean content window. The classroom
+// canvas now renders through the rewritten LiveClassView for EVERY
+// material type (PDF, image, audio/video AND Word/PPT/Excel): the old
+// OfficeDocViewer header — which drew the material TITLE and an
+// "Open original" link INSIDE the live class view window — is removed.
+// All classroom logic (mapMaterial, realtime, polling, Daily, blackboard,
+// permissions) is unchanged.
 import React, { useEffect, useState, useRef, useCallback, useMemo } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import type { CourseMaterial, LivePresentation, User, BusinessSettings, Stroke } from "../types";
@@ -17,7 +21,32 @@ import { getCourseMaterials } from "../database/materialDB";
 import { startLiveSession, endLiveSession, getLiveSession } from "../database/liveSessionDB";
 import { startPresentation, getLivePresentation, updatePresentation, clearPresentation } from "../database/livePresentationDB";
 
-const C = { textPrimary: "#1C1C1E", textTertiary: "#8E8E93", bg: "#F2F2F7", card: "#FFFFFF", separator: "#E5E5EA", medBlue: "#007AFF", medBlueBg: "#E8F2FF", red: "#FF3B30", redBg: "#FFEFEE", purple: "#AF52DE", purpleBg: "#F5F0FF", orange: "#FF9F0A", orangeBg: "#FFF6EB", green: "#34C759", greenBg: "#EAF9EE", iosBtnBg: "#E5E5EA", panelBg: "#F8F9FA" };
+/* Material Design 3 (Material You) light scheme — same tokens as
+   CourseManagement / UploadMaterials, on the legacy key names so every
+   style reference keeps working. */
+const C = {
+  textPrimary: "#1F1F1F", // onSurface
+  textTertiary: "#444746", // onSurfaceVariant
+  bg: "#F8FAFD", // background
+  card: "#FFFFFF", // surface
+  panelBg: "#F0F4F9", // surface container
+  separator: "#E1E6ED", // outline variant
+  medBlue: "#0B57D0", // primary
+  medBlueBg: "#D3E3FD", // primary container
+  red: "#B3261E",
+  redBg: "#F9DEDC",
+  purple: "#6750A4", // secondary
+  purpleBg: "#EADDFF", // secondary container
+  orange: "#B06000",
+  orangeBg: "#FEF7E0",
+  green: "#146C2E",
+  greenBg: "#E6F4EA",
+  iosBtnBg: "#E9EEF6", // surfaceVariant — neutral tonal button
+  inverseSurface: "#2D2F31",
+};
+const FONT = "'Google Sans', 'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
+const ELEV_1 = "0 1px 2px 0 rgba(0,0,0,0.10), 0 1px 3px 1px rgba(0,0,0,0.07)";
+const MOTION = "all 0.2s cubic-bezier(0.2, 0, 0, 1)";
 
 // Daily room URLs resolved from Supabase (see getDailyRoomUrl). Kept per
 // page load so a URL updated in the DB is picked up on the next reload.
@@ -57,7 +86,7 @@ window.activeTrainerCourse = window.activeTrainerCourse || undefined;
 function mapMaterial(m: Record<string, unknown>): CourseMaterial {
   /* course_materials is the DOC-STORE shape ({ id, tenant_id, course_id,
      data jsonb, updated_at }) — the material itself lives in row.data (written
-     by supabaseCourseSync.toPayload as the local camelCase shape). Legacy
+     by supabaseCourseSync.toRow as the local camelCase shape). Legacy
      relational columns are still tolerated. The old mapper read only
      relational columns, so every doc-store row mapped to "Untitled" with no
      file URL — the live classroom could not display cloud-fetched pages. */
@@ -94,52 +123,12 @@ function offlineLoginSession(): boolean {
 }
 
 /* ── Office document display (Word / PowerPoint / Excel) ──────────────────
-   Browsers render PDF, images, video and audio natively — Word/PPT/Excel
-   they do not. Office pages are displayed through Microsoft's Office web
-   viewer, which fetches the file from its public URL (the 1-year signed
-   Storage URLs written by UploadMaterials qualify). Inline base64 copies
-   (the offline fallback) cannot be fetched by the viewer, so those show a
-   download card instead of a blank frame. */
-const OFFICE_TYPE_RE = /(powerpoint|presentation|msword|wordprocessing|spreadsheet|excel|officedocument)/i;
-const OFFICE_NAME_RE = /\.(pptx?|docx?|xlsx?)$/i;
-
-function isOfficeMaterial(m?: CourseMaterial | null): boolean {
-  if (!m) return false;
-  return OFFICE_TYPE_RE.test(String(m.fileType || "")) || OFFICE_NAME_RE.test(String(m.fileName || ""));
-}
-
-function isHttpUrl(u?: string | null): boolean {
-  return !!u && /^https?:\/\//i.test(u);
-}
-
-function OfficeDocViewer({ material }: { material: CourseMaterial }) {
-  const src = String(material.fileUrl || "");
-  const title = material.title || material.fileName || "Document";
-
-  if (!isHttpUrl(src)) {
-    return (
-      <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 14, padding: 24, background: C.card }}>
-        <div style={{ width: 64, height: 64, borderRadius: 16, background: C.orangeBg, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 30 }}>📊</div>
-        <div style={{ fontSize: 16, fontWeight: 700, color: C.textPrimary, textAlign: "center" }}>{title}</div>
-        <div style={{ fontSize: 13, color: C.textTertiary, textAlign: "center", maxWidth: 440, lineHeight: 1.55 }}>
-          Word, PowerPoint and Excel pages are displayed by the Office web viewer, which needs the file's cloud URL. This copy is offline-embedded or has no URL yet — reconnect and reopen this page, or download the file.
-        </div>
-        <a href={src} download={material.fileName || "material"} style={{ display: "inline-flex", alignItems: "center", gap: 8, padding: "10px 20px", borderRadius: 10, background: C.medBlue, color: "#FFFFFF", fontSize: 14, fontWeight: 600, textDecoration: "none" }}>Download file</a>
-      </div>
-    );
-  }
-
-  const embed = `https://view.officeapps.live.com/op/embed.aspx?src=${encodeURIComponent(src)}`;
-  return (
-    <div style={{ flex: 1, display: "flex", flexDirection: "column", background: C.card, overflow: "hidden" }}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "8px 14px", borderBottom: `1px solid ${C.separator}`, background: C.card, flexShrink: 0, minWidth: 0 }}>
-        <span style={{ fontSize: 13, fontWeight: 600, color: C.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", flex: 1, minWidth: 0 }}>{title}</span>
-        <a href={src} target="_blank" rel="noreferrer" style={{ fontSize: 12, fontWeight: 600, color: C.medBlue, textDecoration: "none", flexShrink: 0 }}>Open original</a>
-      </div>
-      <iframe key={material.id} src={embed} title={title} style={{ flex: 1, width: "100%", border: "none", background: "#FFFFFF" }} allowFullScreen />
-    </div>
-  );
-}
+   REMOVED in v2: the old OfficeDocViewer drew a header with the material
+   TITLE and an "Open original" link INSIDE the classroom view window.
+   Office pages are now embedded by the rewritten LiveClassView itself
+   (same Microsoft Office web viewer, needs the file's public http URL)
+   with NO title and NO open/download links — the trainer and trainee
+   sides share that one clean path. */
 
 /* Static blackboard font settings (no UI to change them yet). */
 const FONT_OPTIONS: FontOptions = {
@@ -331,7 +320,7 @@ export default function TrainerLiveClassroom() {
       if (liveSessErr) console.error("[live] live_session fetch failed:", liveSessErr.message);
       if (liveSess) {
         setSessionActive(liveSess.active);
-        await db.liveSessions.put({ id: liveSess.id, courseId, active: liveSess.active, trainerId: liveSess.trainer_id, startedAt: liveSess.started_at, updatedAt: liveSess.updated_at, createdAt: liveSess.created_at, tenantId: liveSess.tenant_id });
+        await db.liveSessions.put({ id: liveSess.id, courseId, active: liveSess.active, trainerId: liveSess.trainer_id, startedAt: liveSess.startedAt, updatedAt: liveSess.updatedAt, createdAt: liveSess.created_at, tenantId: liveSess.tenant_id });
       }
 
       const { data: livePres, error: livePresErr } = await supabase.from("live_presentations").select("*").eq("course_id", courseId).maybeSingle();
@@ -436,9 +425,10 @@ export default function TrainerLiveClassroom() {
 
   // Daily room resolution without the legacy Render backend (the Render
   // service is being phased out and its domain no longer resolves).
-  // Priority: per-course URL stored in Supabase (courses.daily_room_url),
-  // then a global VITE_DAILY_ROOM_URL fallback from .env. Mirrors the
-  // trainee side exactly so both ends always land in the same room.
+  // Priority: per-course URL stored in Supabase (courses.daily_room_url —
+  // a REAL column of the live courses table), then a global
+  // VITE_DAILY_ROOM_URL fallback from .env. Mirrors the trainee side
+  // exactly so both ends always land in the same room.
   async function getDailyRoomUrl() {
     if (!courseId) return null;
     const cached = dailyRoomCache.get(courseId);
@@ -573,7 +563,7 @@ export default function TrainerLiveClassroom() {
 
   function selectTool(tool: ToolType) { setActiveTool(tool); }
 
-  /* NEW: PDF page navigation. The Prev/Next buttons above move between
+  /* PDF page navigation. The Prev/Next buttons above move between
      uploaded materials; this moves INSIDE a multi-page PDF by pushing
      live_presentations.current_page, which LiveClassView turns into
      "#page=N" on the PDF for everyone in the room. */
@@ -693,13 +683,13 @@ export default function TrainerLiveClassroom() {
   );
 
   /* Sidebar card + section title styles, shared by every control group. */
-  const cardStyle: React.CSSProperties = { background: C.card, borderRadius: "14px", padding: "12px", boxShadow: "0 1px 3px rgba(0,0,0,0.05)", border: "1px solid rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", gap: "10px", flexShrink: 0 };
-  const sectionTitleStyle: React.CSSProperties = { fontSize: "12px", color: C.textTertiary, textTransform: "uppercase", fontWeight: "700", letterSpacing: "0.6px", margin: 0 };
+  const cardStyle: React.CSSProperties = { background: C.card, borderRadius: 16, padding: "12px", boxShadow: ELEV_1, border: "1px solid rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", gap: "10px", flexShrink: 0 };
+  const sectionTitleStyle: React.CSSProperties = { fontSize: "11px", color: C.textTertiary, textTransform: "uppercase", fontWeight: "700", letterSpacing: "0.8px", margin: 0, fontFamily: FONT };
 
-  const iosBtnStyle: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", padding: "10px", border: "none", borderRadius: "10px", flex: 1, cursor: "pointer", transition: "transform 0.1s ease, opacity 0.2s ease", boxShadow: "0 1px 2px rgba(0,0,0,0.05)", WebkitTapHighlightColor: "transparent" };
-  const toolBtnStyle = (isActive: boolean): React.CSSProperties => ({ width: "44px", height: "44px", borderRadius: "12px", border: "none", background: isActive ? "rgba(0, 165, 244, 0.2)" : "transparent", color: isActive ? "#00A5F4" : "#8E8E93", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.2s ease", flexShrink: 0 });
-  const permBtnStyle = (): React.CSSProperties => ({ border: "none", padding: "4px 8px", borderRadius: "6px", fontSize: "11px", fontWeight: "600", cursor: "pointer" });
-  const avBtnStyle: React.CSSProperties = { width: isMobile ? "44px" : "48px", height: isMobile ? "44px" : "48px", borderRadius: "50%", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "transform 0.1s ease", WebkitTapHighlightColor: "transparent", flexShrink: 0 };
+  const iosBtnStyle: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", padding: "10px", border: "none", borderRadius: 999, flex: 1, cursor: "pointer", transition: MOTION, boxShadow: "0 1px 2px rgba(0,0,0,0.05)", WebkitTapHighlightColor: "transparent", fontFamily: FONT };
+  const toolBtnStyle = (isActive: boolean): React.CSSProperties => ({ width: "44px", height: "44px", borderRadius: 12, border: "none", background: isActive ? C.medBlueBg : "transparent", color: isActive ? C.medBlue : C.textTertiary, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: MOTION, flexShrink: 0 });
+  const permBtnStyle = (): React.CSSProperties => ({ border: "none", padding: "5px 10px", borderRadius: 999, fontSize: "11px", fontWeight: "600", cursor: "pointer", fontFamily: FONT });
+  const avBtnStyle: React.CSSProperties = { width: isMobile ? "44px" : "48px", height: isMobile ? "44px" : "48px", borderRadius: "50%", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: MOTION, WebkitTapHighlightColor: "transparent", flexShrink: 0 };
   /* FIX: drawingActiveTool removed — the canvas DrawingBlackboard receives
      the REAL activeTool ("pen" | "eraser" | "text") and handles the text
      tool itself (place/edit/drag labels on the board, keyboard-friendly). */
@@ -711,30 +701,30 @@ export default function TrainerLiveClassroom() {
   const videoTileContainerStyle: React.CSSProperties = isVideoExpanded ? {
     position: "fixed", top: 0, left: 0, width: "100vw", height: "100vh", borderRadius: 0, overflow: "hidden", border: "none", zIndex: 1000, background: "#000"
   } : {
-    position: "absolute", bottom: isMobile ? "calc(78px + env(safe-area-inset-bottom, 0px))" : "32px", left: isMobile ? "10px" : "32px", width: isMobile ? "120px" : "200px", height: isMobile ? "84px" : "130px", borderRadius: isMobile ? 12 : 16, overflow: "hidden", border: "3px solid #FFFFFF", boxShadow: "0 8px 24px rgba(0,0,0,0.15)", zIndex: 10, background: "#000",
+    position: "absolute", bottom: isMobile ? "calc(78px + env(safe-area-inset-bottom, 0px))" : "32px", left: isMobile ? "10px" : "32px", width: isMobile ? "120px" : "200px", height: isMobile ? "84px" : "130px", borderRadius: isMobile ? 12 : 16, overflow: "hidden", border: `3px solid ${C.card}`, boxShadow: ELEV_1, zIndex: 10, background: "#000",
   };
 
   return (
-    <div className="tlc-root" style={{ display: "flex", flexDirection: "column", background: C.bg, overflow: "hidden" }}>
+    <div className="tlc-root" style={{ display: "flex", flexDirection: "column", background: C.bg, overflow: "hidden", fontFamily: FONT }}>
       <style>{`@keyframes avspin { to { transform: rotate(360deg); } }
 @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
 .tlc-root { height: 100vh; height: 100dvh; width: 100%; }`}</style>
       <DailyAudio />
 
-      {/* App Bar — white, logo + business identity left, trainer + controls right.
-          Responsive: phones hide the phone number and trainer name; all
-          tap targets stay ≥32px and the row never overflows. */}
+      {/* MD3 top app bar — surface, logo + business identity left, trainer
+          chip + panel toggles right. Responsive: phones hide the phone
+          number and trainer name; tap targets stay ≥32px, no overflow. */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: isMobile ? "8px 10px" : "10px 16px", background: C.card, borderBottom: `1px solid ${C.separator}`, flexShrink: 0, zIndex: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
           {safeLogo ? (
-            <img src={safeLogo} alt="Logo" style={{ width: 32, height: 32, borderRadius: 8, objectFit: "contain", background: "#FFFFFF", flexShrink: 0 }} />
+            <img src={safeLogo} alt="Logo" style={{ width: 32, height: 32, borderRadius: 12, objectFit: "contain", background: "#FFFFFF", flexShrink: 0 }} />
           ) : (
-            <div style={{ width: 32, height: 32, borderRadius: 8, background: C.medBlue, color: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 800, flexShrink: 0 }}>
+            <div style={{ width: 32, height: 32, borderRadius: 12, background: C.medBlue, color: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 700, flexShrink: 0 }}>
               {(settings?.businessName || "S").charAt(0).toUpperCase()}
             </div>
           )}
           <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-            <h1 style={{ margin: 0, fontSize: "16px", fontWeight: "700", color: C.textPrimary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{settings?.businessName || "SmartPages"}</h1>
+            <h1 style={{ margin: 0, fontSize: "16px", fontWeight: "600", color: C.textPrimary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{settings?.businessName || "SmartPages"}</h1>
             {settings?.phone && !isMobile && (
               <a href={`tel:${settings.phone}`} style={{ fontSize: "12px", color: C.textTertiary, textDecoration: "none", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{settings.phone}</a>
             )}
@@ -750,7 +740,7 @@ export default function TrainerLiveClassroom() {
               </div>
             )
           ) : (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.purpleBg, padding: "4px 12px", borderRadius: "20px", minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.purpleBg, padding: "4px 12px", borderRadius: 999, minWidth: 0 }}>
               {safeAvatar ? (
                 <img src={safeAvatar} alt="Trainer" style={{ width: 28, height: 28, borderRadius: "50%", objectFit: "cover", flexShrink: 0 }} />
               ) : (
@@ -763,13 +753,13 @@ export default function TrainerLiveClassroom() {
               </span>
             </div>
           )}
-          <button onClick={toggleSidebar} style={{ width: isMobile ? 32 : 36, height: isMobile ? 32 : 36, borderRadius: 9, background: isLeftCollapsed ? C.medBlueBg : "rgba(118, 118, 128, 0.12)", border: "none", cursor: "pointer", color: isLeftCollapsed ? C.medBlue : C.textPrimary, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }} title={isLeftCollapsed ? "Show controls" : "Hide controls"}>
+          <button onClick={toggleSidebar} style={{ width: isMobile ? 32 : 36, height: isMobile ? 32 : 36, borderRadius: 999, background: isLeftCollapsed ? C.medBlueBg : C.iosBtnBg, border: "none", cursor: "pointer", color: isLeftCollapsed ? C.medBlue : C.textPrimary, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: MOTION }} title={isLeftCollapsed ? "Show controls" : "Hide controls"}>
             <svg width={isMobile ? 18 : 20} height={isMobile ? 18 : 20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
           </button>
-          <button onClick={toggleChat} style={{ width: isMobile ? 32 : 36, height: isMobile ? 32 : 36, borderRadius: 9, background: isChatOpen ? C.purpleBg : "rgba(118, 118, 128, 0.12)", border: "none", cursor: "pointer", color: isChatOpen ? C.purple : C.textPrimary, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }} title={isChatOpen ? "Hide chat" : "Show chat"}>
+          <button onClick={toggleChat} style={{ width: isMobile ? 32 : 36, height: isMobile ? 32 : 36, borderRadius: 999, background: isChatOpen ? C.purpleBg : C.iosBtnBg, border: "none", cursor: "pointer", color: isChatOpen ? C.purple : C.textPrimary, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: MOTION }} title={isChatOpen ? "Hide chat" : "Show chat"}>
             <svg width={isMobile ? 18 : 20} height={isMobile ? 18 : 20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </button>
-          <button onClick={handleLogout} style={{ width: isMobile ? 32 : 36, height: isMobile ? 32 : 36, borderRadius: 9, background: C.redBg, border: "none", cursor: "pointer", color: C.red, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }} title="Logout">
+          <button onClick={handleLogout} style={{ width: isMobile ? 32 : 36, height: isMobile ? 32 : 36, borderRadius: 999, background: C.redBg, border: "none", cursor: "pointer", color: C.red, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: MOTION }} title="Logout">
             <svg width={isMobile ? 18 : 20} height={isMobile ? 18 : 20} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
           </button>
         </div>
@@ -799,47 +789,47 @@ export default function TrainerLiveClassroom() {
           {/* ── Session card ── */}
           <div style={cardStyle}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <button onClick={() => navigate("/trainer")} style={{ background: "none", border: "none", color: C.medBlue, cursor: "pointer", display: "flex", alignItems: "center", padding: 0, gap: "4px", fontSize: "14px", fontWeight: "600" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>Exit</button>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", padding: "4px 10px", borderRadius: "999px", background: sessionActive ? C.greenBg : C.bg, color: sessionActive ? C.green : C.textTertiary, fontSize: "11px", fontWeight: "700", letterSpacing: "0.5px" }}>
+              <button onClick={() => navigate("/trainer")} style={{ background: "none", border: "none", color: C.medBlue, cursor: "pointer", display: "flex", alignItems: "center", padding: 0, gap: "4px", fontSize: "14px", fontWeight: "600", fontFamily: FONT }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>Exit</button>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", padding: "4px 10px", borderRadius: 999, background: sessionActive ? C.greenBg : C.iosBtnBg, color: sessionActive ? C.green : C.textTertiary, fontSize: "11px", fontWeight: "700", letterSpacing: "0.5px" }}>
                 <span style={{ width: 7, height: 7, borderRadius: "50%", background: sessionActive ? C.green : C.textTertiary, animation: sessionActive ? "pulseDot 1.6s ease infinite" : undefined }} />
                 {sessionActive ? "LIVE" : "OFFLINE"}
               </span>
             </div>
             {sessionActive ? (
-              <button onClick={stopSession} style={{ width: "100%", padding: "10px", background: C.redBg, color: C.red, border: "none", borderRadius: "10px", fontWeight: "700", cursor: "pointer", fontSize: "13px" }}>End Class</button>
+              <button onClick={stopSession} style={{ width: "100%", padding: "10px", background: C.redBg, color: C.red, border: "none", borderRadius: 999, fontWeight: "700", cursor: "pointer", fontSize: "13px", fontFamily: FONT, transition: MOTION }}>End Class</button>
             ) : (
-              <button onClick={startSession} disabled={isConnecting} style={{ width: "100%", padding: "10px", background: C.medBlue, color: "#FFFFFF", border: "none", borderRadius: "10px", fontWeight: "700", cursor: "pointer", fontSize: "13px", opacity: isConnecting ? 0.6 : 1 }}>{isConnecting ? "Connecting…" : "Start Class"}</button>
+              <button onClick={startSession} disabled={isConnecting} style={{ width: "100%", padding: "10px", background: C.medBlue, color: "#FFFFFF", border: "none", borderRadius: 999, fontWeight: "700", cursor: "pointer", fontSize: "13px", fontFamily: FONT, opacity: isConnecting ? 0.6 : 1, transition: MOTION, boxShadow: "0 1px 3px rgba(11,87,208,0.3), 0 1px 2px rgba(11,87,208,0.2)" }}>{isConnecting ? "Connecting…" : "Start Class"}</button>
             )}
           </div>
 
           {/* ── Lesson card: current page, prev/next, blackboard toggle ── */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Lesson</p>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.bg, borderRadius: "10px", padding: "8px 10px" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.panelBg, borderRadius: 12, padding: "8px 10px" }}>
               <span style={{ fontSize: "12px", fontWeight: "600", color: C.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>
                 {isBlackboardMode ? "Blackboard" : presentation ? presentation.title : "No page selected"}
               </span>
               {!isBlackboardMode && materials.length > 0 && (
-                <span style={{ fontSize: "11px", fontWeight: "700", color: C.medBlue, background: C.medBlueBg, padding: "3px 8px", borderRadius: "999px", flexShrink: 0 }}>
+                <span style={{ fontSize: "11px", fontWeight: "700", color: C.medBlue, background: C.medBlueBg, padding: "3px 8px", borderRadius: 999, flexShrink: 0 }}>
                   {currentPageIndex >= 0 ? `${currentPageIndex + 1} / ${materials.length}` : `– / ${materials.length}`}
                 </span>
               )}
             </div>
             {presentation && !isBlackboardMode && (
-              <div style={{ display: "flex", background: C.bg, borderRadius: "10px", padding: "4px" }}>
-                <button onClick={() => changePage(-1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: "8px" }}>‹ Prev</button>
-                <button onClick={() => changePage(1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: "8px" }}>Next ›</button>
+              <div style={{ display: "flex", background: C.panelBg, borderRadius: 12, padding: "4px" }}>
+                <button onClick={() => changePage(-1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: 999, fontFamily: FONT }}>‹ Prev</button>
+                <button onClick={() => changePage(1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: 999, fontFamily: FONT }}>Next ›</button>
               </div>
             )}
-            {/* NEW: in-PDF page stepper (only for PDF materials) — pushes
+            {/* in-PDF page stepper (only for PDF materials) — pushes
                 current_page to every learner's viewer. */}
             {presentation && !isBlackboardMode && (presentation.fileType || "").toLowerCase().includes("pdf") && (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.bg, borderRadius: "10px", padding: "4px 10px" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.panelBg, borderRadius: 12, padding: "4px 10px" }}>
                 <span style={{ fontSize: "12px", fontWeight: "600", color: C.textTertiary }}>PDF page</span>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <button onClick={() => changePdfPage(-1)} style={{ width: 30, height: 30, borderRadius: "8px", border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }}>−</button>
+                  <button onClick={() => changePdfPage(-1)} style={{ width: 30, height: 30, borderRadius: 999, border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)", fontFamily: FONT }}>−</button>
                   <span style={{ fontSize: "13px", fontWeight: "700", color: C.textPrimary, minWidth: 22, textAlign: "center" }}>{liveState?.currentPage ?? 1}</span>
-                  <button onClick={() => changePdfPage(1)} style={{ width: 30, height: 30, borderRadius: "8px", border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }}>+</button>
+                  <button onClick={() => changePdfPage(1)} style={{ width: 30, height: 30, borderRadius: 999, border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)", fontFamily: FONT }}>+</button>
                 </div>
               </div>
             )}
@@ -849,22 +839,20 @@ export default function TrainerLiveClassroom() {
             </button>
           </div>
 
-          {/* ── Blackboard tools card — only while blackboard mode is on.
-              The old tool strip under the canvas moved here so every
-              control lives in the sidebar. ── */}
+          {/* ── Blackboard tools card — only while blackboard mode is on. ── */}
           {isBlackboardMode && (
             <div style={cardStyle}>
               <p style={sectionTitleStyle}>Blackboard Tools</p>
               <div style={{ display: "flex", gap: "8px" }}>
-                <button onClick={() => selectTool("pen")} title="Pen" style={{ ...toolBtnStyle(activeTool === "pen"), background: activeTool === "pen" ? "rgba(0, 165, 244, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg></button>
-                <button onClick={() => selectTool("eraser")} title="Eraser" style={{ ...toolBtnStyle(activeTool === "eraser"), background: activeTool === "eraser" ? "rgba(0, 165, 244, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 20H7L3 16C2.5 15.5 2.5 14.5 3 14L13 4L20 11L11 20"/></svg></button>
-                <button onClick={() => selectTool("text")} title="Text — name parts of the drawing" style={{ ...toolBtnStyle(activeTool === "text"), background: activeTool === "text" ? "rgba(175, 82, 222, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg></button>
+                <button onClick={() => selectTool("pen")} title="Pen" style={toolBtnStyle(activeTool === "pen")}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg></button>
+                <button onClick={() => selectTool("eraser")} title="Eraser" style={toolBtnStyle(activeTool === "eraser")}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 20H7L3 16C2.5 15.5 2.5 14.5 3 14L13 4L20 11L11 20"/></svg></button>
+                <button onClick={() => selectTool("text")} title="Text — name parts of the drawing" style={{ ...toolBtnStyle(activeTool === "text"), background: activeTool === "text" ? C.purpleBg : "transparent", color: activeTool === "text" ? C.purple : C.textTertiary }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg></button>
               </div>
               {activeTool === "pen" && (
                 <>
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
                     {PEN_COLORS.map((col) => (
-                      <button key={col} onClick={() => setPenColor(col)} title={col} style={{ width: 22, height: 22, borderRadius: "50%", border: penColor === col ? "2px solid #00A5F4" : "2px solid rgba(0,0,0,0.08)", background: col, cursor: "pointer", padding: 0, flexShrink: 0 }} />
+                      <button key={col} onClick={() => setPenColor(col)} title={col} style={{ width: 22, height: 22, borderRadius: "50%", border: penColor === col ? `2px solid ${C.medBlue}` : "2px solid rgba(0,0,0,0.08)", background: col, cursor: "pointer", padding: 0, flexShrink: 0 }} />
                     ))}
                     <label title="Custom colour" style={{ position: "relative", width: 22, height: 22, borderRadius: "50%", overflow: "hidden", border: "2px solid rgba(0,0,0,0.08)", cursor: "pointer", flexShrink: 0, background: "conic-gradient(#FF3B30, #FF9F0A, #34C759, #00A5F4, #AF52DE, #FF3B30)" }}>
                       <input type="color" value={penColor} onChange={(e) => setPenColor(e.target.value)} style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer", width: "100%", height: "100%" }} />
@@ -872,7 +860,7 @@ export default function TrainerLiveClassroom() {
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                     <span style={{ fontSize: "11px", color: C.textTertiary, fontWeight: "600", width: 44 }}>Width</span>
-                    <input type="range" min="1" max="20" value={penWidth} onChange={(e) => setPenWidth(Number(e.target.value))} style={{ flex: 1, accentColor: "#00A5F4" }} />
+                    <input type="range" min="1" max="20" value={penWidth} onChange={(e) => setPenWidth(Number(e.target.value))} style={{ flex: 1, accentColor: C.medBlue }} />
                     <span style={{ fontSize: "11px", fontWeight: "700", color: C.textPrimary, width: 20, textAlign: "right" }}>{penWidth}</span>
                   </div>
                 </>
@@ -880,21 +868,21 @@ export default function TrainerLiveClassroom() {
               {activeTool === "eraser" && (
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span style={{ fontSize: "11px", color: C.textTertiary, fontWeight: "600", width: 44 }}>Size</span>
-                  <input type="range" min="10" max="100" value={eraserSize} onChange={(e) => setEraserSize(Number(e.target.value))} style={{ flex: 1, accentColor: "#00A5F4" }} />
+                  <input type="range" min="10" max="100" value={eraserSize} onChange={(e) => setEraserSize(Number(e.target.value))} style={{ flex: 1, accentColor: C.medBlue }} />
                   <span style={{ fontSize: "11px", fontWeight: "700", color: C.textPrimary, width: 20, textAlign: "right" }}>{eraserSize}</span>
                 </div>
               )}
-              <div style={{ display: "flex", gap: "6px", alignItems: "center", background: C.bg, borderRadius: "10px", padding: "4px 4px 4px 10px" }}>
+              <div style={{ display: "flex", gap: "6px", alignItems: "center", background: C.panelBg, borderRadius: 12, padding: "4px 4px 4px 10px" }}>
                 <input
                   type="text"
                   placeholder="Type to send to board…"
                   value={bbInput}
                   onChange={(e) => setBbInput(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter" && activeTool !== "text") sendBlackboardLine(); }}
-                  style={{ flex: 1, minWidth: 0, background: "transparent", border: "none", outline: "none", color: C.textPrimary, fontSize: "13px" }}
+                  style={{ flex: 1, minWidth: 0, background: "transparent", border: "none", outline: "none", color: C.textPrimary, fontSize: "13px", fontFamily: FONT }}
                 />
                 {activeTool !== "text" && (
-                  <button onClick={sendBlackboardLine} title="Send to board" style={{ width: 32, height: 32, borderRadius: "50%", border: "none", background: bbInput.trim() ? C.medBlue : "rgba(118, 118, 128, 0.12)", color: bbInput.trim() ? "#FFFFFF" : C.textTertiary, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  <button onClick={sendBlackboardLine} title="Send to board" style={{ width: 32, height: 32, borderRadius: "50%", border: "none", background: bbInput.trim() ? C.medBlue : C.iosBtnBg, color: bbInput.trim() ? "#FFFFFF" : C.textTertiary, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: MOTION }}>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
                   </button>
                 )}
@@ -902,7 +890,7 @@ export default function TrainerLiveClassroom() {
               {activeTool === "text" && (
                 <p style={{ fontSize: "11px", color: C.purple, fontWeight: "600", margin: 0 }}>Tap the board to place a label, type with the keyboard, press Enter. Tap a label to edit, drag to move.</p>
               )}
-              <button onClick={clearBlackboard} style={{ width: "100%", padding: "9px", background: C.redBg, color: C.red, border: "none", borderRadius: "10px", fontWeight: "700", fontSize: "12px", cursor: "pointer" }}>Clear Board</button>
+              <button onClick={clearBlackboard} style={{ width: "100%", padding: "9px", background: C.redBg, color: C.red, border: "none", borderRadius: 999, fontWeight: "700", fontSize: "12px", cursor: "pointer", fontFamily: FONT, transition: MOTION }}>Clear Board</button>
             </div>
           )}
 
@@ -914,11 +902,11 @@ export default function TrainerLiveClassroom() {
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
                 {raisedHands.map((hand) => (
-                  <div key={hand.user_id as string} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px", padding: "8px", background: C.orangeBg, borderRadius: "8px" }}>
+                  <div key={hand.user_id as string} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px", padding: "8px", background: C.orangeBg, borderRadius: 12 }}>
                     <span style={{ fontSize: "13px", fontWeight: "600", color: C.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{hand.username || "Unknown"}</span>
                     <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
-                      <button onClick={() => grantPermission(hand.user_id as string, "audio")} style={{ background: C.green, color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>🎤 Mic</button>
-                      <button onClick={() => grantPermission(hand.user_id as string, "video")} style={{ background: C.medBlue, color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>📹 Cam</button>
+                      <button onClick={() => grantPermission(hand.user_id as string, "audio")} style={{ background: C.green, color: "#fff", border: "none", padding: "6px 10px", borderRadius: 999, fontSize: "12px", fontWeight: "600", cursor: "pointer", fontFamily: FONT }}>🎤 Mic</button>
+                      <button onClick={() => grantPermission(hand.user_id as string, "video")} style={{ background: C.medBlue, color: "#fff", border: "none", padding: "6px 10px", borderRadius: 999, fontSize: "12px", fontWeight: "600", cursor: "pointer", fontFamily: FONT }}>📹 Cam</button>
                     </div>
                   </div>
                 ))}
@@ -936,7 +924,7 @@ export default function TrainerLiveClassroom() {
                 {activeLearners.map(learner => {
                   const perms = speakerPerms[learner.id];
                   return (
-                    <div key={learner.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", padding: "8px", background: C.bg, borderRadius: "8px" }}>
+                    <div key={learner.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "6px", padding: "8px", background: C.panelBg, borderRadius: 12 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                         <div style={{ width: "24px", height: "24px", borderRadius: "50%", background: C.greenBg, color: C.green, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "11px", fontWeight: "600", flexShrink: 0 }}>{learner.username?.charAt(0).toUpperCase()}</div>
                         <span style={{ fontSize: "12px", fontWeight: "500", color: C.textPrimary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{learner.username}</span>
@@ -966,8 +954,8 @@ export default function TrainerLiveClassroom() {
                 const meta = getFileMeta(mat.fileType ?? "");
                 const isActive = liveState?.materialId === mat.id && !isBlackboardMode;
                 return (
-                  <div key={mat.id} onClick={() => selectPage(mat.id)} style={{ display: "flex", alignItems: "center", padding: "10px", gap: "10px", cursor: "pointer", background: isActive ? C.medBlueBg : C.bg, borderRadius: "10px" }}>
-                    <div style={{ width: "30px", height: "30px", borderRadius: "8px", background: meta.bg, color: meta.color, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "15px", flexShrink: 0 }}>{meta.icon}</div>
+                  <div key={mat.id} onClick={() => selectPage(mat.id)} style={{ display: "flex", alignItems: "center", padding: "10px", gap: "10px", cursor: "pointer", background: isActive ? C.medBlueBg : C.panelBg, borderRadius: 12, transition: MOTION }}>
+                    <div style={{ width: "30px", height: "30px", borderRadius: 999, background: meta.bg, color: meta.color, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "15px", flexShrink: 0 }}>{meta.icon}</div>
                     <div style={{ fontSize: "13px", color: isActive ? C.medBlue : C.textPrimary, fontWeight: isActive ? "600" : "500", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{mat.title}</div>
                   </div>
                 );
@@ -986,12 +974,11 @@ export default function TrainerLiveClassroom() {
         <div style={{ flex: "1 1 auto", minWidth: 0, background: C.bg, display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
           <div style={{ flex: 1, display: "flex", width: "200%", height: "100%", transition: "transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)", transform: isBlackboardMode ? "translateX(-50%)" : "translateX(0%)" }}>
             <div style={{ width: "50%", height: "100%", flexShrink: 0, display: "flex", flexDirection: "column", background: C.card, overflow: "hidden", position: "relative" }}>
+              {/* LiveClassView renders EVERY material type now — PDF, image,
+                  audio/video AND Word/PPT/Excel — with NO material title and
+                  NO "Open PDF / Open PPT" links in the content window. */}
               {presentation ? (
-                isOfficeMaterial(presentation) ? (
-                  <OfficeDocViewer material={presentation} />
-                ) : (
-                  <LiveClassView material={presentation} page={liveState?.currentPage ?? 1} />
-                )
+                <LiveClassView material={presentation} page={liveState?.currentPage ?? 1} />
               ) : <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}><p style={{ color: C.textTertiary, fontSize: "15px" }}>{materials.length > 0 ? "Select a page from the sidebar." : "Upload pages first."}</p></div>}
             </div>
             <div style={{ width: "50%", height: "100%", flexShrink: 0, display: "flex", flexDirection: "column", overflow: "hidden", background: "#1A1A1A" }}>
@@ -1002,25 +989,22 @@ export default function TrainerLiveClassroom() {
                     keyboard-friendly: tap to place, type, Enter commits. */}
                 <DrawingBlackboard isTrainer={true} strokes={liveState?.blackboardStrokes || []} lines={liveState?.blackboardLines || []} texts={liveState?.blackboardLabels || []} onStrokeEnd={handleStrokeEnd} onErase={handleErase} onTextAdd={handleTextUpsert} onTextDelete={handleTextDelete} activeTool={activeTool} penColor={penColor} penWidth={penWidth} eraserSize={eraserSize} fontFamily={FONT_OPTIONS.fontFamily} fontSize={FONT_OPTIONS.fontSize} fontColor={FONT_OPTIONS.fontColor} fontWeight={FONT_OPTIONS.fontWeight} fontStyle={FONT_OPTIONS.fontStyle} courseId={courseId!} />
               </div>
-              {/* Blackboard tool strip moved to the control sidebar
-                  ("Blackboard Tools" card) so the canvas stays clean and
-                  every control lives in one place. */}
             </div>
           </div>
 
-          {/* Floating CLASSROOM AV bar */}
-          <div style={{ position: "absolute", bottom: isMobile ? "calc(10px + env(safe-area-inset-bottom, 0px))" : "24px", left: "50%", transform: "translateX(-50%)", display: "flex", gap: isMobile ? "10px" : "16px", padding: isMobile ? "8px" : "10px", background: "rgba(28, 28, 30, 0.8)", backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)", borderRadius: isMobile ? 28 : 32, border: "1px solid rgba(255,255,255,0.1)", zIndex: 20, maxWidth: "calc(100vw - 16px)" }}>
-            <button onClick={() => navigate("/trainer")} style={{ ...avBtnStyle, background: "#E5E5EA", color: "#1C1C1E" }} title="Exit classroom">
+          {/* Floating CLASSROOM AV bar — MD3 inverse-surface pill */}
+          <div style={{ position: "absolute", bottom: isMobile ? "calc(10px + env(safe-area-inset-bottom, 0px))" : "24px", left: "50%", transform: "translateX(-50%)", display: "flex", gap: isMobile ? "10px" : "16px", padding: isMobile ? "8px" : "10px", background: "rgba(45, 47, 49, 0.85)", backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)", borderRadius: isMobile ? 28 : 32, border: "1px solid rgba(255,255,255,0.1)", zIndex: 20, maxWidth: "calc(100vw - 16px)" }}>
+            <button onClick={() => navigate("/trainer")} style={{ ...avBtnStyle, background: C.iosBtnBg, color: C.textPrimary }} title="Exit classroom">
               <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
             </button>
-            <button onClick={toggleMic} style={{ ...avBtnStyle, background: isMicOn ? C.green : "#E5E5EA", color: isMicOn ? "#fff" : "#1C1C1E", opacity: isConnecting ? 0.6 : 1 }} title={isMicOn ? "Classroom mic on" : "Classroom mic off"}>
+            <button onClick={toggleMic} style={{ ...avBtnStyle, background: isMicOn ? C.green : C.iosBtnBg, color: isMicOn ? "#fff" : C.textPrimary, opacity: isConnecting ? 0.6 : 1 }} title={isMicOn ? "Classroom mic on" : "Classroom mic off"}>
               {isConnecting ? (
-                <span style={{ width: 18, height: 18, border: "2.5px solid rgba(0,0,0,0.2)", borderTopColor: "#1C1C1E", borderRadius: "50%", display: "inline-block", animation: "avspin 0.8s linear infinite" }} />
+                <span style={{ width: 18, height: 18, border: "2.5px solid rgba(0,0,0,0.2)", borderTopColor: C.textPrimary, borderRadius: "50%", display: "inline-block", animation: "avspin 0.8s linear infinite" }} />
               ) : (
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3z"/><path d="M19 11a7 7 0 0 1-14 0" fill="none" stroke="currentColor" strokeWidth="2"/><line x1="12" y1="19" x2="12" y2="22" stroke="currentColor" strokeWidth="2"/></svg>
               )}
             </button>
-            <button onClick={toggleCam} style={{ ...avBtnStyle, background: isCamOn ? C.medBlue : "#E5E5EA", color: isCamOn ? "#fff" : "#1C1C1E", opacity: isConnecting ? 0.6 : 1 }} title={isCamOn ? "Classroom camera on" : "Classroom camera off"}>
+            <button onClick={toggleCam} style={{ ...avBtnStyle, background: isCamOn ? C.medBlue : C.iosBtnBg, color: isCamOn ? "#fff" : C.textPrimary, opacity: isConnecting ? 0.6 : 1 }} title={isCamOn ? "Classroom camera on" : "Classroom camera off"}>
               {isCamOn ? (
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z"/></svg>
               ) : (
@@ -1033,24 +1017,23 @@ export default function TrainerLiveClassroom() {
           {isCamOn && videoTrack && (
             <div style={videoTileContainerStyle}>
               <video autoPlay muted playsInline ref={selfViewRef} style={{ width: "100%", height: "100%", objectFit: "cover", transform: "scaleX(-1)" }} />
-              <button onClick={() => setIsVideoExpanded(!isVideoExpanded)} style={{ position: "absolute", top: "8px", right: "8px", background: "rgba(0,0,0,0.5)", border: "none", color: "#fff", borderRadius: "8px", padding: "6px 10px", cursor: "pointer", fontSize: "12px", fontWeight: "600" }}>
+              <button onClick={() => setIsVideoExpanded(!isVideoExpanded)} style={{ position: "absolute", top: "8px", right: "8px", background: "rgba(0,0,0,0.5)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 12px", cursor: "pointer", fontSize: "12px", fontWeight: "600" }}>
                 {isVideoExpanded ? "Collapse" : "Expand"}
               </button>
             </div>
           )}
         </div>
 
-        {/* ── Chat panel — desktop: a normal flex column AFTER the canvas, so
-              it can never overlap the control sidebar (three static columns:
-              sidebar | canvas | chat). Phones: a drawer over the canvas only
-              (z 50, below the control drawer's z 70), and opening the control
-              sidebar closes the chat first. ── */}
+        {/* ── Chat panel — desktop: a normal flex column AFTER the canvas;
+            phones: a drawer over the canvas only (z 50, below the control
+            drawer's z 70), and opening the control sidebar closes the chat
+            first. ── */}
         {isMobile && isChatOpen && (
           <div onClick={() => setIsChatOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 45 }} />
         )}
         <div style={isMobile ? {
           position: "fixed", top: 0, bottom: 0, right: 0, width: "min(86vw, 360px)", zIndex: 50,
-          background: "#1C1C1E", borderLeft: "1px solid #2C2C2E", overflow: "hidden",
+          background: C.inverseSurface, borderLeft: "1px solid #3A3C3E", overflow: "hidden",
           transform: isChatOpen ? "translateX(0)" : "translateX(105%)",
           transition: "transform 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
         } : {
@@ -1058,8 +1041,8 @@ export default function TrainerLiveClassroom() {
           minWidth: 0,
           transition: "width 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
           flexShrink: 0,
-          borderLeft: isChatOpen ? "1px solid #E5E5EA" : "none",
-          background: "#1C1C1E",
+          borderLeft: isChatOpen ? `1px solid ${C.separator}` : "none",
+          background: C.inverseSurface,
           overflow: "hidden",
         }}>
           <ClassChat
@@ -1069,7 +1052,8 @@ export default function TrainerLiveClassroom() {
           />
         </div>
 
-        {/* ── Floating "Open Chat" FAB when chat is collapsed ── */}
+        {/* ── Floating "Open Chat" FAB when chat is collapsed — MD3 primary,
+            16dp corner radius ── */}
         {!isChatOpen && (
           <button
             onClick={() => setIsChatOpen(true)}
@@ -1080,20 +1064,20 @@ export default function TrainerLiveClassroom() {
               bottom: isMobile ? 90 : 100,
               width: 52,
               height: 52,
-              borderRadius: "50%",
-              background: "#AF52DE",
+              borderRadius: 16,
+              background: C.medBlue,
               border: "none",
               color: "#fff",
               cursor: "pointer",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
-              boxShadow: "0 6px 20px rgba(175, 82, 222, 0.4)",
+              boxShadow: "0 2px 6px rgba(11,87,208,0.35), 0 1px 3px rgba(11,87,208,0.25)",
               zIndex: 20,
               transition: "transform 0.15s ease, box-shadow 0.15s ease",
             }}
-            onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.08)"; e.currentTarget.style.boxShadow = "0 8px 28px rgba(175, 82, 222, 0.5)"; }}
-            onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; e.currentTarget.style.boxShadow = "0 6px 20px rgba(175, 82, 222, 0.4)"; }}
+            onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.08)"; e.currentTarget.style.boxShadow = "0 3px 8px rgba(11,87,208,0.45), 0 1px 3px rgba(11,87,208,0.3)"; }}
+            onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; e.currentTarget.style.boxShadow = "0 2px 6px rgba(11,87,208,0.35), 0 1px 3px rgba(11,87,208,0.25)"; }}
           >
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
@@ -1106,3 +1090,5 @@ export default function TrainerLiveClassroom() {
     </div>
   );
 }
+
+

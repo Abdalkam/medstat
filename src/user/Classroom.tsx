@@ -1,3 +1,10 @@
+// src/trainee/Classroom.tsx
+// v2 — Material You (MD3) restyle + doc-store database fixes. The material
+// reads (Download Center list, resolveMaterial, loadMaterial) now map the
+// LIVE doc-store course_materials table ({ id, tenant_id, course_id, data
+// jsonb, updated_at }): the old flat select (file_name, file_type,
+// presentation_order) referenced columns that do not exist, so the fetch
+// answered 400 and the file list / presentation stayed empty.
 import { useEffect, useRef, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import type { CourseMaterial, LivePresentation, Stroke } from "../types";
@@ -10,13 +17,49 @@ import { probeDevice } from "../utils/mediaPermissions";
 import { useDaily, useDailyEvent, DailyAudio } from "@daily-co/daily-react";
 import { supabase } from "../auth/supabase";
 import { db } from "../database/db";
-import { getMaterialById } from "../database/materialDB";
+import { getMaterialById, getCourseMaterials } from "../database/materialDB";
 import { getLivePresentation, updatePresentation } from "../database/livePresentationDB";
 import { getLiveSession } from "../database/liveSessionDB";
 
-const C = { bg: "#F2F2F7", card: "#FFFFFF", separator: "#E5E5EA", medBlue: "#0A84FF", medBlueBg: "#E8F2FF", red: "#FF3B30", redBg: "#FFEFEE", orange: "#FF9F0A", orangeBg: "#FFF6EB", green: "#34C759", purple: "#AF52DE", purpleBg: "#F5F0FF" };
+/* Material Design 3 (Material You) light scheme — same tokens as
+   CourseManagement / UploadMaterials. */
+const C = {
+  bg: "#F8FAFD", card: "#FFFFFF", separator: "#E1E6ED", medBlue: "#0B57D0", medBlueBg: "#D3E3FD",
+  red: "#B3261E", redBg: "#F9DEDC", orange: "#B06000", orangeBg: "#FEF7E0",
+  green: "#146C2E", greenBg: "#E6F4EA", purple: "#6750A4", purpleBg: "#EADDFF",
+  onSurface: "#1F1F1F", onSurfaceVariant: "#444746", surfaceVariant: "#E9EEF6", inverseSurface: "#2D2F31",
+};
+const FONT = "'Google Sans', 'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
 interface MaterialFile { id: string; fileName: string; fileType: string; }
+
+/* course_materials is doc-store shaped — { id, tenant_id, course_id, data
+   jsonb, updated_at } — the material itself lives in row.data (written
+   there by supabaseCourseSync v3). Legacy flat rows are still tolerated.
+   The old flat mapper read title/file_name/file_type from columns that do
+   not exist, so every cloud row mapped to "Untitled" with no file URL. */
+function mapMaterialRow(m: Record<string, unknown>): CourseMaterial {
+  const row = m as any;
+  const src: any =
+    row && typeof row === "object" && row.data && typeof row.data === "object" && !row.title
+      ? row.data
+      : row;
+  return {
+    id: String(src.id ?? row.id ?? ""),
+    courseId: String(src.courseId ?? src.course_id ?? row.course_id ?? ""),
+    tenantId: String(src.tenantId ?? src.tenant_id ?? row.tenant_id ?? ""),
+    title: String(src.title ?? "Untitled"),
+    description: String(src.description ?? ""),
+    fileUrl: String(src.fileUrl ?? src.file_data ?? src.file_url ?? ""),
+    fileName: String(src.fileName ?? src.file_name ?? src.title ?? "Untitled"),
+    fileType: String(src.fileType ?? src.file_type ?? "application/octet-stream"),
+    allowDownload: (src.allowDownload ?? src.allow_download) ?? true,
+    uploadedBy: String(src.uploadedBy ?? src.uploaded_by ?? ""),
+    uploadedAt: String(src.uploadedAt ?? src.uploaded_at ?? src.created_at ?? ""),
+    isPresentation: (src.isPresentation ?? src.is_presentation) ?? false,
+    presentationOrder: Number(src.presentationOrder ?? src.presentation_order ?? 0) || 0,
+  };
+}
 
 async function cacheAvatarImage(userId: string, url: string) {
   try {
@@ -160,10 +203,31 @@ export default function Classroom() {
     if (!courseId) return;
     let cancelled = false;
     const fetchCourseFiles = async () => {
+      // 1. localStorage cache — instant paint.
       try { const cached = JSON.parse(localStorage.getItem(`localClassroomFiles_${courseId}`) || "[]"); if (!cancelled && Array.isArray(cached) && cached.length > 0) setCourseFiles(cached); } catch {}
+      // 2. Local Dexie (offline-first) — fills the list even with no cache
+      //    and no network; getCourseMaterials sorts by presentation order.
       try {
-        const { data } = await supabase.from("course_materials").select("id, file_name, file_type").eq("course_id", courseId).order("presentation_order", { ascending: true });
-        if (!cancelled && data) { const files: MaterialFile[] = data.map((m: any) => ({ id: m.id, fileName: m.file_name || "File", fileType: m.file_type || "" })); setCourseFiles(files); localStorage.setItem(`localClassroomFiles_${courseId}`, JSON.stringify(files)); }
+        const local = await getCourseMaterials(courseId);
+        if (!cancelled && local.length > 0) {
+          setCourseFiles(local.map((m) => ({ id: m.id, fileName: m.fileName || "File", fileType: m.fileType || "" })));
+        }
+      } catch { /* table may not exist yet */ }
+      // 3. Cloud merge — doc-store rows: select("*") and map from data
+      //    jsonb. NO .order() and NO flat columns (file_name, file_type,
+      //    presentation_order are not real columns of the live table — the
+      //    old select made this fetch answer 400, so the Download Center
+      //    never filled). Sorting happens locally after the mapping.
+      try {
+        const { data } = await supabase.from("course_materials").select("*").eq("course_id", courseId);
+        if (!cancelled && data && data.length > 0) {
+          const files: MaterialFile[] = (data as Record<string, unknown>[])
+            .map((m) => mapMaterialRow(m))
+            .sort((a, b) => (a.presentationOrder ?? 0) - (b.presentationOrder ?? 0))
+            .map((m) => ({ id: m.id, fileName: m.fileName || "File", fileType: m.fileType || "" }));
+          setCourseFiles(files);
+          localStorage.setItem(`localClassroomFiles_${courseId}`, JSON.stringify(files));
+        }
       } catch (e) {}
     };
     fetchCourseFiles();
@@ -196,9 +260,11 @@ export default function Classroom() {
     let mat: any = null;
     try { mat = await db.materials.get(file.id); } catch {}
     if (!mat || !mat.fileUrl) {
+      // Doc-store row: the material lives in data jsonb (the old flat
+      // mapping produced "Untitled" + empty URL, breaking downloads).
       try {
         const { data } = await supabase.from("course_materials").select("*").eq("id", file.id).maybeSingle();
-        if (data) { mat = { id: data.id, courseId: data.course_id, tenantId: data.tenant_id, title: data.title || "Untitled", description: data.description || "", fileUrl: data.file_data || data.file_url || "", fileName: data.file_name || "Untitled", fileType: data.file_type || "application/octet-stream", allowDownload: data.allow_download ?? true, uploadedBy: data.uploaded_by || "", uploadedAt: data.uploaded_at || data.created_at || "", isPresentation: data.is_presentation ?? false, presentationOrder: data.presentation_order ?? 0 }; await db.materials.put(mat); }
+        if (data) { mat = mapMaterialRow(data as Record<string, unknown>); await db.materials.put(mat); }
       } catch {}
     }
     if (!mat) return null;
@@ -207,10 +273,9 @@ export default function Classroom() {
 
   // Daily room resolution without the legacy Render backend (the Render
   // service is being phased out and its domain no longer resolves).
-  // Priority: per-course URL stored in Supabase (courses.daily_room_url),
-  // then a global VITE_DAILY_ROOM_URL fallback from .env. If neither is
-  // configured we return null — slides keep working, voice/video stays off,
-  // and we warn exactly once per page load instead of spamming the console.
+  // Priority: per-course URL stored in Supabase (courses.daily_room_url —
+  // a REAL column of the live courses table), then a global
+  // VITE_DAILY_ROOM_URL fallback from .env.
   async function getDailyRoomUrl() {
     if (!courseId) return null;
     const cached = dailyRoomCache.get(courseId);
@@ -272,15 +337,15 @@ export default function Classroom() {
     // log it as one.
     let disposed = false;
     // Cache-first material loader: show the locally cached copy instantly and
-    // only hit Supabase when we don't have the file yet. Keeps sync fast on
-    // slow connections and fully offline once the material is downloaded.
+    // only hit Supabase when we don't have the file yet. Cloud rows are
+    // doc-store shaped — mapMaterialRow reads the material out of data jsonb.
     const loadMaterial = async (materialId: string) => {
       try {
         const cachedMat = await db.materials.get(materialId);
         if (cachedMat && cachedMat.fileUrl) { setPresentation(cachedMat); return; }
         const { data: mat } = await supabase.from("course_materials").select("*").eq("id", materialId).maybeSingle();
         if (mat) {
-          const mappedMat = { id: mat.id, courseId: mat.course_id, tenantId: mat.tenant_id, title: mat.title || "Untitled", description: mat.description || "", fileUrl: mat.file_data || "", fileName: mat.file_name || "Untitled", fileType: mat.file_type || "application/octet-stream", allowDownload: mat.allow_download ?? true, uploadedBy: mat.uploaded_by || "", uploadedAt: mat.uploaded_at || mat.created_at || "", isPresentation: mat.is_presentation ?? false, presentationOrder: mat.presentation_order ?? 0 };
+          const mappedMat = mapMaterialRow(mat as Record<string, unknown>);
           setPresentation(mappedMat);
           await db.materials.put(mappedMat);
         }
@@ -297,7 +362,7 @@ export default function Classroom() {
           try { const { data: perm } = await supabase.from("allowed_speakers").select("can_audio, can_video, allowed").eq("user_id", me.id).eq("course_id", courseId).maybeSingle(); setHasMicPermission(perm ? ((perm as any).can_audio ?? (perm as any).allowed ?? false) : false); setHasCamPermission(perm ? ((perm as any).can_video ?? false) : false); } catch {}
         }
         const { data: liveSess } = await supabase.from("live_session").select("*").eq("course_id", courseId).maybeSingle();
-        if (liveSess) { setIsLive(liveSess.active); await db.liveSessions.put({ id: liveSess.id, courseId, active: liveSess.active, trainerId: liveSess.trainer_id, startedAt: liveSess.started_at, updatedAt: liveSess.updated_at, createdAt: liveSess.created_at, tenantId: liveSess.tenant_id }); }
+        if (liveSess) { setIsLive(liveSess.active); await db.liveSessions.put({ id: liveSess.id, courseId, active: liveSess.active, trainerId: liveSess.trainer_id, startedAt: liveSess.startedAt, updatedAt: liveSess.updatedAt, createdAt: liveSess.created_at, tenantId: liveSess.tenant_id }); }
         const { data: livePres } = await supabase.from("live_presentations").select("*").eq("course_id", courseId).maybeSingle();
         if (livePres) {
           const mappedPres = { id: livePres.id, courseId: livePres.course_id, materialId: livePres.material_id || "", isBlackboard: livePres.is_blackboard ?? false, blackboardStrokes: (livePres.blackboard_strokes as Stroke[]) || [], blackboardLines: (livePres.blackboard_lines as string[]) || [], blackboardLabels: (livePres.blackboard_labels as any[]) || [], currentPage: livePres.current_page ?? 1, tenantId: livePres.tenant_id, startedBy: livePres.started_by, updatedAt: livePres.updated_at };
@@ -373,21 +438,22 @@ export default function Classroom() {
     navigate("/user");
   }
 
-  const btnStyle: React.CSSProperties = { width: "48px", height: "48px", borderRadius: "50%", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 4px 12px rgba(0,0,0,0.15)", transition: "transform 0.1s ease" };
-  const lockBadgeStyle: React.CSSProperties = { position: "absolute", bottom: -3, right: -3, width: 18, height: 18, borderRadius: "50%", background: "#1C1C1E", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, border: "1.5px solid #fff" };
-  const videoTileContainerStyle: React.CSSProperties = isVideoExpanded ? { position: "fixed", top: 0, left: 0, width: "100vw", height: "100vh", borderRadius: 0, overflow: "hidden", border: "none", zIndex: 1000, background: "#000" } : { position: "absolute", bottom: "32px", left: "32px", width: "200px", height: "130px", borderRadius: "16px", overflow: "hidden", border: "3px solid #FFFFFF", boxShadow: "0 8px 24px rgba(0,0,0,0.15)", zIndex: 10, background: "#000" };
+  const btnStyle: React.CSSProperties = { width: "48px", height: "48px", borderRadius: "50%", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 1px 3px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.10)", transition: "all 0.2s cubic-bezier(0.2, 0, 0, 1)" };
+  const lockBadgeStyle: React.CSSProperties = { position: "absolute", bottom: -3, right: -3, width: 18, height: 18, borderRadius: "50%", background: C.inverseSurface, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 9, border: "1.5px solid #fff" };
+  const videoTileContainerStyle: React.CSSProperties = isVideoExpanded ? { position: "fixed", top: 0, left: 0, width: "100vw", height: "100vh", borderRadius: 0, overflow: "hidden", border: "none", zIndex: 1000, background: "#000" } : { position: "absolute", bottom: "32px", left: "32px", width: "200px", height: "130px", borderRadius: 16, overflow: "hidden", border: `3px solid ${C.card}`, boxShadow: "0 1px 3px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.08)", zIndex: 10, background: "#000" };
   const CHAT_WIDTH_OPEN = 360;
   const chatWidth = isChatOpen ? CHAT_WIDTH_OPEN : 0;
 
   return (
-    <div style={{ height: "100vh", display: "flex", flexDirection: "column", background: C.bg, overflow: "hidden" }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 16px", background: "rgba(249, 249, 249, 0.8)", backdropFilter: "blur(20px)", borderBottom: `0.33px solid ${C.separator}`, flexShrink: 0, zIndex: 10 }}>
+    <div style={{ height: "100vh", display: "flex", flexDirection: "column", background: C.bg, overflow: "hidden", fontFamily: FONT }}>
+      {/* MD3 top app bar — surface, business identity left, learner chip right */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 16px", background: "rgba(255,255,255,0.92)", backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)", borderBottom: `1px solid ${C.separator}`, flexShrink: 0, zIndex: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: "10px", flex: 1, minWidth: 0 }}>
-          <button onClick={exitClassroom} title="Exit classroom" style={{ background: "none", border: "none", cursor: "pointer", display: "flex", alignItems: "center", color: C.medBlue, padding: 0, flexShrink: 0 }}>
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>
+          <button onClick={exitClassroom} title="Exit classroom" style={{ background: "transparent", border: "none", cursor: "pointer", display: "flex", alignItems: "center", color: C.onSurface, padding: 0, flexShrink: 0, width: 40, height: 40, borderRadius: 999, justifyContent: "center", transition: "all 0.2s cubic-bezier(0.2, 0, 0, 1)" }}>
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2"><polyline points="15 18 9 12 15 6"/></svg>
           </button>
           <div style={{ display: "flex", flexDirection: "column", gap: "1px", flex: 1, minWidth: 0 }}>
-            <h1 style={{ margin: 0, fontSize: "15px", fontWeight: "700", color: "#1C1C1E", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{bizName || "Classroom"}</h1>
+            <h1 style={{ margin: 0, fontSize: "15px", fontWeight: "600", color: C.onSurface, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{bizName || "Classroom"}</h1>
             {bizPhone && (
               <a href={`tel:${bizPhone.replace(/\s+/g, "")}`} style={{ fontSize: "12px", fontWeight: "500", color: C.medBlue, textDecoration: "none", display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap", overflow: "hidden" }}>
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}><path d="M22 16.92v2a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 3.18 2 2 0 0 1 4.06 1h2a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L7.09 8.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
@@ -397,11 +463,11 @@ export default function Classroom() {
           </div>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          {/* NEW: entry point for the DownloadCenter (previously unreachable). */}
-          <button onClick={() => setDownloadOpen(true)} title="Course files / downloads" style={{ width: "32px", height: "32px", borderRadius: "9px", background: C.medBlueBg, border: "none", cursor: "pointer", color: C.medBlue, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+          {/* Entry point for the DownloadCenter. */}
+          <button onClick={() => setDownloadOpen(true)} title="Course files / downloads" style={{ width: "36px", height: "36px", borderRadius: 999, background: C.medBlueBg, border: "none", cursor: "pointer", color: C.medBlue, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "all 0.2s cubic-bezier(0.2, 0, 0, 1)" }}>
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
           </button>
-          <div style={{ display: "flex", alignItems: "center", gap: "8px", background: C.purpleBg, padding: "4px 12px 4px 4px", borderRadius: "20px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px", background: C.purpleBg, padding: "4px 12px 4px 4px", borderRadius: 999 }}>
             {dbUserAvatar ? (
               <img src={dbUserAvatar} alt="Profile" style={{ width: "28px", height: "28px", borderRadius: "50%", objectFit: "cover" }} onError={() => { const cached = dbUser?.id ? localStorage.getItem(`cachedAvatar_${dbUser.id}`) : null; if (cached && dbUserAvatar !== cached) { setDbUserAvatar(cached); } else { setDbUserAvatar(null); } }} />
             ) : (
@@ -417,13 +483,16 @@ export default function Classroom() {
       <div style={{ flex: 1, display: "flex", overflow: "hidden" }}>
         <div style={{ flex: 1, display: "flex", position: "relative", overflow: "hidden" }}>
           <div style={{ position: "absolute", top: 0, bottom: 0, left: 0, right: 0, transition: "transform 0.2s ease", transform: isBlackboardMode ? "translateX(-100%)" : "translateX(0%)", background: C.card, display: "flex" }}>
+            {/* LiveClassView renders ONLY the content — no material title,
+                no "Open PDF / Open PPT" links, and the PDF viewer's own
+                file-name toolbar is hidden via #toolbar=0. */}
             {presentation ? <LiveClassView material={presentation} page={liveState?.currentPage ?? 1} /> : (
               <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center" }}>
-                <div style={{ width: "80px", height: "80px", borderRadius: "50%", background: C.medBlueBg, margin: "0 auto 20px", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <div style={{ width: "80px", height: "80px", borderRadius: 999, background: C.medBlueBg, margin: "0 auto 20px", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke={C.medBlue} strokeWidth="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
                 </div>
-                <p style={{ fontSize: "20px", fontWeight: "600" }}>{isLive ? "Waiting for Trainer" : "Class is not live"}</p>
-                <p style={{ color: "#8E8E93" }}>{isLive ? "The presentation will appear here once it starts." : "Please wait for the trainer to start the session."}</p>
+                <p style={{ fontSize: "20px", fontWeight: "500", color: C.onSurface }}>{isLive ? "Waiting for Trainer" : "Class is not live"}</p>
+                <p style={{ color: C.onSurfaceVariant }}>{isLive ? "The presentation will appear here once it starts." : "Please wait for the trainer to start the session."}</p>
               </div>
             )}
           </div>
@@ -435,34 +504,35 @@ export default function Classroom() {
             <DrawingBlackboard isTrainer={false} strokes={liveState?.blackboardStrokes || []} lines={liveState?.blackboardLines || []} texts={liveState?.blackboardLabels || []} courseId={courseId!} />
           </div>
           {hasRaisedHand && !hasMicPermission && !hasCamPermission && (
-            <div style={{ position: "absolute", bottom: "96px", left: "50%", transform: "translateX(-50%)", background: C.orangeBg, color: "#B96A00", padding: "6px 14px", borderRadius: 20, fontSize: 12, fontWeight: 600, zIndex: 11, whiteSpace: "nowrap", boxShadow: "0 4px 12px rgba(0,0,0,0.1)" }}>🖐️ Hand raised — waiting for trainer activation…</div>
+            <div style={{ position: "absolute", bottom: "96px", left: "50%", transform: "translateX(-50%)", background: C.orangeBg, color: C.orange, padding: "6px 14px", borderRadius: 999, fontSize: 12, fontWeight: 600, zIndex: 11, whiteSpace: "nowrap", boxShadow: "0 1px 3px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.10)" }}>🖐️ Hand raised — waiting for trainer activation…</div>
           )}
-          <div style={{ position: "absolute", bottom: "24px", left: "50%", transform: "translateX(-50%)", display: "flex", gap: "16px", padding: "10px", background: "rgba(28, 28, 30, 0.8)", backdropFilter: "blur(20px)", borderRadius: "32px", border: "1px solid rgba(255,255,255,0.1)", zIndex: 10 }}>
-            <button onClick={exitClassroom} style={{ ...btnStyle, background: "#E5E5EA", color: "#1C1C1E" }} title="Exit"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M13 3a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/><path d="M19 12l-4 4-4-4-4 4V3h12v9z" fill="none" stroke="currentColor" strokeWidth="2"/></svg></button>
-            <button onClick={toggleMic} style={{ ...btnStyle, position: "relative", background: isMicOn ? C.green : "#E5E5EA", color: isMicOn ? "#fff" : "#1C1C1E", opacity: !hasMicPermission && !isMicOn ? 0.65 : 1 }} title={hasMicPermission ? "Mic" : "Mic locked"}>
+          {/* MD3 floating control bar — inverse-surface pill */}
+          <div style={{ position: "absolute", bottom: "24px", left: "50%", transform: "translateX(-50%)", display: "flex", gap: "16px", padding: "10px", background: "rgba(45, 47, 49, 0.85)", backdropFilter: "blur(20px)", WebkitBackdropFilter: "blur(20px)", borderRadius: 32, border: "1px solid rgba(255,255,255,0.1)", zIndex: 10 }}>
+            <button onClick={exitClassroom} style={{ ...btnStyle, background: C.surfaceVariant, color: C.onSurface }} title="Exit"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M13 3a4 4 0 1 1 0 8 4 4 0 0 1 0-8z"/><path d="M19 12l-4 4-4-4-4 4V3h12v9z" fill="none" stroke="currentColor" strokeWidth="2"/></svg></button>
+            <button onClick={toggleMic} style={{ ...btnStyle, position: "relative", background: isMicOn ? C.green : C.surfaceVariant, color: isMicOn ? "#fff" : C.onSurface, opacity: !hasMicPermission && !isMicOn ? 0.65 : 1 }} title={hasMicPermission ? "Mic" : "Mic locked"}>
               {isMicOn ? <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3z"/><path d="M19 11c0 3.86-3.14 7-7 7s-7-3.14-7-7" fill="none" stroke="currentColor" strokeWidth="2"/><line x1="12" y1="19" x2="12" y2="22" stroke="currentColor" strokeWidth="2"/></svg> : <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><line x1="2" y1="2" x2="22" y2="22" stroke="currentColor" strokeWidth="2"/><path d="M9 5a3 3 0 0 1 5.94-.6" fill="none" stroke="currentColor" strokeWidth="2"/><path d="M15 9v2c0 .3-.03.59-.08.87L9.41 6.36C9.76 6.13 10 5.79 10 5v4.59l2.7 2.7H15z" fill="none" stroke="currentColor" strokeWidth="2"/></svg>}
               {!hasMicPermission && !isMicOn && <span style={lockBadgeStyle}>🔒</span>}
             </button>
-            <button onClick={toggleCam} style={{ ...btnStyle, position: "relative", background: isCamOn ? C.medBlue : "#E5E5EA", color: isCamOn ? "#fff" : "#1C1C1E", opacity: !hasCamPermission && !isCamOn ? 0.65 : 1 }} title={hasCamPermission ? "Camera" : "Camera locked"}>
+            <button onClick={toggleCam} style={{ ...btnStyle, position: "relative", background: isCamOn ? C.medBlue : C.surfaceVariant, color: isCamOn ? "#fff" : C.onSurface, opacity: !hasCamPermission && !isCamOn ? 0.65 : 1 }} title={hasCamPermission ? "Camera" : "Camera locked"}>
               {isCamOn ? <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z"/></svg> : <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><line x1="2" y1="2" x2="22" y2="22" stroke="currentColor" strokeWidth="2"/><path d="M17 10.5V7a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-3.5l4 4v-11l-4 4z" fill="none" stroke="currentColor" strokeWidth="2"/></svg>}
               {!hasCamPermission && !isCamOn && <span style={lockBadgeStyle}>🔒</span>}
             </button>
-            <button onClick={toggleRaiseHand} style={{ ...btnStyle, background: hasRaisedHand ? C.orange : "#E5E5EA", color: hasRaisedHand ? "#fff" : "#1C1C1E" }} title="Raise Hand"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M7 11V5.5a1.5 1.5 0 0 1 3 0V11h1V3.5a1.5 1.5 0 0 1 3 0V11h1V5.5a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-14 0V8.5a1.5 1.5 0 0 1 3 0V11h1z"/></svg></button>
+            <button onClick={toggleRaiseHand} style={{ ...btnStyle, background: hasRaisedHand ? C.orange : C.surfaceVariant, color: hasRaisedHand ? "#fff" : C.onSurface }} title="Raise Hand"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M7 11V5.5a1.5 1.5 0 0 1 3 0V11h1V3.5a1.5 1.5 0 0 1 3 0V11h1V5.5a1.5 1.5 0 0 1 3 0V15a7 7 0 0 1-14 0V8.5a1.5 1.5 0 0 1 3 0V11h1z"/></svg></button>
           </div>
           {isCamOn && localVideoTrack && (
-            <div style={{ position: "absolute", bottom: "32px", right: "32px", width: "160px", height: "110px", borderRadius: "16px", overflow: "hidden", border: `3px solid ${C.green}`, boxShadow: "0 8px 24px rgba(0,0,0,0.15)", zIndex: 10, background: "#000" }}>
+            <div style={{ position: "absolute", bottom: "32px", right: "32px", width: "160px", height: "110px", borderRadius: 16, overflow: "hidden", border: `3px solid ${C.green}`, boxShadow: "0 1px 3px rgba(0,0,0,0.12), 0 2px 6px rgba(0,0,0,0.08)", zIndex: 10, background: "#000" }}>
               <video autoPlay muted playsInline ref={(el) => { if (el && localVideoTrack) { const stream = new MediaStream([localVideoTrack]); if (el.srcObject !== stream) el.srcObject = stream; } }} style={{ width: "100%", height: "100%", objectFit: "cover", transform: "scaleX(-1)" }} />
             </div>
           )}
           {trainerVideoTrack && (
             <div style={videoTileContainerStyle}>
               <video autoPlay muted playsInline ref={(el) => { if (el && trainerVideoTrack) { const stream = new MediaStream([trainerVideoTrack]); if (el.srcObject !== stream) el.srcObject = stream; } }} style={{ width: "100%", height: "100%", objectFit: "cover", transform: "scaleX(-1)" }} />
-              <button onClick={() => setIsVideoExpanded(!isVideoExpanded)} style={{ position: "absolute", top: "8px", right: "8px", background: "rgba(0,0,0,0.5)", border: "none", color: "#fff", borderRadius: "8px", padding: "6px 10px", cursor: "pointer", fontSize: "12px", fontWeight: "600" }}>{isVideoExpanded ? "Collapse" : "Expand"}</button>
+              <button onClick={() => setIsVideoExpanded(!isVideoExpanded)} style={{ position: "absolute", top: "8px", right: "8px", background: "rgba(0,0,0,0.5)", border: "none", color: "#fff", borderRadius: 999, padding: "6px 12px", cursor: "pointer", fontSize: "12px", fontWeight: "600" }}>{isVideoExpanded ? "Collapse" : "Expand"}</button>
             </div>
           )}
         </div>
 
-        <div style={{ width: chatWidth, minWidth: 0, transition: "width 0.3s cubic-bezier(0.4,0,0.2,1)", flexShrink: 0, borderLeft: isChatOpen ? "1px solid #E5E5EA" : "none", background: "#1C1C1E", overflow: "hidden" }}>
+        <div style={{ width: chatWidth, minWidth: 0, transition: "width 0.3s cubic-bezier(0.4,0,0.2,1)", flexShrink: 0, borderLeft: isChatOpen ? `1px solid ${C.separator}` : "none", background: C.inverseSurface, overflow: "hidden" }}>
           <ClassChat
             courseId={courseId || ""}
             isChatOpen={isChatOpen}
@@ -472,9 +542,10 @@ export default function Classroom() {
           />
         </div>
         {!isChatOpen && (
-          <button onClick={() => setIsChatOpen(true)} title="Open chat" style={{ position: "absolute", right: 20, bottom: 100, width: 52, height: 52, borderRadius: "50%", background: "#AF52DE", border: "none", color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 6px 20px rgba(175,82,222,0.4)", zIndex: 20, transition: "transform 0.15s ease, box-shadow 0.15s ease" }}
-            onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.08)"; e.currentTarget.style.boxShadow = "0 8px 28px rgba(175,82,222,0.5)"; }}
-            onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; e.currentTarget.style.boxShadow = "0 6px 20px rgba(175,82,222,0.4)"; }}>
+          /* MD3 FAB — primary, 16dp corner radius */
+          <button onClick={() => setIsChatOpen(true)} title="Open chat" style={{ position: "absolute", right: 20, bottom: 100, width: 52, height: 52, borderRadius: 16, background: C.medBlue, border: "none", color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 2px 6px rgba(11,87,208,0.35), 0 1px 3px rgba(11,87,208,0.25)", zIndex: 20, transition: "transform 0.15s ease, box-shadow 0.15s ease" }}
+            onMouseEnter={(e) => { e.currentTarget.style.transform = "scale(1.08)"; e.currentTarget.style.boxShadow = "0 3px 8px rgba(11,87,208,0.45), 0 1px 3px rgba(11,87,208,0.3)"; }}
+            onMouseLeave={(e) => { e.currentTarget.style.transform = "scale(1)"; e.currentTarget.style.boxShadow = "0 2px 6px rgba(11,87,208,0.35), 0 1px 3px rgba(11,87,208,0.25)"; }}>
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
           </button>
         )}

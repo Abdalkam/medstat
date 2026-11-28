@@ -106,33 +106,31 @@ function toNumberOrZero(value: unknown): number {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Row mapping — camelCase (app) ↔ snake_case (table).
-// This is the allow-list: whatever extra fields a local row carries
-// (pendingSync, …) can never reach PostgREST.
+// Row mapping — camelCase (app) ↔ doc-store (table).
+// v3: the LIVE course_materials table is doc-store shaped exactly like
+// courses — { id, tenant_id, course_id, data jsonb, updated_at } — with
+// the whole material inside `data` (flat columns like title / file_name /
+// file_type / presentation_order do NOT exist; ordering by them made every
+// classroom fetch answer 400). Writes therefore send ONLY the five real
+// columns; reads take the material out of `data` but still tolerate legacy
+// flat rows, so an older mirror keeps working. This is also the allow-list:
+// whatever extra fields a local row carries (pendingSync, …) can never
+// reach PostgREST.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/** Exactly the columns of public.course_materials (created_at is defaulted). */
+/** Exactly the columns of the doc-store course_materials table. */
 type MaterialRow = {
   id: string;
   tenant_id: string;
   course_id: string;
-  title: string;
-  description: string | null;
-  file_name: string | null;
-  file_type: string | null;
-  uploaded_by: string | null;
-  uploaded_at: string | null;
-  presentation_order: number;
-  file_url: string | null;
-  allow_download: boolean;
-  is_presentation: boolean;
-  updated_at: string | null;
-  synced: boolean;
+  data: Record<string, unknown>;
+  updated_at: string;
 };
 
 function toRow(m: CourseMaterial, tenantId: string): MaterialRow {
-  // A non-UUID uploaded_by (custom login ids, emails…) aborts the whole
-  // push — store null instead, the local copy keeps the original.
+  // A non-UUID uploaded_by (custom login ids, emails…) cannot be verified
+  // by anything downstream — store null instead, the local copy keeps the
+  // original.
   const uploadedBy = isUuid(m.uploadedBy) ? m.uploadedBy : null;
   if (m.uploadedBy && uploadedBy === null) {
     console.warn(
@@ -143,42 +141,58 @@ function toRow(m: CourseMaterial, tenantId: string): MaterialRow {
     id: m.id,
     tenant_id: tenantId,
     course_id: m.courseId,
-    title: String(m.title ?? ""),
-    description: m.description ?? null,
-    file_name: m.fileName ?? null,
-    file_type: m.fileType ?? null,
-    uploaded_by: uploadedBy,
-    uploaded_at: toIsoOrNull(m.uploadedAt),
-    presentation_order: toIntOrZero(m.presentationOrder),
-    file_url: m.fileUrl ?? null,
-    allow_download: toBool(m.allowDownload, true),
-    is_presentation: toBool(m.isPresentation, false),
+    // The material itself, as the local camelCase shape — this is what
+    // TrainerLiveClassroom.mapMaterial and the trainee classroom read back.
+    // fileUrl holds either the signed Storage URL or the embedded base64
+    // fallback; both travel fine inside jsonb.
+    data: {
+      id: m.id,
+      courseId: m.courseId,
+      tenantId,
+      title: String(m.title ?? ""),
+      description: m.description ?? "",
+      fileName: m.fileName ?? "",
+      fileType: m.fileType ?? "",
+      uploadedBy: uploadedBy ?? "",
+      uploadedAt: toIsoOrNull(m.uploadedAt) ?? "",
+      presentationOrder: toIntOrZero(m.presentationOrder),
+      fileUrl: m.fileUrl ?? "",
+      allowDownload: toBool(m.allowDownload, true),
+      isPresentation: toBool(m.isPresentation, false),
+    },
     updated_at: new Date().toISOString(),
-    synced: true,
   };
 }
 
+/** Cloud row → CourseMaterial. Doc-store rows keep the material inside
+ *  `data`; legacy flat rows keep it in top-level columns. Both are read,
+ *  `data` first; `file_data` is the older embedded-base64 column name. */
 function toMaterial(r: Record<string, unknown>): CourseMaterial {
+  const d = r.data && typeof r.data === "object" ? (r.data as Record<string, unknown>) : {};
+  const pick = (camelKey: string, snakeKey: string): unknown =>
+    d[camelKey] ?? r[camelKey] ?? d[snakeKey] ?? r[snakeKey];
   return {
-    id: String(r.id),
-    courseId: String(r.course_id),
-    title: String(r.title ?? ""),
-    description: (r.description as string | null) ?? "",
-    fileName: (r.file_name as string | null) ?? "",
-    fileType: (r.file_type as string | null) ?? "",
-    uploadedBy: (r.uploaded_by as string | null) ?? "",
-    uploadedAt: (r.uploaded_at as string | null) ?? "",
-    presentationOrder: (r.presentation_order as number | null) ?? 0,
-    fileUrl: (r.file_url as string | null) ?? "",
-    allowDownload: (r.allow_download as boolean | null) ?? true,
-    isPresentation: (r.is_presentation as boolean | null) ?? false,
+    id: String(r.id ?? ""),
+    courseId: String(pick("courseId", "course_id") ?? r.course_id ?? ""),
+    title: String(pick("title", "title") ?? ""),
+    description: String(pick("description", "description") ?? ""),
+    fileName: String(pick("fileName", "file_name") ?? ""),
+    fileType: String(pick("fileType", "file_type") ?? ""),
+    uploadedBy: String(pick("uploadedBy", "uploaded_by") ?? ""),
+    uploadedAt: String(pick("uploadedAt", "uploaded_at") ?? ""),
+    presentationOrder: Number(pick("presentationOrder", "presentation_order") ?? 0) || 0,
+    fileUrl: String(d.fileUrl ?? d.file_data ?? d.file_url ?? r.file_url ?? r.file_data ?? ""),
+    allowDownload: (pick("allowDownload", "allow_download") as boolean | null) ?? true,
+    isPresentation: (pick("isPresentation", "is_presentation") as boolean | null) ?? false,
   };
 }
 
-/** Rows whose key fields are valid enough for Postgres to accept them. */
+/** Rows whose key fields are valid enough for Postgres to accept them.
+ *  The doc-store tenant column is TEXT (like courses.tenant_id), so any
+ *  non-empty id passes — the old UUID-only guard silently disabled sync
+ *  for non-UUID tenants. */
 function validateForPush(m: CourseMaterial, tenantId: string): string | null {
-  if (!tenantId) return "no tenant id in session";
-  if (!isUuid(tenantId)) return `tenant id "${tenantId}" is not a UUID`;
+  if (!tenantId || !tenantId.trim()) return "no tenant id in session";
   if (!isUuid(m.id)) return `material id "${m.id}" is not a UUID`;
   if (!isUuid(m.courseId)) return `course id "${m.courseId}" is not a UUID`;
   if (!m.title || !String(m.title).trim()) return "material title is empty";
@@ -333,30 +347,40 @@ export function deleteMaterialFromSupabase(
  * Fetch all materials of one course for one tenant.
  * Returns null (never []) on ANY failure so callers can treat it as
  * "offline / not synced" and leave local data untouched.
+ *
+ * v3: NO server-side .order() — presentation_order / uploaded_at are not
+ * real columns of the doc-store table (the old orders made the whole fetch
+ * answer 400). Rows are sorted LOCALLY after the mapping, the same way the
+ * trainer classroom does. Guards accept any non-empty ids: the columns are
+ * TEXT, and the old UUID-only guard silently skipped legitimate fetches.
  */
 export async function fetchCourseMaterialsFromSupabase(
   courseId: string,
   tenantId: string,
 ): Promise<CourseMaterial[] | null> {
   if (isOfflineLogin()) return null;
-  if (!isUuid(courseId) || !isUuid(tenantId)) {
-    console.warn("[materials] fetch skipped — courseId/tenantId is not a UUID", { courseId, tenantId });
+  if (!courseId || !courseId.trim() || !tenantId || !tenantId.trim()) {
+    console.warn("[materials] fetch skipped — courseId/tenantId missing", { courseId, tenantId });
     return null;
   }
   const { data, error } = await supabase
     .from(MATERIALS_TABLE)
     .select("*")
     .eq("course_id", courseId)
-    .eq("tenant_id", tenantId)
-    .order("presentation_order", { ascending: true })
-    .order("uploaded_at", { ascending: true });
+    .eq("tenant_id", tenantId);
   if (error) {
     // The classic symptom of the missing live table:
     //   PGRST205 / schemaCacheMiss "Could not find the table 'public.course_materials'"
     console.warn("[materials] fetch failed:", describeError(error));
     return null;
   }
-  return (data ?? []).map((r: Record<string, unknown>) => toMaterial(r));
+  const list = (data ?? []).map((r: Record<string, unknown>) => toMaterial(r));
+  list.sort(
+    (a, b) =>
+      (a.presentationOrder ?? 0) - (b.presentationOrder ?? 0) ||
+      String(a.uploadedAt || "").localeCompare(String(b.uploadedAt || "")),
+  );
+  return list;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -689,5 +713,4 @@ export async function verifyMaterialInSupabase(
     .maybeSingle();
   return !!data && (!isUuid(tenantId) || String((data as Record<string, unknown>).tenant_id) === tenantId);
 }
-
 
