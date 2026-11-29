@@ -1,30 +1,5 @@
 // ============================================================================
 // src/api/walletApi.ts — prepaid wallet data layer (Express backend edition)
-// v2 — self-discovering auth token (fixes the 401 on /api/wallet/*)
-// ----------------------------------------------------------------------------
-// Talks to the MedStat Express API (/api/wallet/*) with your own JWT from the
-// login flow — the MTN keys never touch the client. Exports are identical to
-// the previous edition, so WalletDashboard.tsx needs NO changes.
-//
-// WHAT'S NEW IN v2:
-//   • The token provider now searches everywhere your login JWT could hide:
-//       1. localStorage / sessionStorage under common key names
-//          (authToken, token, jwt, accessToken, ... , medstat_token, ...)
-//       2. inside the "currentUser" object (any field, any nesting level)
-//       3. a wide scan of every storage entry for a JWT-shaped string
-//          (Supabase "sb-..." keys and refresh tokens are skipped)
-//       4. cookies named like *token* / *auth* / *session* (last resort)
-//   • Clear 401 error messages that tell you whether a token was even found.
-//   • debugWalletAuth() — run it in the browser console (F12) on the deployed
-//     site to see exactly what the provider finds (JWT payload included).
-// ============================================================================
-
-/* ---------------- Server base URL ----------------
- * 1. VITE_API_URL env var if set (Vercel → Settings → Environment Variables)
- * 2. Production builds fall back to the Render API, so the deployed app
- *    never points at localhost.
- * 3. Local dev falls back to http://localhost:3001.
- * ------------------------------------------------------------------ */
 
 const ENV = ((import.meta as any)?.env ?? {}) as {
   PROD?: boolean;
@@ -332,36 +307,92 @@ export interface TopupStatusResult {
   reason?: string | null;
 }
 
-/* ---------------- Fetch helper ---------------- */
+/* ---------------- Fetch helper ----------------
+ * HARDENED: a bare fetch() throws "Failed to fetch" the instant the server
+ * fails to complete a response — which is exactly what happens during a
+ * Render free-tier cold start (the container is spinning up and the browser's
+ * connection is dropped or left hanging). We wrap each call in an
+ * AbortController timeout and retry ONCE on a network-level failure
+ * (abort / "failed to fetch" / "network error") with a longer window, so a
+ * waking server degrades to a brief delay instead of a hard error.
+ *
+ * HTTP errors (4xx / 5xx) are NOT retried — the server answered, so retrying
+ * would only duplicate a charge or mask a real problem. The 401 path keeps
+ * its original session-expired message.
+ * ------------------------------------------------------------------ */
+
+const FETCH_TIMEOUT_MS: readonly number[] = [15_000, 45_000];
+const RETRY_BACKOFF_MS = 2_000;
+
+/** True for failures that look like "the server never answered" (cold start,
+ *  offline, DNS, blocked). False for HTTP errors the server actually sent. */
+function isNetworkFailure(err: unknown): boolean {
+  const e = err as { name?: string; message?: string } | null;
+  if (!e) return false;
+  if (e.name === "AbortError") return true;
+  return /failed to fetch|networkerror|network request failed|load failed/i.test(e.message || "");
+}
 
 async function walletFetch<T>(
   path: string,
   options: { method?: string; body?: unknown } = {},
 ): Promise<T> {
   const token = authTokenProvider();
-  const res = await fetch(`${API_BASE}/api/wallet/${path}`, {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+  const init: RequestInit = {
     method: options.method || "GET",
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-    },
+    headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-  const payload = (await res.json().catch(() => ({}))) as any;
-  if (!res.ok) {
-    if (res.status === 401) {
+  };
+
+  let lastError: unknown = null;
+
+  for (let attempt = 0; attempt < FETCH_TIMEOUT_MS.length; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, RETRY_BACKOFF_MS));
+    }
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS[attempt]);
+
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}/api/wallet/${path}`, {
+        ...init,
+        signal: ctrl.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      lastError = e;
+      // Only retry when the failure looks like the server never answered.
+      if (attempt < FETCH_TIMEOUT_MS.length - 1 && isNetworkFailure(e)) continue;
+      throw e;
+    }
+    clearTimeout(timer);
+
+    const payload = (await res.json().catch(() => ({}))) as any;
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw new Error(
+          token
+            ? "Your session has expired or is no longer valid (401). Please sign out and sign in again, then retry."
+            : "You are not signed in on this device (401) — no auth token was found. " +
+              "Please sign in, then retry. (Run debugWalletAuth() in the browser console for details.)",
+        );
+      }
       throw new Error(
-        token
-          ? "Your session has expired or is no longer valid (401). Please sign out and sign in again, then retry."
-          : "You are not signed in on this device (401) — no auth token was found. " +
-            "Please sign in, then retry. (Run debugWalletAuth() in the browser console for details.)",
+        payload?.error || payload?.message || `Wallet request failed (${res.status}).`,
       );
     }
-    throw new Error(
-      payload?.error || payload?.message || `Wallet request failed (${res.status}).`,
-    );
+    return payload as T;
   }
-  return payload as T;
+
+  // Unreachable in practice — the loop either returns a payload or throws.
+  if (lastError) throw lastError;
+  throw new Error("Wallet request failed.");
 }
 
 /* ---------------- Reads (tenant is derived from the JWT server-side) ---------------- */
@@ -403,8 +434,25 @@ export function activeRate(service: BillingServiceRow): number | null {
 
 /* ---------------- MTN MoMo top-up flow ---------------- */
 
+// The MTN config (environment / currency / configured) basically never changes
+// during a session, so we cache it after the first successful read and dedup
+// concurrent callers. This removes one of the five parallel calls the
+// dashboard fires on mount — helpful when the server is cold.
+let cachedConfig: MtnConfigInfo | null = null;
+let configFetchInFlight: Promise<MtnConfigInfo> | null = null;
+
 export async function fetchWalletConfig(): Promise<MtnConfigInfo> {
-  return walletFetch<MtnConfigInfo>("config");
+  if (cachedConfig) return cachedConfig;
+  if (configFetchInFlight) return configFetchInFlight;
+  configFetchInFlight = walletFetch<MtnConfigInfo>("config")
+    .then((cfg) => {
+      cachedConfig = cfg;
+      return cfg;
+    })
+    .finally(() => {
+      configFetchInFlight = null;
+    });
+  return configFetchInFlight;
 }
 
 export async function initiateMtnTopup(params: {
@@ -505,12 +553,35 @@ export function debugWalletAuth(): void {
  * The Express backend is the source of truth, so instead of Supabase
  * Realtime we refresh periodically while the tab is visible. The dashboard
  * also refreshes immediately after every top-up status change.
+ *
+ * HARDENED: onChange may return a Promise (the dashboard passes its async
+ * refreshQuiet). While a refresh is in flight we skip the next tick instead
+ * of piling another fetch on top — important when the server is cold, where
+ * one slow request could otherwise stack up several overlapping calls.
  * ------------------------------------------------------------------ */
 
-export function subscribeWalletChanges(_tenantId: string, onChange: () => void): () => void {
+export function subscribeWalletChanges(
+  _tenantId: string,
+  onChange: () => void | Promise<void>,
+): () => void {
+  let inFlight = false;
   const id = window.setInterval(() => {
     if (document.visibilityState !== "visible") return;
-    try { onChange(); } catch { /* keep polling */ }
+    if (inFlight) return; // a refresh is still running — don't overlap
+    inFlight = true;
+    try {
+      const result = onChange();
+      if (result && typeof (result as Promise<void>).then === "function") {
+        (result as Promise<void>).finally(() => {
+          inFlight = false;
+        });
+      } else {
+        inFlight = false;
+      }
+    } catch {
+      inFlight = false;
+      /* keep polling */
+    }
   }, 15_000);
   return () => window.clearInterval(id);
 }

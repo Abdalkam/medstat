@@ -1,14 +1,5 @@
 // ============================================================================
 // src/admin/WalletDashboard.tsx — PREPAID WALLET · MTN MoMo top-ups
-// Google Material Design 3 — matches AdminDashboard.tsx design system.
-//
-// Admin loads money onto the tenant wallet with MTN MoMo (STK push), then
-// watches the prepaid balance burn down to zero as usage is billed. When the
-// balance hits zero the database rejects further usage until the next top-up.
-//
-// Route:  /admin/wallet    (see README for wiring)
-// Data:   wallets · wallet_transactions · usage_records · billing_services
-// ============================================================================
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
@@ -120,8 +111,12 @@ function getMe(): any {
 
 function friendlyError(e: unknown): string {
   const msg = (e as Error)?.message || String(e || "Something went wrong.");
+  // Surface the raw error in the console so the cold-start vs. CORS vs. DNS
+  // distinction is obvious in dev tools, even though the banner stays calm.
+  // eslint-disable-next-line no-console
+  console.error("[WalletDashboard] request failed:", e);
   if (msg.includes("MTN_NOT_CONFIGURED")) return "MTN MoMo is not configured on the server yet. Add the MTN secrets (see README).";
-  if (msg.toLowerCase().includes("failed to fetch")) return "Could not reach the server. Check your connection and try again.";
+  if (msg.toLowerCase().includes("failed to fetch")) return "The server took too long to respond — it may be waking up after inactivity. Wait a few seconds and try again.";
   return msg;
 }
 
@@ -519,7 +514,7 @@ export default function WalletDashboard() {
       }
     })();
 
-    const unsubscribe = subscribeWalletChanges(getMe()?.tenantId ?? "", () => { refreshQuiet(); });
+    const unsubscribe = subscribeWalletChanges(getMe()?.tenantId ?? "", () => refreshQuiet());
 
     return () => {
       cancelled = true;
