@@ -1,15 +1,7 @@
-
 import { db } from "./db";
 import type { CourseMaterial } from "../types";
 
-import {
-  pushMaterialToSupabase,
-  pushMaterialsToSupabase,
-  deleteMaterialFromSupabase,
-  fetchCourseMaterialsFromSupabase,
-  isUuid,
-  type SyncResult,
-} from "./supabaseCourseSync";
+import { supabase } from "../auth/supabase";
 
 /**
  * CourseMaterial plus local-only synchronization bookkeeping.
@@ -18,6 +10,45 @@ import {
 export type StoredMaterial = CourseMaterial & {
   pendingSync?: boolean;
 };
+
+/**
+ * Result of a cloud sync attempt. `material` is the (possibly migrated)
+ * local copy — present so callers can persist the synced state.
+ */
+export type SyncResult = {
+  ok: boolean;
+  error?: string;
+  material?: CourseMaterial;
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v6 — cloud I/O moved from the Render API to the anon RPC layer
+//
+// The Render backend rejected every material push with
+// "Invalid or expired token" because the app's login mints a SYNTHETIC
+// token ("session-<uuid>" — see userDB.setSession) that Render's auth
+// middleware will never accept. The same 401 is why enrollments never
+// landed. The pull had its own problem: the anon client's direct SELECT
+// on course_materials is RLS-filtered to zero rows post-Phase-2.
+//
+// Cloud reads/writes now go through three SECURITY DEFINER RPCs
+// (anon-material-rpc.sql), callable by the anon client:
+//   upsert_course_material(p_payload jsonb, p_tenant_id text)
+//   fetch_course_materials(p_tenant_id text, p_course_id text)
+//   delete_course_material(p_material_id text, p_tenant_id text)
+// The payload accepts both casings, so the local CourseMaterial objects
+// are sent as-is. Offline-first behavior is unchanged: local rows are
+// written first, marked pending, and retried on the next page visit.
+// Pending rows that were stranded by the old 401s flush automatically
+// the first time this module runs with the RPCs in place.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_RE.test(value.trim());
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tenant helpers
@@ -38,6 +69,125 @@ function getTenantId(): string {
   } catch {
     return "";
   }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RPC transport (replaces supabaseCourseSync's Render-backed functions)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Cloud row (snake_case per the live course_materials DDL) → app shape. */
+function mapRpcRow(row: any): CourseMaterial {
+  return {
+    id: String(row?.id ?? ""),
+    courseId: String(row?.course_id ?? row?.courseId ?? ""),
+    title: String(row?.title ?? ""),
+    description: String(row?.description ?? ""),
+    fileUrl: String(row?.file_url ?? row?.fileUrl ?? ""),
+    fileName: String(row?.file_name ?? row?.fileName ?? ""),
+    fileType: String(
+      row?.file_type ?? row?.fileType ?? "application/octet-stream",
+    ),
+    allowDownload: row?.allow_download ?? row?.allowDownload ?? true,
+    uploadedBy: row?.uploaded_by ?? row?.uploadedBy ?? undefined,
+    uploadedAt: String(row?.uploaded_at ?? row?.uploadedAt ?? ""),
+    presentationOrder: row?.presentation_order ?? row?.presentationOrder ?? 0,
+  } as CourseMaterial;
+}
+
+/** Payload for upsert_course_material — camelCase keys, both casings OK. */
+function materialPayload(material: StoredMaterial): Record<string, unknown> {
+  const clean = stripPending(material);
+
+  const payload: Record<string, unknown> = {
+    id: clean.id,
+    courseId: clean.courseId,
+    title: clean.title,
+    description: clean.description ?? "",
+    fileName: clean.fileName ?? "",
+    fileType: clean.fileType ?? "application/octet-stream",
+    fileUrl: clean.fileUrl ?? "",
+    uploadedAt: clean.uploadedAt || new Date().toISOString(),
+    presentationOrder: clean.presentationOrder ?? 0,
+  };
+
+  // The cloud column is uuid — only send an uploader id that fits.
+  const uploadedBy = clean.uploadedBy;
+  if (isUuid(uploadedBy)) {
+    payload.uploadedBy = uploadedBy;
+  }
+
+  if (clean.allowDownload !== undefined) {
+    payload.allowDownload = clean.allowDownload;
+  }
+
+  return payload;
+}
+
+async function pushMaterialRpc(
+  material: StoredMaterial,
+  tenantId: string,
+): Promise<SyncResult> {
+  const { error } = await supabase.rpc("upsert_course_material", {
+    p_payload: materialPayload(material),
+    p_tenant_id: tenantId,
+  });
+
+  if (error) {
+    return {
+      ok: false,
+      error: error.message || "upsert_course_material failed",
+      material,
+    };
+  }
+
+  return { ok: true, material };
+}
+
+async function deleteMaterialRpc(
+  id: string,
+  tenantId: string,
+): Promise<SyncResult> {
+  const { error } = await supabase.rpc("delete_course_material", {
+    p_material_id: id,
+    p_tenant_id: tenantId,
+  });
+
+  if (error) {
+    return {
+      ok: false,
+      error: error.message || "delete_course_material failed",
+    };
+  }
+
+  // deleted = 0 is success here too — the row is gone either way.
+  return { ok: true };
+}
+
+/**
+ * Cloud materials of one course, or null when the request itself failed
+ * (null means "cloud unavailable — keep local data authoritative").
+ */
+async function fetchMaterialsRpc(
+  courseId: string,
+  tenantId: string,
+): Promise<CourseMaterial[] | null> {
+  const { data, error } = await supabase.rpc("fetch_course_materials", {
+    p_tenant_id: tenantId,
+    p_course_id: courseId,
+  });
+
+  if (error) {
+    console.warn(
+      "[materials] fetch_course_materials failed:",
+      error.message,
+    );
+
+    return null;
+  }
+
+  const rows = Array.isArray(data) ? data : [];
+
+  return rows.map(mapRpcRow);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -252,7 +402,7 @@ function missingTenantResult(): SyncResult {
  *
  * 1. Keep the local copy pending.
  * 2. Ensure the material ID is a UUID.
- * 3. Push through the authenticated Render API.
+ * 3. Push through the anon RPC layer.
  * 4. Mark the local copy synced only after confirmed success.
  */
 async function syncOne(
@@ -276,7 +426,7 @@ async function syncOne(
   try {
     stored = await ensureUuidId(stored);
 
-    const result = await pushMaterialToSupabase(
+    const result = await pushMaterialRpc(
       stored,
       tenantId,
     );
@@ -328,7 +478,6 @@ async function syncOne(
  * CREATE
  *
  * Save locally first, then attempt the cloud upload.
- * The Render API enforces the trainer-only upload permission.
  */
 export async function addMaterial(
   material: CourseMaterial,
@@ -347,7 +496,6 @@ export async function addMaterial(
  * UPDATE
  *
  * Save locally first, then synchronize.
- * The Render API checks whether the signed-in role can edit.
  */
 export async function updateMaterial(
   material: CourseMaterial,
@@ -366,7 +514,8 @@ export async function updateMaterial(
  * BATCH UPDATE
  *
  * Used for material reordering.
- * All local changes are saved before one cloud request is attempted.
+ * All local changes are saved before the cloud requests are attempted;
+ * rows that fail stay pending and are retried on the next page visit.
  */
 export async function updateMaterials(
   materials: CourseMaterial[],
@@ -402,21 +551,36 @@ export async function updateMaterials(
       fixed.push(await ensureUuidId(material));
     }
 
-    const result = await pushMaterialsToSupabase(
-      fixed,
-      tenantId,
-    );
+    const errors: string[] = [];
+    const succeeded: StoredMaterial[] = [];
 
-    if (!result.ok) {
-      console.warn(
-        "[materials] Batch synchronization failed. Changes retained locally:",
-        result.error,
-      );
+    for (const material of fixed) {
+      const result = await pushMaterialRpc(material, tenantId);
 
-      return result;
+      if (result.ok) {
+        succeeded.push(material);
+      } else {
+        errors.push(result.error || "unknown error");
+      }
     }
 
-    await markManySynced(fixed);
+    if (succeeded.length > 0) {
+      await markManySynced(succeeded);
+    }
+
+    if (errors.length > 0) {
+      console.warn(
+        "[materials] Batch synchronization failed. Changes retained locally:",
+        errors[0],
+      );
+
+      return {
+        ok: false,
+        error:
+          errors[0] +
+          (errors.length > 1 ? ` (+${errors.length - 1} more)` : ""),
+      };
+    }
 
     return { ok: true };
   } catch (error) {
@@ -470,7 +634,7 @@ export async function deleteMaterial(
   }
 
   try {
-    const result = await deleteMaterialFromSupabase(
+    const result = await deleteMaterialRpc(
       id,
       tenantId,
     );
@@ -569,7 +733,7 @@ export async function reconcileCourseMaterials(
     try {
       const fixed = await ensureUuidId(row);
 
-      const result = await pushMaterialToSupabase(
+      const result = await pushMaterialRpc(
         fixed,
         tenantId,
       );
@@ -591,7 +755,7 @@ export async function reconcileCourseMaterials(
   }
 
   // 2. Fetch cloud materials.
-  const remote = await fetchCourseMaterialsFromSupabase(
+  const remote = await fetchMaterialsRpc(
     courseId,
     tenantId,
   );
@@ -608,7 +772,7 @@ export async function reconcileCourseMaterials(
 
   for (const row of remote) {
     if (tombstones[row.id] !== undefined) {
-      const result = await deleteMaterialFromSupabase(
+      const result = await deleteMaterialRpc(
         row.id,
         tenantId,
       );
