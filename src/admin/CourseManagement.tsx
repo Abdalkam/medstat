@@ -5,10 +5,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 
 import { db } from "../database/db";
-import { supabase } from "../auth/supabase";
 import { getDeletedIds } from "../database/deletedIdsTracker";
 import type { Course } from "../types";
-import { addCourse, updateCourse, deleteCourse } from "../database/courseDB";
+import {
+  addCourse,
+  updateCourse,
+  deleteCourse,
+  fetchCoursesFromSupabase,
+  fetchTenantUsers,
+  pullEnrollmentsFromCloud,
+} from "../database/courseDB";
 import {
   getEnrollments,
   applyCourseAssignments,
@@ -16,7 +22,6 @@ import {
   reconcileAllEnrollments,
   pushUserAssignmentsMirror,
 } from "../database/enrollmentDB";
-import { fetchCoursesFromSupabase } from "../database/supabaseCourseSync";
 import { syncNow, totalPending, useSyncStatus } from "../database/sync";
 
 /* ============================================================================
@@ -1342,21 +1347,31 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           }
         }
 
-        const uRes = await supabase
-          .from("users")
-          .select("*")
-          .eq("tenant_id", tenantId)
-          .is("deleted_at", null);
-        if (!uRes.error) {
+        // v1.1 — the browser Supabase client runs as the ANON role (MedStat
+        // tokens, not Supabase Auth), so a direct .from("users") read returns
+        // zero rows under the TO authenticated RLS policies. Read via the
+        // SECURITY DEFINER RPC instead (tenant-scoped, password stripped
+        // server-side — see anon-cloud-rpc.sql).
+        const cloudUsers = await fetchTenantUsers(tenantId);
+        if (cloudUsers) {
           const deadUsers = new Set(await getDeletedIds("user"));
-          for (const u of uRes.data || []) {
+          for (const u of cloudUsers) {
             if (u.role !== "admin" && !deadUsers.has(u.id)) {
               await db.users.put(mapUserFromSupabase(u));
             }
           }
         } else {
-          console.warn("CourseManagement: user merge failed", uRes.error.message);
+          console.warn(
+            "CourseManagement: user merge failed (cloud RPC unavailable)"
+          );
         }
+
+        // v1.1 — enrollment pull: the app previously had NO cloud pull for
+        // enrollments (enrollmentDB only pushes via the Render API), so a
+        // fresh device never saw assigned courses even when the cloud rows
+        // existed. Runs BEFORE the reconcile dedupe and the final re-read
+        // below. Tombstone- and pending-removal-aware (see courseDB.ts).
+        await pullEnrollmentsFromCloud(tenantId);
 
         await reconcileAllEnrollments(tenantId);
 

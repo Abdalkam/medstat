@@ -857,13 +857,15 @@ export async function getUsersDetailed(
 
   if (supabase) {
     try {
-      let query = supabase.from("users").select("*").is("deleted_at", null);
-
-      if (tenantId) query = query.eq("tenant_id", tenantId);
-
-      const { data, error } = await query
-        .order("created_at", { ascending: false })
-        .limit(2000);
+      // v6 — the browser client runs as the ANON role (MedStat tokens, not
+      // Supabase Auth), so a direct .from("users") read returns zero rows
+      // under the TO authenticated RLS policies. Read via the SECURITY
+      // DEFINER RPC instead — tenant-scoped, deleted_at filtered and
+      // password stripped server-side (see anon-cloud-rpc.sql). Rows come
+      // back newest-first, exactly like the old .order() below.
+      const { data, error } = await supabase.rpc("fetch_tenant_users", {
+        p_tenant_id: tenantId || "",
+      });
 
       if (!error && Array.isArray(data)) {
         const users: MedStatUser[] = [];
@@ -968,10 +970,23 @@ export async function deleteUser(id: string): Promise<void> {
     throw new Error("Supabase client unavailable — cloud delete skipped.");
   }
 
-  const { error } = await supabase
-    .from("users")
-    .update({ deleted_at: new Date().toISOString() })
-    .eq("id", id);
+  // v6 — a direct .update() fails with 42501 for the anon client;
+  // soft-delete via the tenant-guarded SECURITY DEFINER RPC instead.
+  let cloudTenantId = "";
+  try {
+    cloudTenantId = localStorage.getItem("activeTenantId") || "";
+    if (!cloudTenantId) {
+      const cached = JSON.parse(localStorage.getItem("currentUser") || "{}");
+      cloudTenantId = String(cached?.tenantId || cached?.tenant_id || "");
+    }
+  } catch {
+    cloudTenantId = "";
+  }
+
+  const { error } = await supabase.rpc("soft_delete_user", {
+    p_user_id: id,
+    p_tenant_id: cloudTenantId,
+  });
 
   if (error) throw new Error(error.message);
 
