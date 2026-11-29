@@ -1,9 +1,5 @@
 // src/trainer/UploadMaterials.tsx
-// v2 — Material You (MD3) restyle + doc-store mapping. Logic (upload,
-// compression, storage, reorder, start-lesson, delete) is unchanged; the
-// cloud course read now maps the LIVE jsonb-shaped courses table, and the
-// material pushes go through materialDB → supabaseCourseSync v3, which
-// writes the doc-store course_materials shape.
+
 import { useEffect, useState, useRef, useCallback } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { getCourseById } from "../database/courseDB";
@@ -157,6 +153,18 @@ function isOfflineLogin(): boolean {
   try { return localStorage.getItem("authToken") === OFFLINE_LOGIN_TOKEN; } catch { return false; }
 }
 
+/* Course ids from the router may be the uuid row id of the live courses
+   table or a non-uuid local id: PostgREST 400s on .eq("id", …) when the
+   value is not a uuid, so test before querying by id. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/* PostgREST surfaces an RLS rejection as 42501 / "row-level security".
+   That means the table's policies target the wrong role — a fixable
+   config problem, not a network hiccup — so the banner should say so. */
+function isRlsError(errText: string): boolean {
+  return /row-level security|42501/i.test(errText);
+}
+
 /* Exact Office MIME types — the old code collapsed .pptx into the legacy
    .ppt type, which broke type detection downstream (live classroom viewer,
    file icons, Office web viewer). */
@@ -272,8 +280,23 @@ export default function UploadMaterials() {
         // The live courses table is jsonb/doc-store: the old flat mapping
         // read name/logo/… from columns that do not exist, so the course
         // header fell back to "Lesson Builder" even when the row was there.
-        const { data: cData } = await supabase.from("courses").select("*").eq("id", courseId).maybeSingle();
-        if (cData) setCourse(mapCourseRow(cData as Record<string, unknown>));
+        // v3: log `error` instead of discarding it, scope the read to this
+        // tenant, query the uuid row `id` only when the param is a uuid,
+        // then fall back to the course_id column. A silent empty result
+        // with error null can still mean the SELECT policy is missing for
+        // the authenticated role (RLS filters instead of erroring).
+        let cData: Record<string, unknown> | null = null;
+        if (UUID_RE.test(courseId)) {
+          const { data, error } = await supabase.from("courses").select("*").eq("id", courseId).eq("tenant_id", tenantId).maybeSingle();
+          if (error) console.warn("[courses] cloud read by id failed:", error.code, error.message);
+          if (data) cData = data as Record<string, unknown>;
+        }
+        if (!cData) {
+          const { data, error } = await supabase.from("courses").select("*").eq("course_id", courseId).eq("tenant_id", tenantId).limit(1);
+          if (error) console.warn("[courses] cloud read by course_id failed:", error.code, error.message);
+          if (data && data.length > 0) cData = data[0] as Record<string, unknown>;
+        }
+        if (cData) setCourse(mapCourseRow(cData));
       } catch (err) { console.warn("Offline: Using local materials", err); }
     }
   }
@@ -317,7 +340,10 @@ export default function UploadMaterials() {
       // so the row actually lands in the live table now).
       const res = await addMaterial(material);
       if (!res.ok) {
-        setSyncWarning(`Saved on this device only — cloud sync failed: ${res.error}. It will retry automatically on your next visit to this page.`);
+        const errText = String(res.error ?? "unknown error");
+        setSyncWarning(isRlsError(errText)
+          ? 'Saved on this device only — Supabase RLS is blocking the write. course_materials needs an INSERT policy for the "authenticated" role (the current policies only cover "anon").'
+          : `Saved on this device only — cloud sync failed: ${errText}. It will retry automatically on your next visit to this page.`);
       }
 
       setTitle(""); setFile(null); setImagePreview(null); setUploadProgress(0);
@@ -362,7 +388,12 @@ export default function UploadMaterials() {
     setMaterials(updatedMaterials);
     // ONE batched cloud request for the whole reorder.
     const res = await updateMaterials(updatedMaterials);
-    if (!res.ok) setSyncWarning(`Order saved on this device only — cloud sync failed: ${res.error}`);
+    if (!res.ok) {
+      const errText = String(res.error ?? "unknown error");
+      setSyncWarning(isRlsError(errText)
+        ? 'Order saved on this device only — Supabase RLS is blocking the update. course_materials needs an UPDATE policy for the "authenticated" role.'
+        : `Order saved on this device only — cloud sync failed: ${errText}`);
+    }
   }
 
   function resetDragState() { setDraggedItemId(null); setDragOverItemId(null); }
@@ -391,8 +422,11 @@ export default function UploadMaterials() {
         if (presError) throw presError;
         setSyncWarning("");
       } catch (cloudErr: any) {
-        console.warn("[lesson] Cloud live-session write failed (offline sign-in or network) — presenting from this device only:", cloudErr);
-        setSyncWarning("Live session started on this device only — learners on other devices will see it once you are signed in online.");
+        console.warn("[lesson] Cloud live-session write failed (offline sign-in, network or RLS) — presenting from this device only:", cloudErr);
+        const errText = String(cloudErr?.message ?? cloudErr ?? "");
+        setSyncWarning(isRlsError(errText)
+          ? 'Live session started on this device only — Supabase RLS is blocking the write. live_session / live_presentations need INSERT policies for the "authenticated" role.'
+          : "Live session started on this device only — learners on other devices will see it once you are signed in online.");
       }
       navigate(`/trainer/live/${courseId}`);
     } catch (err: any) { console.error("Failed to start lesson:", err); alert("Something went wrong while trying to start the live session: " + (err.message || "Unknown")); } finally { setStartingLive(false); }
@@ -411,7 +445,10 @@ export default function UploadMaterials() {
       // 2. Tombstone + local delete + cloud delete
       const res = await deleteMaterial(id);
       if (!res.ok) {
-        setSyncWarning(`Deleted on this device, but the cloud delete failed (${res.error}). It will retry automatically — the item may briefly reappear on other devices.`);
+        const errText = String(res.error ?? "unknown error");
+        setSyncWarning(isRlsError(errText)
+          ? 'Deleted on this device, but Supabase RLS is blocking the cloud delete. course_materials needs a DELETE policy for the "authenticated" role.'
+          : `Deleted on this device, but the cloud delete failed (${errText}). It will retry automatically — the item may briefly reappear on other devices.`);
       } else {
         setSyncWarning("");
       }
