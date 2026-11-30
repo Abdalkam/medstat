@@ -1,36 +1,5 @@
 // src/admin/AdminDashboard.tsx — Material You (Android) responsive rewrite
 // ----------------------------------------------------------------------------
-// RESPONSIVE MD3 v2 — professional Android UI that fits ANY device screen:
-//   • Class-based responsive stylesheet (injected once, below) instead of
-//     inline-only styles, so real media queries can drive the layout:
-//       phones (2-col stats) → large phones (3) → tablets (4) →
-//       desktop (7-in-a-row stats, 2-col charts, 3-col courses).
-//   • Tiny phones (≤379px, incl. Galaxy Fold cover 280px) get a dedicated
-//     compact tier (.mdx-hide-xs trims secondary info instead of squeezing).
-//   • Android-native interaction feel: ≥44px touch targets, pressed/selected
-//     state layers, hover elevation ONLY on hover-capable devices, no
-//     tap-flash, TalkBack/keyboard focus rings, safe-area insets for
-//     notched phones, prefers-reduced-motion honored.
-//   • Fluid paddings/type via clamp() — no horizontal scroll at any width.
-//
-// MTN PREPAID WALLET integration (2 marked blocks + stat card):
-//   1. "Wallet & Top-up" quick action in the hero → /admin/wallet
-//   2. Live "Wallet" stat card — prepaid UGX balance; red at zero, orange
-//      under the low-balance threshold, green when healthy
-//   Data comes from src/api/walletApi.ts with the same login JWT; a failed
-//   wallet fetch never blocks the dashboard (card just stays neutral).
-//
-// OFFLINE-FIRST + DOC-STORE FIXES:
-//   • Courses no longer query `deleted_at=is.null` on public.courses — that
-//     table is doc-store { id, tenant_id, course_id, data jsonb, updated_at }
-//     and has NO deleted_at / created_at columns, so the old query answered
-//     400 on every dashboard load. The pull now goes through the shape-aware
-//     fetchCoursesFromSupabase() (supabaseCourseSync v5), which filters
-//     soft-deletes itself and returns local-shape courses, or null offline.
-//   • Schedules pull maps BOTH table shapes: doc-store rows keep everything
-//     inside `data`, so title/courseId/trainerId/scheduledAt are read from
-//     there when the row has no relational columns.
-// ----------------------------------------------------------------------------
 
 import { useEffect, useState } from "react";
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
@@ -587,11 +556,19 @@ export default function AdminDashboard() {
         let localCourses: any[] = [];
         let localSchedules: any[] = [];
 
-        // STEP 1: Load from Local DB FIRST (Instant Load — offline-first)
+        // STEP 1: Load from Local DB FIRST (Instant Load — offline-first).
+        // The three Dexie reads run in PARALLEL — the sequential awaits made
+        // the first paint wait for users AND THEN courses AND THEN schedules;
+        // each failure stays a per-item empty array, exactly as before.
         try {
-          localUsers = await getUsers();
-          localCourses = await getCourses();
-          localSchedules = await db.schedules.toArray();
+          const [users, courses, schedules] = await Promise.all([
+            getUsers().catch(() => [] as any[]),
+            getCourses().catch(() => [] as any[]),
+            db.schedules.toArray().catch(() => [] as any[]),
+          ]);
+          localUsers = users;
+          localCourses = courses;
+          localSchedules = schedules;
         } catch (e) { console.warn("Local DB fetch failed", e); }
 
         const nonAdminUsers = localUsers.filter((u: any) => u.role !== "admin");
@@ -635,96 +612,112 @@ export default function AdminDashboard() {
           // leaves the card neutral, never blocks the dashboard.
           fetchWallet().then(setWallet).catch(() => { /* wallet stays null */ });
 
-          // Users — the users table IS relational (has deleted_at), so this
-          // direct query stays. Guarded so a failure can't kill the rest.
-          try {
-            const usersRes = await supabase
-              .from("users")
-              .select("*")
-              .eq("tenant_id", tenantId)
-              .is("deleted_at", null);
+          // All four cloud refreshes run IN PARALLEL now. They used to be
+          // strictly sequential (users → courses → schedules → SMS), so the
+          // courses list could not even START until the users query had fully
+          // finished — a wasted round trip on every dashboard load. Each
+          // refresh keeps its own try/catch (one failure never blocks the
+          // others) and allSettled never gates the page on any of them.
+          const refreshUsers = async () => {
+            // Users — the users table IS relational (has deleted_at), so this
+            // direct query stays. Guarded so a failure can't kill the rest.
+            try {
+              const usersRes = await supabase
+                .from("users")
+                .select("*")
+                .eq("tenant_id", tenantId)
+                .is("deleted_at", null);
 
-            if (usersRes.data && usersRes.data.length > 0) {
-              const mappedUsers = usersRes.data.map((u: any) => ({
-                ...u,
-                assignedCourses: u.assigned_courses || [],
-                profilePic: u.profile_pic,
-                tuitionType: u.tuition_type,
-              }));
-              const mappedNonAdmin = mappedUsers.filter((u: any) => u.role !== "admin");
+              if (usersRes.data && usersRes.data.length > 0) {
+                const mappedUsers = usersRes.data.map((u: any) => ({
+                  ...u,
+                  assignedCourses: u.assigned_courses || [],
+                  profilePic: u.profile_pic,
+                  tuitionType: u.tuition_type,
+                }));
+                const mappedNonAdmin = mappedUsers.filter((u: any) => u.role !== "admin");
 
-              // MERGE remote + local instead of replacing local with remote.
-              // A newly created user whose cloud upsert failed (offline / API
-              // cold-start) must not vanish from the dashboard. Remote wins
-              // for known ids; local users not yet synced (cloud confirm
-              // still pending) always stay visible.
-              const remoteUserIds = new Set(mappedNonAdmin.map((u: any) => u.id));
-              const pendingLocalUsers = nonAdminUsers.filter(
-                (u: any) => !u.synced && !remoteUserIds.has(u.id)
-              );
-              setAllUsers(sortUsersByCreatedDesc([...mappedNonAdmin, ...pendingLocalUsers]));
-            } else if (usersRes.error) {
-              console.warn("Dashboard user refresh failed, keeping local DB", usersRes.error.message);
+                // MERGE remote + local instead of replacing local with remote.
+                // A newly created user whose cloud upsert failed (offline / API
+                // cold-start) must not vanish from the dashboard. Remote wins
+                // for known ids; local users not yet synced (cloud confirm
+                // still pending) always stay visible.
+                const remoteUserIds = new Set(mappedNonAdmin.map((u: any) => u.id));
+                const pendingLocalUsers = nonAdminUsers.filter(
+                  (u: any) => !u.synced && !remoteUserIds.has(u.id)
+                );
+                setAllUsers(sortUsersByCreatedDesc([...mappedNonAdmin, ...pendingLocalUsers]));
+              } else if (usersRes.error) {
+                console.warn("Dashboard user refresh failed, keeping local DB", usersRes.error.message);
+              }
+            } catch (e) {
+              console.warn("Dashboard user refresh threw, keeping local DB", e);
             }
-          } catch (e) {
-            console.warn("Dashboard user refresh threw, keeping local DB", e);
-          }
+          };
 
-          // Courses — SHAPE-AWARE pull (supabaseCourseSync v5). The cloud
-          // public.courses table is doc-store { id, tenant_id, course_id,
-          // data jsonb, updated_at } with NO deleted_at / created_at columns,
-          // so the old `select("*").is("deleted_at", null)` answered 400 on
-          // every dashboard load. fetchCoursesFromSupabase filters soft-
-          // deletes itself (relational deleted_at OR data.deleted_at) and
-          // returns local-shape courses — or null offline (local stays).
-          try {
-            const cloudCourses = await fetchCoursesFromSupabase(tenantId);
-            if (cloudCourses && cloudCourses.length > 0) {
-              const remoteIds = new Set(cloudCourses.map((c: any) => c.id));
-              const pendingLocalCourses = localCourses.filter(
-                (c: any) => c.synced === false && !remoteIds.has(c.id)
-              );
-              setAllCourses([...cloudCourses, ...pendingLocalCourses]);
+          const refreshCourses = async () => {
+            // Courses — SHAPE-AWARE pull (supabaseCourseSync v5). The cloud
+            // public.courses table is doc-store { id, tenant_id, course_id,
+            // data jsonb, updated_at } with NO deleted_at / created_at columns,
+            // so the old `select("*").is("deleted_at", null)` answered 400 on
+            // every dashboard load. fetchCoursesFromSupabase filters soft-
+            // deletes itself (relational deleted_at OR data.deleted_at) and
+            // returns local-shape courses — or null offline (local stays).
+            try {
+              const cloudCourses = await fetchCoursesFromSupabase(tenantId);
+              if (cloudCourses && cloudCourses.length > 0) {
+                const remoteIds = new Set(cloudCourses.map((c: any) => c.id));
+                const pendingLocalCourses = localCourses.filter(
+                  (c: any) => c.synced === false && !remoteIds.has(c.id)
+                );
+                setAllCourses([...cloudCourses, ...pendingLocalCourses]);
+              }
+            } catch (e) {
+              console.warn("Dashboard course refresh failed, keeping local DB", e);
             }
-          } catch (e) {
-            console.warn("Dashboard course refresh failed, keeping local DB", e);
-          }
+          };
 
-          // Schedules — map BOTH table shapes. Doc-store schedule rows carry
-          // everything inside `data` (no scheduled_at / created_at columns),
-          // relational rows are the schedule itself.
-          try {
-            const { data: schedData } = await supabase
-              .from("schedules")
-              .select("*")
-              .eq("tenant_id", tenantId);
-            if (schedData && schedData.length > 0) {
-              const mappedSchedules = schedData.map((s: any) => {
-                const src: any =
-                  s && typeof s === "object" && "data" in s && !s.title
-                    ? (s.data ?? {})
-                    : s;
-                return {
-                  ...src,
-                  id: s.id,
-                  tenantId: src.tenantId ?? s.tenant_id,
-                  courseId: src.courseId ?? s.course_id ?? src.course_id,
-                  trainerId: src.trainerId ?? s.trainer_id ?? src.trainer_id,
-                  scheduledAt:
-                    src.scheduledAt ?? src.scheduled_at ?? s.scheduled_at ??
-                    src.createdAt ?? src.created_at ?? s.updated_at,
-                };
-              });
-              setAllSchedules(mappedSchedules);
-            }
-          } catch (e) { /* schedules table may not exist */ }
+          const refreshSchedules = async () => {
+            // Schedules — map BOTH table shapes. Doc-store schedule rows carry
+            // everything inside `data` (no scheduled_at / created_at columns),
+            // relational rows are the schedule itself.
+            try {
+              const { data: schedData } = await supabase
+                .from("schedules")
+                .select("*")
+                .eq("tenant_id", tenantId);
+              if (schedData && schedData.length > 0) {
+                const mappedSchedules = schedData.map((s: any) => {
+                  const src: any =
+                    s && typeof s === "object" && "data" in s && !s.title
+                      ? (s.data ?? {})
+                      : s;
+                  return {
+                    ...src,
+                    id: s.id,
+                    tenantId: src.tenantId ?? s.tenant_id,
+                    courseId: src.courseId ?? s.course_id ?? src.course_id,
+                    trainerId: src.trainerId ?? s.trainer_id ?? s.trainer_id,
+                    scheduledAt:
+                      src.scheduledAt ?? src.scheduled_at ?? s.scheduled_at ??
+                      src.createdAt ?? src.created_at ?? s.updated_at,
+                  };
+                });
+                setAllSchedules(mappedSchedules);
+              }
+            } catch (e) { /* schedules table may not exist */ }
+          };
 
-          // Merge cloud SMS logs into Dexie so the graph reflects all devices/updates
-          try {
-            await syncUnsyncedSmsLogs();
-            const added = await pullRemoteSmsLogs(tenantId);
-            if (added > 0) await refreshSmsStats();
-          } catch (e) { /* sms merge best-effort */ }
+          const refreshSms = async () => {
+            // Merge cloud SMS logs into Dexie so the graph reflects all devices/updates
+            try {
+              await syncUnsyncedSmsLogs();
+              const added = await pullRemoteSmsLogs(tenantId);
+              if (added > 0) await refreshSmsStats();
+            } catch (e) { /* sms merge best-effort */ }
+          };
+
+          await Promise.allSettled([refreshUsers(), refreshCourses(), refreshSchedules(), refreshSms()]);
         }
       } catch (error) {
         console.error("Failed to load dashboard data", error);

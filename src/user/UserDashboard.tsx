@@ -99,6 +99,33 @@ function initialsOf(name: string | null | undefined, fallback: string): string {
   return (parts[0]?.slice(0, 2) || fallback).toUpperCase();
 }
 
+/* ── Fast course return (stale-while-revalidate) ────────────────────────────
+   The trainee dashboard used to be NETWORK-FIRST: `loading` started true, the
+   page showed skeletons for a full Supabase round trip, and the local Dexie
+   fallback only ever ran when the cloud query returned ZERO rows. Worse, that
+   cloud query embedded courses(id, name, description, logo, category) —
+   description / logo / category are NOT real columns of the doc-store courses
+   table (they live inside `data` jsonb), so PostgREST answered 400 (PGRST204)
+   on EVERY load and the cloud path could never return courses at all.
+   Now: 1) the last successful fetch is cached in localStorage and painted
+   SYNCHRONOUSLY on mount; 2) local Dexie paints next when there is no cache;
+   3) the cloud query (real columns only, mapped from data jsonb) refreshes in
+   the background and swaps content in place. */
+function userCoursesCacheKey(userId: string) {
+  return `ud_courses_cache_v1_${userId}`;
+}
+
+function readCachedCourses(): CourseData[] {
+  try {
+    const u = JSON.parse(localStorage.getItem("currentUser") || "{}");
+    if (!u?.id) return [];
+    const raw = localStorage.getItem(userCoursesCacheKey(u.id));
+    return raw ? (JSON.parse(raw) as CourseData[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 async function cacheAvatarImage(userId: string, url: string) {
   try {
     if (url.startsWith("data:")) {
@@ -185,8 +212,8 @@ export default function UserDashboard() {
   const [currentUser, setCurrentUser] = useState<any>(null);
   const [profilePic, setProfilePic] = useState<string | null>(null);
   const [profilePicError, setProfilePicError] = useState(false);
-  const [courses, setCourses] = useState<CourseData[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [courses, setCourses] = useState<CourseData[]>(() => readCachedCourses());
+  const [loading, setLoading] = useState<boolean>(() => courses.length === 0);
   const [liveCourseIds, setLiveCourseIds] = useState<string[]>([]);
   const [activeAttendanceCourseId, setActiveAttendanceCourseId] = useState<string | null>(null);
   const [business, setBusiness] = useState<BusinessData | null>(null);
@@ -312,39 +339,72 @@ export default function UserDashboard() {
 
       setCurrentUser(savedUser);
 
-      let fetchedCourses: CourseData[] = [];
+      /* 1) Instant paint — the synchronous localStorage cache already filled
+            `courses` in the useState initializer above (stale-while-
+            revalidate); there is nothing to wait for here. */
 
-      try {
-        const { data, error } = await supabase
-          .from("enrollments")
-          .select("course_id, courses ( id, name, description, logo, category )")
-          .eq("user_id", savedUser.id)
-          .eq("status", "active");
-
-        if (!error && data) {
-          fetchedCourses = data.map((e: any) => e.courses as unknown as CourseData).filter(Boolean);
-        }
-      } catch {}
-
-      if (fetchedCourses.length === 0) {
+      /* 2) Local Dexie — paints BEFORE any network answer, but only when the
+            cache did not already paint (never clobber cached content).
+            Works fully offline. */
+      if (courses.length === 0) {
         try {
-          const { getUser } = await import("../database/userDB");
-          const localUser = await getUser(savedUser.id);
-          const assignedIds = localUser?.assignedCourses || savedUser.assignedCourses || [];
-
+          const assignedIds = savedUser.assignedCourses || [];
           if (assignedIds.length > 0) {
             const { getCourses } = await import("../database/courseDB");
             const allLocalCourses = await getCourses();
             if (allLocalCourses && allLocalCourses.length > 0) {
-              fetchedCourses = allLocalCourses
-                .filter((c: any) => assignedIds.includes(c.id))
+              const localCourses = allLocalCourses
+                .filter((c: any) => c.id && assignedIds.includes(c.id))
                 .map((c: any) => ({ id: c.id, name: c.name, description: c.description || "", logo: normalizeImageSrc(c.logo) || "", category: c.mediaName || "" }));
+              if (!cancelled && localCourses.length > 0) {
+                setCourses(localCourses);
+                setLoading(false); // content on screen — the network no longer blocks the page
+              }
             }
           }
         } catch {}
       }
 
-      if (!cancelled) setCourses(fetchedCourses);
+      /* 3) Cloud — authoritative refresh, swaps content in place. REAL
+            columns only: courses is doc-store ({ id, tenant_id, course_id,
+            data jsonb, updated_at, name, daily_room_url }) and the old
+            select asked for description / logo / category, which do NOT
+            exist as columns → 400 (PGRST204) on every load → the cloud path
+            NEVER returned courses. Description / logo / category are now
+            read out of `data` jsonb, with the top-level column as a fallback
+            for relational-shaped rows. */
+      try {
+        const { data, error } = await supabase
+          .from("enrollments")
+          .select("course_id, courses ( id, name, data )")
+          .eq("user_id", savedUser.id)
+          .eq("status", "active");
+
+        if (!error && data) {
+          const cloudCourses: CourseData[] = data
+            .map((e: any) => e.courses as any)
+            .filter((c: any) => !!c && !(c.data && c.data.deleted_at)) // doc-store soft-delete stays hidden
+            .map((c: any) => {
+              const d = (c.data && typeof c.data === "object" ? c.data : {}) as any;
+              return {
+                id: String(c.id ?? ""),
+                name: String(c.name ?? d.name ?? ""),
+                description: String(d.description ?? c.description ?? ""),
+                logo: normalizeImageSrc(d.logo ?? c.logo) || "",
+                category: String(d.category ?? d.mediaName ?? c.category ?? ""),
+              };
+            });
+          if (!cancelled) {
+            setCourses(cloudCourses);
+            setLoading(false);
+            try {
+              localStorage.setItem(userCoursesCacheKey(savedUser.id), JSON.stringify(cloudCourses));
+            } catch {}
+          }
+        } else if (error) {
+          console.warn("[UserDashboard] enrollments refresh failed — keeping local/cache:", error.message, error.code ?? "");
+        }
+      } catch {}
 
       const activeSession = localStorage.getItem("activeAttendanceCourseId");
       if (!cancelled) setActiveAttendanceCourseId(activeSession);

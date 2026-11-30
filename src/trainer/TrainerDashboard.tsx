@@ -391,13 +391,31 @@ async function cacheAvatarImage(userId: string, url: string) {
   } catch {}
 }
 
+/* Cloud rows are doc-store shaped: the course payload lives in `data` jsonb
+   (camelCase, the local Course shape) and the table's real columns are only
+   id / tenant_id / name / created_at / daily_room_url / updated_at. The old
+   mapper read description, logo, tuition_type, amount, start_date … as
+   TOP-LEVEL columns — none of them exist, so every cloud course mapped to an
+   empty description, no logo and no start date even though the data sat one
+   level down in `data`. Read `data` first, keep the top-level column as a
+   fallback for relational-shaped rows. */
 function mapCourseFromSupabase(c: Record<string, unknown>): Course {
+  const d = (c.data && typeof c.data === "object" ? c.data : {}) as Record<string, unknown>;
   return {
-    id: c.id as string, name: (c.name as string) || "", description: (c.description as string) || "",
-    logo: normalizeImageSrc(c.logo as string) || "", tenantId: c.tenant_id as string, trainerId: c.trainer_id as string,
-    createdAt: c.created_at as string, tuitionType: ((c.tuition_type as string) || "free") as "free" | "paid",
-    amount: (c.amount as number) || 0, startDate: (c.start_date as string) || "", period: (c.period as string) || "",
-    mediaUrl: (c.media_url as string) || (c.logo as string) || "", mediaType: (c.media_type as string) || "image", mediaName: (c.media_name as string) || "course-logo",
+    id: c.id as string,
+    name: (c.name as string) || (d.name as string) || "",
+    description: (d.description as string) || (c.description as string) || "",
+    logo: normalizeImageSrc((d.logo as string) || (c.logo as string)) || "",
+    tenantId: (c.tenant_id as string) || (d.tenantId as string) || "",
+    trainerId: (d.trainerId as string) || (c.trainer_id as string) || "",
+    createdAt: (c.created_at as string) || (d.createdAt as string) || "",
+    tuitionType: ((d.tuitionType as string) || (c.tuition_type as string) || "free") as "free" | "paid",
+    amount: (d.amount as number) || (c.amount as number) || 0,
+    startDate: (d.startDate as string) || (c.start_date as string) || "",
+    period: (d.period as string) || (c.period as string) || "",
+    mediaUrl: (d.mediaUrl as string) || (c.media_url as string) || (d.logo as string) || (c.logo as string) || "",
+    mediaType: (d.mediaType as string) || (c.media_type as string) || "image",
+    mediaName: (d.mediaName as string) || (c.media_name as string) || "course-logo",
   };
 }
 
@@ -530,20 +548,24 @@ export default function TrainerDashboard() {
         writeJSON(COURSES_CACHE, []);
         return;
       }
-      const { data: coursesRes } = await supabase.from("courses").select("*").in("id", assignedIds).order("created_at", { ascending: false });
-      if (coursesRes) {
-        const remoteCourses: Course[] = coursesRes.map(mapCourseFromSupabase);
+      // Courses + learner counts run in PARALLEL: the stats query used to
+      // wait for the courses response to finish first — a full extra round
+      // trip before the learner pills could fill in, even though it queries
+      // the exact same id set (assignedIds).
+      const [coursesRes, statsRes] = await Promise.all([
+        supabase.from("courses").select("*").in("id", assignedIds).order("created_at", { ascending: false }),
+        supabase.from("enrollments").select("course_id").in("course_id", assignedIds).eq("role", "trainee"),
+      ]);
+      if (coursesRes.data) {
+        const remoteCourses: Course[] = coursesRes.data.map(mapCourseFromSupabase);
         setCourses(remoteCourses);
         writeJSON(COURSES_CACHE, remoteCourses);
-
-        const courseIds = remoteCourses.map((c) => c.id);
-        const { data: stats } = await supabase.from("enrollments").select("course_id").in("course_id", courseIds).eq("role", "trainee");
-        if (stats) {
-          const counts: Record<string, number> = {};
-          stats.forEach((s: { course_id: string }) => { counts[s.course_id] = (counts[s.course_id] || 0) + 1; });
-          setCourseStats(counts);
-          writeJSON(STATS_CACHE, counts);
-        }
+      }
+      if (statsRes.data) {
+        const counts: Record<string, number> = {};
+        statsRes.data.forEach((s: { course_id: string }) => { counts[s.course_id] = (counts[s.course_id] || 0) + 1; });
+        setCourseStats(counts);
+        writeJSON(STATS_CACHE, counts);
       }
     } catch (err) { console.warn("Offline: Using local courses", err); }
   }, [currentUser]);
