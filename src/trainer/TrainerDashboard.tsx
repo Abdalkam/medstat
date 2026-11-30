@@ -548,20 +548,48 @@ export default function TrainerDashboard() {
       // users.assigned_courses, which cannot tell trainer courses from trainee
       // courses and drifts out of sync. Legacy assignedCourses stays as the
       // fallback (offline, or enrollments not backfilled yet).
+      //
+      // NO-BLINK RULE: pull ALL of this user's enrollment rows (no
+      // server-side status/role filters) and filter client-side, so "the
+      // table doesn't track me at all" (→ legacy fallback) is
+      // distinguishable from "my row for the course is inactive" (→
+      // genuinely unenrolled). The old server-filtered version made courses
+      // blink in from the local store and vanish on the cloud swap when a
+      // row had status NULL (explicit inserts bypass the 'active' default)
+      // or role 'admin' (the DDL check allows it) — other rows kept the id
+      // list non-empty, so the assigned course silently dropped out.
       let courseIds: string[] = [];
+      let enrollmentsReadable = false;
       try {
         const { data: myEnrollments, error: enrollErr } = await supabase
           .from("enrollments")
-          .select("course_id")
-          .eq("user_id", currentUser.id)
-          .eq("status", "active")
-          .is("deleted_at", null)               // soft-deleted = unenrolled
-          .or("role.eq.trainer,role.is.null");  // trainer-role rows; tolerate legacy nulls
+          .select("course_id, role, status, deleted_at")
+          .eq("user_id", currentUser.id);
         if (!enrollErr && myEnrollments) {
-          courseIds = myEnrollments.map((e: { course_id: string }) => e.course_id).filter(Boolean);
+          enrollmentsReadable = true;
+          if (myEnrollments.length === 0) {
+            // No rows for this user at all (not backfilled / RLS) — the
+            // legacy users.assigned_courses list stays the id source.
+            courseIds = assignedIds;
+          } else {
+            // DISPLAY RULE — the trainer's ENROLLED courses must show: any
+            // enrollment row of this user that is not soft-deleted and not
+            // explicitly 'inactive' displays. Role does NOT gate the list:
+            // the trainer's row may carry role 'trainee' (an
+            // assign-everyone-as-trainee write path), NULL, or 'admin' (the
+            // DDL check allows both) — role-gating hid the course.
+            courseIds = myEnrollments
+              .filter((e: any) =>
+                (e.deleted_at ?? null) === null &&         // soft-deleted = unenrolled
+                (e.status ?? "active") !== "inactive")     // NULL / active / pending display
+              .map((e: { course_id: string }) => e.course_id)
+              .filter(Boolean);
+            // Rows falling out here are genuinely unenrolled — dropping
+            // those courses from the list is the intended behavior.
+          }
         }
       } catch {}
-      if (courseIds.length === 0) courseIds = assignedIds; // legacy fallback
+      if (!enrollmentsReadable) courseIds = assignedIds; // offline / 401 → legacy fallback
 
       if (courseIds.length === 0) {
         setCourses([]);
@@ -569,16 +597,24 @@ export default function TrainerDashboard() {
         return;
       }
       // Courses + learner counts run in PARALLEL (the stats query used to
-      // wait for the courses response first). Learner pills only tally
-      // ACTIVE, non-deleted trainee enrollments.
+      // wait for the courses response first). Learner pill: trainee-role,
+      // active/NULL, non-deleted rows — never the trainer themself (their
+      // own enrollment row may carry role 'trainee').
       const [coursesRes, statsRes] = await Promise.all([
         supabase.from("courses").select("*").in("id", courseIds).order("created_at", { ascending: false }),
-        supabase.from("enrollments").select("course_id").in("course_id", courseIds).eq("role", "trainee").eq("status", "active").is("deleted_at", null),
+        supabase.from("enrollments").select("course_id").in("course_id", courseIds).eq("role", "trainee").or("status.eq.active,status.is.null").is("deleted_at", null).neq("user_id", currentUser.id),
       ]);
       if (coursesRes.data) {
         const remoteCourses: Course[] = coursesRes.data.map(mapCourseFromSupabase);
-        setCourses(remoteCourses);
-        writeJSON(COURSES_CACHE, remoteCourses);
+        // NO-BLINK GUARD: ids the enrollments table listed but the courses
+        // query did not resolve (e.g. a pre-migration course UUID) must not
+        // blank the list — keep what already painted.
+        if (remoteCourses.length === 0 && courseIds.length > 0) {
+          console.warn("[TrainerDashboard] enrollments listed course ids the courses table did not resolve — keeping the painted list:", courseIds);
+        } else {
+          setCourses(remoteCourses);
+          writeJSON(COURSES_CACHE, remoteCourses);
+        }
       }
       if (statsRes.data) {
         const counts: Record<string, number> = {};
@@ -602,8 +638,10 @@ export default function TrainerDashboard() {
     setLoadingLearners(true);
     try {
       // Active, non-deleted trainee enrollments only — soft-unenrolled
-      // learners must not appear in attendance / SMS targeting.
-      const { data: enrollments } = await supabase.from("enrollments").select("user_id").eq("course_id", course.id).eq("role", "trainee").eq("status", "active").is("deleted_at", null).eq("tenant_id", currentUser?.tenantId);
+      // learners must not appear in attendance / SMS targeting. NULL status
+      // ≡ 'active' (column default; legacy inserts bypassed it). The trainer
+      // themself is excluded (their own row may carry role 'trainee').
+      const { data: enrollments } = await supabase.from("enrollments").select("user_id").eq("course_id", course.id).eq("role", "trainee").or("status.eq.active,status.is.null").is("deleted_at", null).neq("user_id", currentUser?.id).eq("tenant_id", currentUser?.tenantId);
       if (enrollments && enrollments.length > 0) {
         const userIds = enrollments.map((e: { user_id: string }) => e.user_id);
         const { data: users } = await supabase.from("users").select("id, username, phone, profile_pic").in("id", userIds);

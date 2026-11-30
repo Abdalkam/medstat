@@ -374,34 +374,47 @@ export default function UserDashboard() {
             read out of `data` jsonb, with the top-level column as a fallback
             for relational-shaped rows. */
       try {
+        // NO-BLINK: pull ALL of this user's enrollment rows (no server-side
+        // status/role filters) and filter client-side with NULL-tolerant
+        // rules — status NULL ≡ 'active' (the column default; explicit
+        // inserts bypass defaults), role NULL counts as a trainee. The old
+        // server-side eq filters hid such rows, so a locally cached course
+        // blinked in and vanished when the cloud swap replaced the list.
         const { data, error } = await supabase
           .from("enrollments")
-          .select("course_id, courses ( id, name, data )")
-          .eq("user_id", savedUser.id)
-          .eq("status", "active")
-          .is("deleted_at", null)               // soft-deleted = unenrolled (enrollments DDL)
-          .or("role.eq.trainee,role.is.null");  // trainee-role rows; tolerate legacy null roles
+          .select("course_id, role, status, deleted_at, courses ( id, name, data )")
+          .eq("user_id", savedUser.id);
 
         if (!error && data) {
-          const cloudCourses: CourseData[] = data
-            .map((e: any) => e.courses as any)
-            .filter((c: any) => !!c && !(c.data && c.data.deleted_at)) // doc-store soft-delete stays hidden
-            .map((c: any) => {
-              const d = (c.data && typeof c.data === "object" ? c.data : {}) as any;
-              return {
-                id: String(c.id ?? ""),
-                name: String(c.name ?? d.name ?? ""),
-                description: String(d.description ?? c.description ?? ""),
-                logo: normalizeImageSrc(d.logo ?? c.logo) || "",
-                category: String(d.category ?? d.mediaName ?? c.category ?? ""),
-              };
-            });
-          if (!cancelled) {
-            setCourses(cloudCourses);
-            setLoading(false);
-            try {
-              localStorage.setItem(userCoursesCacheKey(savedUser.id), JSON.stringify(cloudCourses));
-            } catch {}
+          if (data.length === 0) {
+            // No rows for this trainee at all (not backfilled / RLS) — keep
+            // the cache/local paint instead of blanking the dashboard.
+            console.warn("[UserDashboard] no enrollment rows for this user — keeping local/cache paint");
+          } else {
+            const cloudCourses: CourseData[] = data
+              .filter((e: any) =>
+                (e.deleted_at ?? null) === null &&        // soft-deleted = unenrolled
+                (e.status ?? "active") === "active" &&    // NULL status ≡ 'active' (column default)
+                e.role !== "trainer")                     // trainee view: trainee / NULL / admin
+              .map((e: any) => e.courses as any)
+              .filter((c: any) => !!c && !(c.data && c.data.deleted_at)) // doc-store soft-delete stays hidden
+              .map((c: any) => {
+                const d = (c.data && typeof c.data === "object" ? c.data : {}) as any;
+                return {
+                  id: String(c.id ?? ""),
+                  name: String(c.name ?? d.name ?? ""),
+                  description: String(d.description ?? c.description ?? ""),
+                  logo: normalizeImageSrc(d.logo ?? c.logo) || "",
+                  category: String(d.category ?? d.mediaName ?? c.category ?? ""),
+                };
+              });
+            if (!cancelled) {
+              setCourses(cloudCourses);
+              setLoading(false);
+              try {
+                localStorage.setItem(userCoursesCacheKey(savedUser.id), JSON.stringify(cloudCourses));
+              } catch {}
+            }
           }
         } else if (error) {
           console.warn("[UserDashboard] enrollments refresh failed — keeping local/cache:", error.message, error.code ?? "");
