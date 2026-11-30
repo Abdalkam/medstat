@@ -543,18 +543,37 @@ export default function TrainerDashboard() {
 
     // 2) Supabase — authoritative, runs in the background and swaps in place.
     try {
-      if (assignedIds.length === 0) {
+      // ENROLLMENTS ARE THE SOURCE OF TRUTH for course assignment (one row
+      // per user + course with role trainer / trainee). The old id source was
+      // users.assigned_courses, which cannot tell trainer courses from trainee
+      // courses and drifts out of sync. Legacy assignedCourses stays as the
+      // fallback (offline, or enrollments not backfilled yet).
+      let courseIds: string[] = [];
+      try {
+        const { data: myEnrollments, error: enrollErr } = await supabase
+          .from("enrollments")
+          .select("course_id")
+          .eq("user_id", currentUser.id)
+          .eq("status", "active")
+          .is("deleted_at", null)               // soft-deleted = unenrolled
+          .or("role.eq.trainer,role.is.null");  // trainer-role rows; tolerate legacy nulls
+        if (!enrollErr && myEnrollments) {
+          courseIds = myEnrollments.map((e: { course_id: string }) => e.course_id).filter(Boolean);
+        }
+      } catch {}
+      if (courseIds.length === 0) courseIds = assignedIds; // legacy fallback
+
+      if (courseIds.length === 0) {
         setCourses([]);
         writeJSON(COURSES_CACHE, []);
         return;
       }
-      // Courses + learner counts run in PARALLEL: the stats query used to
-      // wait for the courses response to finish first — a full extra round
-      // trip before the learner pills could fill in, even though it queries
-      // the exact same id set (assignedIds).
+      // Courses + learner counts run in PARALLEL (the stats query used to
+      // wait for the courses response first). Learner pills only tally
+      // ACTIVE, non-deleted trainee enrollments.
       const [coursesRes, statsRes] = await Promise.all([
-        supabase.from("courses").select("*").in("id", assignedIds).order("created_at", { ascending: false }),
-        supabase.from("enrollments").select("course_id").in("course_id", assignedIds).eq("role", "trainee"),
+        supabase.from("courses").select("*").in("id", courseIds).order("created_at", { ascending: false }),
+        supabase.from("enrollments").select("course_id").in("course_id", courseIds).eq("role", "trainee").eq("status", "active").is("deleted_at", null),
       ]);
       if (coursesRes.data) {
         const remoteCourses: Course[] = coursesRes.data.map(mapCourseFromSupabase);
@@ -582,7 +601,9 @@ export default function TrainerDashboard() {
     setAttendanceCourse(course);
     setLoadingLearners(true);
     try {
-      const { data: enrollments } = await supabase.from("enrollments").select("user_id").eq("course_id", course.id).eq("role", "trainee").eq("tenant_id", currentUser?.tenantId);
+      // Active, non-deleted trainee enrollments only — soft-unenrolled
+      // learners must not appear in attendance / SMS targeting.
+      const { data: enrollments } = await supabase.from("enrollments").select("user_id").eq("course_id", course.id).eq("role", "trainee").eq("status", "active").is("deleted_at", null).eq("tenant_id", currentUser?.tenantId);
       if (enrollments && enrollments.length > 0) {
         const userIds = enrollments.map((e: { user_id: string }) => e.user_id);
         const { data: users } = await supabase.from("users").select("id, username, phone, profile_pic").in("id", userIds);

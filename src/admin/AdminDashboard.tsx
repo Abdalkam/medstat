@@ -542,6 +542,11 @@ export default function AdminDashboard() {
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [allCourses, setAllCourses] = useState<any[]>([]);
   const [allSchedules, setAllSchedules] = useState<any[]>([]);
+  // Active enrollment rows (course_id / user_id / role) — the enrollments
+  // table is the source of truth for which trainees and trainers belong to
+  // which course. Empty (offline / pre-refresh) → course chips fall back to
+  // the legacy users.assigned_courses scan.
+  const [enrollments, setEnrollments] = useState<any[]>([]);
   const [smsStats, setSmsStats] = useState({ totalThisMonth: 0, last7Days: [] as { day: string; value: number }[] });
   // MTN PREPAID WALLET: prepaid balance for the stat card (null = not loaded)
   const [wallet, setWallet] = useState<Wallet | null>(null);
@@ -708,6 +713,21 @@ export default function AdminDashboard() {
             } catch (e) { /* schedules table may not exist */ }
           };
 
+          const refreshEnrollments = async () => {
+            // ENROLLMENTS = source of truth for course → trainee / trainer
+            // assignment. Minimal columns, active + non-deleted rows only.
+            try {
+              const { data: er } = await supabase
+                .from("enrollments")
+                .select("course_id, user_id, role")
+                .eq("tenant_id", tenantId)
+                .eq("status", "active")
+                .is("deleted_at", null)
+                .limit(10000);
+              if (er) setEnrollments(er);
+            } catch (e) { /* best-effort — chips fall back to assigned_courses */ }
+          };
+
           const refreshSms = async () => {
             // Merge cloud SMS logs into Dexie so the graph reflects all devices/updates
             try {
@@ -717,7 +737,7 @@ export default function AdminDashboard() {
             } catch (e) { /* sms merge best-effort */ }
           };
 
-          await Promise.allSettled([refreshUsers(), refreshCourses(), refreshSchedules(), refreshSms()]);
+          await Promise.allSettled([refreshUsers(), refreshCourses(), refreshSchedules(), refreshEnrollments(), refreshSms()]);
         }
       } catch (error) {
         console.error("Failed to load dashboard data", error);
@@ -980,8 +1000,20 @@ export default function AdminDashboard() {
         ) : (
           <div className="mdx-courses">
             {recentCourses.map((course: any, index: number) => {
-              const courseTrainees = allUsers.filter((u: any) => u.role === "trainee" && Array.isArray(u.assignedCourses) && u.assignedCourses.includes(course.id));
-              const courseTrainer = allUsers.find((u: any) => u.role === "trainer" && Array.isArray(u.assignedCourses) && u.assignedCourses.includes(course.id));
+              // Enrollments table = source of truth for course membership
+              // (role trainee / trainer per row). Falls back to the legacy
+              // users.assigned_courses scan while offline or before the
+              // cloud refresh lands.
+              const hasEnrollmentData = enrollments.length > 0;
+              const courseEnrollments = hasEnrollmentData
+                ? enrollments.filter((e: any) => e.course_id === course.id)
+                : [];
+              const courseTrainees = hasEnrollmentData
+                ? allUsers.filter((u: any) => courseEnrollments.some((e: any) => e.user_id === u.id && (e.role === "trainee" || !e.role)))
+                : allUsers.filter((u: any) => u.role === "trainee" && Array.isArray(u.assignedCourses) && u.assignedCourses.includes(course.id));
+              const courseTrainer = hasEnrollmentData
+                ? allUsers.find((u: any) => u.id === courseEnrollments.find((e: any) => e.role === "trainer")?.user_id)
+                : allUsers.find((u: any) => u.role === "trainer" && Array.isArray(u.assignedCourses) && u.assignedCourses.includes(course.id));
               const courseSchedules = allSchedules.filter((s: any) => s.courseId === course.id);
               return (
                 <div

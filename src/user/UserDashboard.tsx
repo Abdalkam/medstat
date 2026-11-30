@@ -378,7 +378,9 @@ export default function UserDashboard() {
           .from("enrollments")
           .select("course_id, courses ( id, name, data )")
           .eq("user_id", savedUser.id)
-          .eq("status", "active");
+          .eq("status", "active")
+          .is("deleted_at", null)               // soft-deleted = unenrolled (enrollments DDL)
+          .or("role.eq.trainee,role.is.null");  // trainee-role rows; tolerate legacy null roles
 
         if (!error && data) {
           const cloudCourses: CourseData[] = data
