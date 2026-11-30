@@ -139,11 +139,36 @@ export default function Classroom() {
   useDailyEvent("track-started", (event: any) => {
     if (event.participant?.local && event.track?.kind === "video") setLocalVideoTrack(event.track as MediaStreamTrack);
     if (!event.participant?.local && event.track?.kind === "video") setTrainerVideoTrack(event.track as MediaStreamTrack);
+    // Audio proof lines: remote = the trainer's voice ARRIVED (DailyAudio
+    // renders it — you should hear them now); local = your own mic is live.
+    // Without these, "I hear nobody" was indistinguishable from "no audio
+    // track ever arrived" — both were silent.
+    if (event.track?.kind === "audio") {
+      if (event.participant?.local) console.log("[Classroom] your mic audio track started — you are transmitting");
+      else console.log("[Classroom] remote audio track started — you should hear them now");
+    }
   });
   useDailyEvent("track-stopped", (event: any) => {
     if (event.participant?.local && event.track?.kind === "video") setLocalVideoTrack(null);
     if (!event.participant?.local && event.track?.kind === "video") setTrainerVideoTrack(null);
   });
+
+  /* Chrome/Safari block UNMUTED audio autoplay until the page has seen a
+     user gesture, while MUTED video autoplay is always allowed. The trainee
+     side is the exact victim: the classroom AUTO-JOINS Daily when the class
+     goes live, with no click — so the trainer's video tile renders (muted
+     video autoplay is allowed) while DailyAudio's <audio> elements stay
+     paused (unmuted audio autoplay is blocked). On every later
+     pointer/key interaction we re-play() all audio elements so remote audio
+     un-silences itself; play() on an already-playing element is a no-op. */
+  useEffect(() => {
+    const unlockAudioPlayback = () => {
+      document.querySelectorAll("audio").forEach((el) => { el.play().catch(() => {}); });
+    };
+    window.addEventListener("pointerdown", unlockAudioPlayback);
+    window.addEventListener("keydown", unlockAudioPlayback);
+    return () => { window.removeEventListener("pointerdown", unlockAudioPlayback); window.removeEventListener("keydown", unlockAudioPlayback); };
+  }, []);
 
   useEffect(() => {
     const localUser = JSON.parse(localStorage.getItem("currentUser") || "{}");
@@ -341,10 +366,19 @@ export default function Classroom() {
     if (!roomUrl) return;
     joiningRef.current = true;
     try {
-      if (daily.participants()?.local) { setIsVoiceJoined(true); return; } // already in the meeting
-      await daily.join({ url: roomUrl, startVideoOff: true });
+      if (daily.participants()?.local) { setIsVoiceJoined(true); return; }
+      // startAudioOff + startVideoOff: acquire NOTHING at join time. This
+      // join runs automatically (no user gesture) when the class goes live —
+      // grabbing the mic there fired a permission prompt nobody clicked
+      // "allow" on, and a denied prompt made every later setLocalAudio(true)
+      // fail inside a silent catch (e) {}. The mic is now requested only on
+      // a deliberate toggle (probeDevice handles the prompt with a real
+      // gesture). If the installed daily-js ignores these join flags, the
+      // setLocalAudio/Video(false) calls below still mute both — zero risk.
+      await daily.join({ url: roomUrl, startAudioOff: true, startVideoOff: true });
       await daily.setLocalAudio(false); await daily.setLocalVideo(false);
       setIsVoiceJoined(true); setAudioError(false);
+      console.log("[Classroom] Daily joined — room:", roomUrl);
     }
     catch (e) { console.warn("[Classroom] Daily join failed — check the room exists in your Daily dashboard:", roomUrl, e); setAudioError(true); }
     finally { joiningRef.current = false; }
@@ -359,9 +393,10 @@ export default function Classroom() {
           roomUrl = await getDailyRoomUrl();
           if (!roomUrl) return;
           if (daily.participants()?.local) { setIsVoiceJoined(true); return; } // already in the meeting
-          await daily.join({ url: roomUrl, startVideoOff: true });
+          await daily.join({ url: roomUrl, startAudioOff: true, startVideoOff: true });
           await daily.setLocalAudio(false); await daily.setLocalVideo(false);
           setIsVoiceJoined(true);
+          console.log("[Classroom] Daily auto-joined — room:", roomUrl);
         }
         catch (e) { console.warn("[Classroom] Daily auto-join failed — check the room exists in your Daily dashboard:", roomUrl, e); setAudioError(true); }
         finally { joiningRef.current = false; }
@@ -432,8 +467,8 @@ export default function Classroom() {
         const canVideo = deleted ? false : (payload.new.can_video ?? false);
         setHasMicPermission(canAudio); setHasCamPermission(canVideo);
         if (!canAudio) setHasRaisedHand(false);
-        if (!canAudio && daily && isVoiceJoined) { try { daily.setLocalAudio(false); } catch (e) {} setIsMicOn(false); }
-        if (!canVideo && daily && isVoiceJoined) { try { daily.setLocalVideo(false); } catch (e) {} setIsCamOn(false); }
+        if (!canAudio && daily && isVoiceJoined) { try { daily.setLocalAudio(false); } catch (e) { console.warn("[Classroom] remote mic revoke failed:", e); } setIsMicOn(false); }
+        if (!canVideo && daily && isVoiceJoined) { try { daily.setLocalVideo(false); } catch (e) { console.warn("[Classroom] remote cam revoke failed:", e); } setIsCamOn(false); }
       })
       .subscribe((status: string) => {
         if (status === "SUBSCRIBED") { offlineWarnedRef.current = false; console.log("[Classroom] Realtime connected"); fetchLiveData(); }
@@ -452,18 +487,56 @@ export default function Classroom() {
 
   async function toggleMic() {
     if (!daily) return;
-    if (!isVoiceJoined) { await joinAudio(); if (!hasMicPermission) { setMediaProblem({ kind: "locked", device: "mic" }); return; } const probe = await probeDevice("audio"); if (probe !== "ok") { setMediaProblem({ kind: probe, device: "mic" }); return; } try { await daily.setLocalAudio(true); setIsMicOn(true); } catch (e) {} return; }
+    if (!isVoiceJoined) {
+      await joinAudio();
+      if (!hasMicPermission) { setMediaProblem({ kind: "locked", device: "mic" }); return; }
+      const probe = await probeDevice("audio"); if (probe !== "ok") { setMediaProblem({ kind: probe, device: "mic" }); return; }
+      try {
+        await daily.setLocalAudio(true);
+        // Trust the CALL OBJECT, not the optimistic boolean: the button only
+        // turns green if Daily confirms the mic is on, and every failure is
+        // a console line — the old silent catch (e) {} made a denied/failed
+        // mic look like a working one.
+        const nowOn = typeof daily.localAudio === "function" ? daily.localAudio() : true;
+        if (nowOn !== true) console.warn("[Classroom] mic enable did not stick — Daily reports audio:", nowOn);
+        setIsMicOn(nowOn === true);
+      } catch (e) { console.warn("[Classroom] setLocalAudio failed:", e); }
+      return;
+    }
     if (!hasMicPermission && !isMicOn) { setMediaProblem({ kind: "locked", device: "mic" }); return; }
     if (!isMicOn) { const probe = await probeDevice("audio"); if (probe !== "ok") { setMediaProblem({ kind: probe, device: "mic" }); return; } }
-    try { const n = !isMicOn; await daily.setLocalAudio(n); setIsMicOn(n); } catch (e) {}
+    try {
+      const n = !isMicOn;
+      await daily.setLocalAudio(n);
+      const nowOn = typeof daily.localAudio === "function" ? daily.localAudio() : n;
+      if (nowOn !== n) console.warn(`[Classroom] mic toggle did not stick — setLocalAudio(${n}) but Daily reports audio=${String(nowOn)}`);
+      setIsMicOn(nowOn === true);
+    } catch (e) { console.warn("[Classroom] setLocalAudio failed:", e); }
   }
 
   async function toggleCam() {
     if (!daily) return;
-    if (!isVoiceJoined) { await joinAudio(); if (!hasCamPermission) { setMediaProblem({ kind: "locked", device: "cam" }); return; } const probe = await probeDevice("video"); if (probe !== "ok") { setMediaProblem({ kind: probe, device: "cam" }); return; } try { await daily.setLocalVideo(true); setIsCamOn(true); } catch (e) {} return; }
+    if (!isVoiceJoined) {
+      await joinAudio();
+      if (!hasCamPermission) { setMediaProblem({ kind: "locked", device: "cam" }); return; }
+      const probe = await probeDevice("video"); if (probe !== "ok") { setMediaProblem({ kind: probe, device: "cam" }); return; }
+      try {
+        await daily.setLocalVideo(true);
+        const nowOn = typeof daily.localVideo === "function" ? daily.localVideo() : true;
+        if (nowOn !== true) console.warn("[Classroom] cam enable did not stick — Daily reports video:", nowOn);
+        setIsCamOn(nowOn === true);
+      } catch (e) { console.warn("[Classroom] setLocalVideo failed:", e); }
+      return;
+    }
     if (!hasCamPermission && !isCamOn) { setMediaProblem({ kind: "locked", device: "cam" }); return; }
     if (!isCamOn) { const probe = await probeDevice("video"); if (probe !== "ok") { setMediaProblem({ kind: probe, device: "cam" }); return; } }
-    try { const n = !isCamOn; await daily.setLocalVideo(n); setIsCamOn(n); } catch (e) {}
+    try {
+      const n = !isCamOn;
+      await daily.setLocalVideo(n);
+      const nowOn = typeof daily.localVideo === "function" ? daily.localVideo() : n;
+      if (nowOn !== n) console.warn(`[Classroom] cam toggle did not stick — setLocalVideo(${n}) but Daily reports video=${String(nowOn)}`);
+      setIsCamOn(nowOn === true);
+    } catch (e) { console.warn("[Classroom] setLocalVideo failed:", e); }
   }
 
   async function toggleRaiseHand() {

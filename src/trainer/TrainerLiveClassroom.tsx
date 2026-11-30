@@ -226,6 +226,11 @@ export default function TrainerLiveClassroom() {
   const [eraserSize, setEraserSize] = useState(30);
 
   const fetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Double-join guard: toggling mic and cam in quick succession used to run
+  // ensureJoined twice — the second daily.join() threw ("already joined")
+  // into a silent catch and that toggle did nothing. The trainee side has had
+  // this guard all along (joiningRef); now the trainer does too.
+  const joiningRef = useRef(false);
   const daily = useDaily();
   const [isMicOn, setIsMicOn] = useState(false);
   const [isCamOn, setIsCamOn] = useState(false);
@@ -254,8 +259,36 @@ export default function TrainerLiveClassroom() {
     setIsChatOpen(!isMobile);
   }, [isMobile]);
 
-  useDailyEvent("track-started", (event) => { if (event.participant?.local && event.track?.kind === "video") setVideoTrack(event.track as unknown as MediaStreamTrack); });
+  useDailyEvent("track-started", (event) => {
+    if (event.participant?.local && event.track?.kind === "video") setVideoTrack(event.track as unknown as MediaStreamTrack);
+    // Audio proof lines. Your own mic NEVER plays back to you locally (that
+    // would be an echo) and the video tile is local-only — so on a solo page
+    // "video works, audio doesn't" is unobservable by ear. These lines make
+    // the audio path visible: "mic audio track started" = you ARE
+    // transmitting; "remote audio track started" = the other side's voice
+    // arrived and DailyAudio renders it.
+    if (event.track?.kind === "audio") {
+      if (event.participant?.local) console.log("[Trainer] mic audio track started — your mic is live and transmitting");
+      else console.log("[Trainer] remote audio track started — DailyAudio should be playing them now");
+    }
+  });
   useDailyEvent("track-stopped", (event) => { if (event.participant?.local && event.track?.kind === "video") setVideoTrack(null); });
+
+  /* Chrome/Safari block UNMUTED audio autoplay until the page has seen a
+     user gesture, while MUTED video autoplay is always allowed. That is
+     exactly the "camera tile works but I hear nobody" asymmetry: on a page
+     that joined Daily without a click, DailyAudio's <audio> elements stay
+     paused forever. On every pointer/key interaction we re-play() all audio
+     elements — play() on an already-playing element is a no-op, so this is
+     cheap and safe. */
+  useEffect(() => {
+    const unlockAudioPlayback = () => {
+      document.querySelectorAll("audio").forEach((el) => { el.play().catch(() => {}); });
+    };
+    window.addEventListener("pointerdown", unlockAudioPlayback);
+    window.addEventListener("keydown", unlockAudioPlayback);
+    return () => { window.removeEventListener("pointerdown", unlockAudioPlayback); window.removeEventListener("keydown", unlockAudioPlayback); };
+  }, []);
 
   /* Self-view tile: attach the camera stream once per track. Do NOT build the
      MediaStream inside an inline ref callback — inline refs re-run on every
@@ -491,18 +524,30 @@ export default function TrainerLiveClassroom() {
   async function ensureJoined(): Promise<boolean> {
     if (!daily) return false;
     if (isVoiceJoined) return true;
+    if (joiningRef.current) return false; // a join is already in flight — never join twice
+    joiningRef.current = true;
     let roomUrl: string | null = null; // declared here so the catch block can log it
     try {
       setIsConnecting(true);
       roomUrl = await getDailyRoomUrl();
       if (!roomUrl) return false;
-      await daily.join({ url: roomUrl, startVideoOff: true });
+      // startAudioOff + startVideoOff: acquire NOTHING at join time. Before,
+      // the join grabbed the mic (no startAudioOff) — an auto permission
+      // prompt nobody asked for; a denied prompt then made every later
+      // setLocalAudio(true) fail inside a silent catch (e) {} — "mic never
+      // works, no console line" was the symptom. The mic is now requested
+      // only when the trainer deliberately toggles it (probeDevice handles
+      // the permission prompt with a real user gesture), the camera only via
+      // toggleCam. If the installed daily-js ignores these join flags the
+      // setLocalAudio/Video(false) calls below still mute both — zero risk.
+      await daily.join({ url: roomUrl, startAudioOff: true, startVideoOff: true });
       await daily.setLocalAudio(false);
       await daily.setLocalVideo(false);
       setIsVoiceJoined(true);
+      console.log("[Trainer] Daily joined — room:", roomUrl);
       return true;
     } catch (e) { console.warn("[Trainer] Daily join failed — check the room exists in your Daily dashboard:", roomUrl, e); return false; }
-    finally { setIsConnecting(false); }
+    finally { setIsConnecting(false); joiningRef.current = false; }
   }
 
   async function toggleMic() {
@@ -512,7 +557,17 @@ export default function TrainerLiveClassroom() {
       const probe = await probeDevice("audio");
       if (probe !== "ok") { setMediaProblem({ kind: probe, device: "mic" }); return; }
     }
-    try { const n = !isMicOn; await daily!.setLocalAudio(n); setIsMicOn(n); } catch (e) {}
+    try {
+      const n = !isMicOn;
+      await daily!.setLocalAudio(n);
+      // Trust the CALL OBJECT, not the optimistic boolean: if Daily reports
+      // the mic still off, the button must stay off — the old code always
+      // flipped it green, hiding a failed enable. Every failure is now a
+      // console line instead of a silent catch (e) {}.
+      const nowOn = typeof daily!.localAudio === "function" ? daily!.localAudio() : n;
+      if (nowOn !== n) console.warn(`[Trainer] mic toggle did not stick — setLocalAudio(${n}) but Daily reports audio=${String(nowOn)}`);
+      setIsMicOn(nowOn === true);
+    } catch (e) { console.warn("[Trainer] setLocalAudio failed:", e); }
   }
 
   async function toggleCam() {
@@ -522,7 +577,13 @@ export default function TrainerLiveClassroom() {
       const probe = await probeDevice("video");
       if (probe !== "ok") { setMediaProblem({ kind: probe, device: "cam" }); return; }
     }
-    try { const n = !isCamOn; await daily!.setLocalVideo(n); setIsCamOn(n); } catch (e) {}
+    try {
+      const n = !isCamOn;
+      await daily!.setLocalVideo(n);
+      const nowOn = typeof daily!.localVideo === "function" ? daily!.localVideo() : n;
+      if (nowOn !== n) console.warn(`[Trainer] cam toggle did not stick — setLocalVideo(${n}) but Daily reports video=${String(nowOn)}`);
+      setIsCamOn(nowOn === true);
+    } catch (e) { console.warn("[Trainer] setLocalVideo failed:", e); }
   }
 
   /* Create a fresh live_presentations row for this course (any previous row is
@@ -1131,3 +1192,5 @@ export default function TrainerLiveClassroom() {
     </div>
   );
 }
+
+
