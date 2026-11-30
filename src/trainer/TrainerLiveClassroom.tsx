@@ -51,7 +51,11 @@ const MOTION = "all 0.2s cubic-bezier(0.2, 0, 0, 1)";
 // Daily room URLs resolved from Supabase (see getDailyRoomUrl). Kept per
 // page load so a URL updated in the DB is picked up on the next reload.
 const dailyRoomCache = new Map<string, string>();
-let dailyRoomWarned = false;
+// Per-course warning set: fixing one course must NOT silence the warning for
+// the next. The old `let dailyRoomWarned = false` fired once per page load
+// total, so after the first broken course every other broken course failed
+// silently — exactly the "audio/video just stopped, no clue why" symptom.
+const dailyRoomWarned = new Set<string>();
 
 function getFileMeta(fileType: string) {
   if (fileType.includes("pdf")) return { icon: "📄", color: C.red, bg: C.redBg, label: "PDF" };
@@ -433,16 +437,53 @@ export default function TrainerLiveClassroom() {
     if (!courseId) return null;
     const cached = dailyRoomCache.get(courseId);
     if (cached) return cached;
+
+    // 1. Per-course URL from Supabase. We now CAPTURE the error — the old
+    //    code destructured only `data` and swallowed the error, so an RLS
+    //    denial, a missing daily_room_url column, or (the usual cause right
+    //    after a course_id UUID change) a row that exists but has no room
+    //    URL all looked identical: silent null. That made "audio/video
+    //    stopped working after I changed the course UUID" impossible to
+    //    diagnose from the console.
+    let data: any = null, error: any = null;
     try {
-      const { data } = await supabase.from("courses").select("daily_room_url").eq("id", courseId).maybeSingle();
-      const url = ((data as any)?.daily_room_url as string) || "";
-      if (url) { dailyRoomCache.set(courseId, url); return url; }
-    } catch {}
+      ({ data, error } = await supabase
+        .from("courses")
+        .select("daily_room_url")
+        .eq("id", courseId)
+        .maybeSingle());
+    } catch (e) {
+      console.error(`[Trainer] courses lookup threw for ${courseId}:`, e);
+    }
+    if (error) {
+      console.error(`[Trainer] courses.daily_room_url lookup failed for ${courseId}:`, error.message, error.code ?? "");
+    } else if (!data) {
+      // .maybeSingle() returns null when no row matches — i.e. the courseId
+      // in the URL bar points at no courses row. This is THE signature of a
+      // course_id UUID change that was not propagated to the courses table
+      // (or to its child rows). See fix_course_uuid_migration.sql.
+      console.warn(`[Trainer] No courses row for id=${courseId} — the course_id UUID matches no row. Run fix_course_uuid_migration.sql to re-link it.`);
+    }
+    const url = ((data as any)?.daily_room_url as string) || "";
+    if (url) { dailyRoomCache.set(courseId, url); return url; }
+
+    // 2. Global .env fallback — keeps audio/video alive while you migrate
+    //    the course row. NOT cached, so a DB fix is picked up on the next
+    //    mic/cam toggle without a page reload.
     const envUrl = (import.meta.env as any).VITE_DAILY_ROOM_URL || "";
-    if (envUrl) return envUrl;
-    if (!dailyRoomWarned) {
-      dailyRoomWarned = true;
-      console.warn("[Trainer] No Daily room configured for this course — set courses.daily_room_url (SQL) or VITE_DAILY_ROOM_URL (.env). Voice/video stay off; slides still work.");
+    if (envUrl) {
+      if (!dailyRoomWarned.has(courseId)) {
+        dailyRoomWarned.add(courseId);
+        console.warn(`[Trainer] courses.${courseId} has no daily_room_url — falling back to VITE_DAILY_ROOM_URL. Set the per-course URL with the migration SQL so each class lands in its own room.`);
+      }
+      return envUrl;
+    }
+
+    // 3. Nothing configured — print the exact SQL to run. Per-course so
+    //    fixing one course doesn't silence the warning for the next.
+    if (!dailyRoomWarned.has(courseId)) {
+      dailyRoomWarned.add(courseId);
+      console.warn(`[Trainer] No Daily room for course ${courseId}.\nFix in SQL:\n  UPDATE courses SET daily_room_url = 'https://YOURDOMAIN.daily.co/ROOM' WHERE id = '${courseId}';\nor set VITE_DAILY_ROOM_URL in .env.\nVoice/video stay off until then; slides & blackboard still work.`);
     }
     return null;
   }
@@ -1090,5 +1131,3 @@ export default function TrainerLiveClassroom() {
     </div>
   );
 }
-
-
