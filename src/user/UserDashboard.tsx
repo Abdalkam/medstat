@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "../auth/supabase";
+import {
+  getCourses,
+  fetchCoursesFromSupabase,
+  pullEnrollmentsFromCloud,
+  getTraineeCourses,
+} from "../database/courseDB";
 
 interface CourseData {
   id: string;
@@ -350,7 +356,6 @@ export default function UserDashboard() {
         try {
           const assignedIds = savedUser.assignedCourses || [];
           if (assignedIds.length > 0) {
-            const { getCourses } = await import("../database/courseDB");
             const allLocalCourses = await getCourses();
             if (allLocalCourses && allLocalCourses.length > 0) {
               const localCourses = allLocalCourses
@@ -374,52 +379,37 @@ export default function UserDashboard() {
             read out of `data` jsonb, with the top-level column as a fallback
             for relational-shaped rows. */
       try {
-        // NO-BLINK: pull ALL of this user's enrollment rows (no server-side
-        // status/role filters) and filter client-side with NULL-tolerant
-        // rules — status NULL ≡ 'active' (the column default; explicit
-        // inserts bypass defaults), role NULL counts as a trainee. The old
-        // server-side eq filters hid such rows, so a locally cached course
-        // blinked in and vanished when the cloud swap replaced the list.
-        const { data, error } = await supabase
-          .from("enrollments")
-          .select("course_id, role, status, deleted_at, courses ( id, name, data )")
-          .eq("user_id", savedUser.id);
-
-        if (!error && data) {
-          if (data.length === 0) {
-            // No rows for this trainee at all (not backfilled / RLS) — keep
-            // the cache/local paint instead of blanking the dashboard.
-            console.warn("[UserDashboard] no enrollment rows for this user — keeping local/cache paint");
+        // RPC route (anon-safe): pull courses + enrollments through SECURITY
+        // DEFINER RPCs into Dexie, then read this trainee's enrolled courses
+        // locally. The old direct .from("enrollments") join returned zero
+        // rows under anon (RLS sees auth.uid() = NULL) -> the trainee saw no
+        // courses on a fresh device. Same pattern as TrainerDashboard.
+        await fetchCoursesFromSupabase(savedUser.tenantId);
+        await pullEnrollmentsFromCloud(savedUser.tenantId);
+        const mine = await getTraineeCourses(savedUser.id);
+        const cloudCourses: CourseData[] = (mine ?? [])
+          .filter((c: any) => c && c.id)
+          .map((c: any) => ({
+            id: String(c.id ?? ""),
+            name: String(c.name ?? ""),
+            description: String(c.description ?? ""),
+            logo: normalizeImageSrc(c.logo) || "",
+            category: String((c as any).category ?? c.mediaName ?? ""),
+          }));
+        if (!cancelled) {
+          if (cloudCourses.length > 0) {
+            setCourses(cloudCourses);
+            try {
+              localStorage.setItem(userCoursesCacheKey(savedUser.id), JSON.stringify(cloudCourses));
+            } catch {}
           } else {
-            const cloudCourses: CourseData[] = data
-              .filter((e: any) =>
-                (e.deleted_at ?? null) === null &&        // soft-deleted = unenrolled
-                (e.status ?? "active") === "active" &&    // NULL status ≡ 'active' (column default)
-                e.role !== "trainer")                     // trainee view: trainee / NULL / admin
-              .map((e: any) => e.courses as any)
-              .filter((c: any) => !!c && !(c.data && c.data.deleted_at)) // doc-store soft-delete stays hidden
-              .map((c: any) => {
-                const d = (c.data && typeof c.data === "object" ? c.data : {}) as any;
-                return {
-                  id: String(c.id ?? ""),
-                  name: String(c.name ?? d.name ?? ""),
-                  description: String(d.description ?? c.description ?? ""),
-                  logo: normalizeImageSrc(d.logo ?? c.logo) || "",
-                  category: String(d.category ?? d.mediaName ?? c.category ?? ""),
-                };
-              });
-            if (!cancelled) {
-              setCourses(cloudCourses);
-              setLoading(false);
-              try {
-                localStorage.setItem(userCoursesCacheKey(savedUser.id), JSON.stringify(cloudCourses));
-              } catch {}
-            }
+            console.warn("[UserDashboard] no enrolled courses for this user after cloud pull — keeping local/cache paint");
           }
-        } else if (error) {
-          console.warn("[UserDashboard] enrollments refresh failed — keeping local/cache:", error.message, error.code ?? "");
+          setLoading(false);
         }
-      } catch {}
+      } catch (e: any) {
+        console.warn("[UserDashboard] cloud pull failed — keeping local/cache:", e?.message ?? e);
+      }
 
       const activeSession = localStorage.getItem("activeAttendanceCourseId");
       if (!cancelled) setActiveAttendanceCourseId(activeSession);
@@ -513,14 +503,15 @@ export default function UserDashboard() {
       return;
     }
     try {
-      const { data } = await supabase
-        .from("schedules")
-        .select("id, tenant_id, course_id, scheduled_at, title, description, trainer_name")
-        .eq("tenant_id", currentUser.tenantId)
-        .in("course_id", courses.map((c) => c.id))
-        .gte("scheduled_at", new Date(Date.now() - 30 * 60 * 1000).toISOString())
-        .order("scheduled_at", { ascending: true })
-        .limit(20);
+      // RPC route (anon-safe): SECURITY DEFINER fetch_schedules bypasses RLS
+      // and uses SELECT * server-side, so a missing column (trainer_name /
+      // description) no longer triggers a 400. The client maps the fields it
+      // needs and tolerates undefined for any column absent from the table.
+      const { data } = await supabase.rpc("fetch_schedules", {
+        p_tenant_id: currentUser.tenantId,
+        p_course_ids: courses.map((c) => c.id),
+        p_from: new Date(Date.now() - 30 * 60 * 1000).toISOString(),
+      });
       if (data) setSchedules(data as ScheduleItem[]);
     } catch {}
   }, [currentUser?.tenantId, courses]);
