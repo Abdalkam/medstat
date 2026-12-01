@@ -1,4 +1,23 @@
-// src/database/courseDB.ts — v7.2: OFFLINE-FIRST, TENANT-SCOPED COURSE RETRIEVAL
+// src/database/courseDB.ts — v7.3: OFFLINE-FIRST, TENANT-SCOPED COURSE RETRIEVAL
+// v7.3 — two fixes that complete the v7.2 RPC route so a trainer actually
+// sees assigned courses:
+//   (1) getCoursesForRole no longer gates on enrollment.role. The role
+//       field on a user's OWN enrollment is unreliable (the assign-everyone-
+//       as-trainee write path labels trainers as 'trainee' or NULL), and
+//       gating on it made getTrainerCourses return [] even when the
+//       enrollment rows were sitting in Dexie. Per the display rule, a
+//       personal course list shows EVERY active enrollment of the current
+//       user; role stays semantic only for classifying OTHER people in a
+//       course (learner pills, attendance lists).
+//   (2) fetchCoursesFromSupabase now MERGES its result into Dexie (with
+//       tombstone + pending-edit guards mirroring pullEnrollmentsFromCloud)
+//       instead of just returning rows for the caller to persist. Without
+//       this, a successful fetch_courses RPC left db.courses empty and
+//       getTrainerCourses still saw nothing on a fresh device.
+//   Plus a new getCourseLearnerCounts(tenantId, excludeUserId) so the
+//   dashboard's learner pills come from the pulled enrollments (local
+//   Dexie) instead of a direct .from("enrollments") query that returns
+//   zero rows under anon RLS.
 // v7.2 — cloud I/O moved inline. The browser Supabase client runs as the
 // ANON role (MedStat tokens via verify_login, not Supabase Auth), so the
 // TO authenticated RLS policies made direct .from() reads return zero rows
@@ -101,7 +120,7 @@ async function resolveCourse(
 
 async function getCoursesForRole(
   userId: string,
-  role: "trainer" | "trainee",
+  _role: "trainer" | "trainee",
   tenantId?: string
 ): Promise<Course[]> {
   if (!userId) return [];
@@ -111,8 +130,14 @@ async function getCoursesForRole(
   try {
     const enrollments = await getEnrollmentsForUser(userId, tid);
 
+    // v7.3 — role is NOT gated. The role field on a user's own enrollment
+    // is unreliable (trainers are often stored as role='trainee' or NULL by
+    // the assignment write path), and gating on it made trainers see zero
+    // courses even when the enrollment rows were in Dexie. A personal
+    // course list shows every active enrollment of the user; role is used
+    // only to classify OTHER people in a course (attendance lists, learner
+    // pills), never to gate self-view.
     const matchingEnrollments = enrollments.filter((enrollment: any) =>
-      enrollment.role === role &&
       enrollmentIsActive(enrollment) &&
       !!enrollment.courseId
     );
@@ -134,7 +159,7 @@ async function getCoursesForRole(
     return results;
   } catch (error) {
     console.warn(
-      `[courseDB] Failed to retrieve ${role} courses:`,
+      `[courseDB] Failed to retrieve courses for user ${userId}:`,
       error
     );
     return [];
@@ -191,8 +216,12 @@ function cloudString(value: any): string {
 }
 
 /** Cloud course rows mapped from the doc-store shape (columns + data jsonb)
- *  to the flat Course objects the app uses. Returns null on failure so the
- *  caller keeps its local view — the merge is additive, never destructive. */
+ *  to the flat Course objects the app uses, then MERGED into Dexie so the
+ *  local reads (getTrainerCourses / getTraineeCourses) can see them. v7.3:
+ *  previously this only returned rows and left db.courses empty on a fresh
+ *  device. Merge rules mirror pullEnrollmentsFromCloud: tombstoned ids and
+ *  pending local edits (synced:false) are never clobbered. Returns the
+ *  merged rows (or null on failure so the caller keeps its local view). */
 export async function fetchCoursesFromSupabase(
   tenantId?: string
 ): Promise<any[] | null> {
@@ -201,6 +230,8 @@ export async function fetchCoursesFromSupabase(
 
   const supabase = await getSupabaseClient();
   if (!supabase) return null;
+
+  let rows: any[] = [];
 
   try {
     const { data, error } = await supabase.rpc("fetch_courses", {
@@ -212,31 +243,79 @@ export async function fetchCoursesFromSupabase(
       return null;
     }
 
-    const rows = Array.isArray(data) ? data : [];
-
-    return rows
-      .map((row: any): any | null => {
-        const id = cloudString(row?.id);
-        if (!id) return null;
-
-        const payload =
-          row?.data && typeof row.data === "object" ? row.data : {};
-
-        return {
-          ...payload,
-          id,
-          tenantId: cloudString(row.tenant_id),
-          courseId: cloudString(row.course_id) || undefined,
-          assignmentId: cloudString(row.assignment_id) || undefined,
-          updatedAt: row.updated_at ?? undefined,
-          synced: true,
-        };
-      })
-      .filter((course: any | null): course is any => course !== null);
+    rows = Array.isArray(data) ? data : [];
   } catch (e: any) {
     console.warn("[courseDB] fetch_courses threw:", e?.message || e);
     return null;
   }
+
+  const mapped = rows
+    .map((row: any): any | null => {
+      const id = cloudString(row?.id);
+      if (!id) return null;
+
+      const payload =
+        row?.data && typeof row.data === "object" ? row.data : {};
+
+      return {
+        ...payload,
+        id,
+        tenantId: cloudString(row.tenant_id),
+        courseId: cloudString(row.course_id) || undefined,
+        assignmentId: cloudString(row.assignment_id) || undefined,
+        updatedAt: row.updated_at ?? undefined,
+        synced: true,
+      };
+    })
+    .filter((course: any | null): course is any => course !== null);
+
+  // v7.3 — merge into Dexie. Additive: tombstones never resurrect, local
+  // pending edits (synced:false) win. Never throws.
+  let dead = new Set<string>();
+
+  try {
+    dead = new Set(await getDeletedIds("course"));
+  } catch {
+    // Tracker unavailable — skip tombstone filtering.
+  }
+
+  let localRows: any[] = [];
+
+  try {
+    localRows = (await db.courses.toArray()) || [];
+  } catch {
+    // Fresh install — every cloud row is new.
+  }
+
+  const localById = new Map<string, any>();
+
+  for (const row of localRows) {
+    if (row?.id) localById.set(String(row.id), row);
+  }
+
+  const mergedRows: any[] = [];
+
+  for (const course of mapped) {
+    const id = String(course.id);
+
+    if (dead.has(id)) continue;
+
+    const existing = localById.get(id);
+    if (existing && existing.synced === false) {
+      // Pending local edit wins — keep the local row, don't clobber it.
+      mergedRows.push(existing);
+      continue;
+    }
+
+    try {
+      await db.courses.put(course);
+      mergedRows.push(course);
+    } catch {
+      // Keep merging the remaining rows.
+    }
+  }
+
+  return mergedRows;
 }
 
 /** Upsert one course via RPC. `name` is a GENERATED column (from
@@ -490,6 +569,52 @@ export async function getCoursesByTenant(
   return all.filter((course: any) =>
     courseTenantMatches(course, tid)
   ) as Course[];
+}
+
+/* ============================= LEARNER COUNTS (v7.3) ============================= */
+/** Trainee-role, active, non-deleted enrollments per course — excluding the
+ *  current user (their own enrollment row may carry role 'trainee'). Local
+ *  Dexie read, works offline; populated by pullEnrollmentsFromCloud. Replaces
+ *  the dashboard's old direct .from("enrollments") stats query that returned
+ *  zero rows under anon RLS. */
+export async function getCourseLearnerCounts(
+  tenantId?: string,
+  excludeUserId?: string
+): Promise<Record<string, number>> {
+  const tid = tenantId ?? getTenantId();
+  const counts: Record<string, number> = {};
+
+  let rows: any[] = [];
+
+  try {
+    rows = (await (db as any).enrollments.toArray()) || [];
+  } catch {
+    return counts;
+  }
+
+  for (const e of rows) {
+    const cid = cloudString(e?.courseId ?? e?.course_id);
+    if (!cid) continue;
+    if (e?.role !== "trainee") continue;
+
+    const status = String(e?.status || "active").toLowerCase();
+    if (status === "inactive") continue;
+    if (e?.deleted_at || e?.deletedAt) continue;
+
+    if (tid) {
+      const rowTenant = cloudString(e?.tenantId ?? e?.tenant_id);
+      if (rowTenant && rowTenant !== tid) continue;
+    }
+
+    if (excludeUserId) {
+      const rowUser = cloudString(e?.userId ?? e?.user_id);
+      if (rowUser && rowUser === excludeUserId) continue;
+    }
+
+    counts[cid] = (counts[cid] || 0) + 1;
+  }
+
+  return counts;
 }
 
 /* ============================= CLOUD PUSH ============================= */

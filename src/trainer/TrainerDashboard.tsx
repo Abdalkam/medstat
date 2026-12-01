@@ -2,7 +2,12 @@ import { useEffect, useState, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import type { Course, BusinessSettings, User } from "../types";
 import { supabase } from "../auth/supabase";
-import { getCourses } from "../database/courseDB";
+import {
+  getTrainerCourses,
+  fetchCoursesFromSupabase,
+  pullEnrollmentsFromCloud,
+  getCourseLearnerCounts,
+} from "../database/courseDB";
 
 /* ------------------------------------------------------------------ */
 /*  TrainerDashboard — Microsoft Teams (Fluent 2) look                 */
@@ -391,34 +396,6 @@ async function cacheAvatarImage(userId: string, url: string) {
   } catch {}
 }
 
-/* Cloud rows are doc-store shaped: the course payload lives in `data` jsonb
-   (camelCase, the local Course shape) and the table's real columns are only
-   id / tenant_id / name / created_at / daily_room_url / updated_at. The old
-   mapper read description, logo, tuition_type, amount, start_date … as
-   TOP-LEVEL columns — none of them exist, so every cloud course mapped to an
-   empty description, no logo and no start date even though the data sat one
-   level down in `data`. Read `data` first, keep the top-level column as a
-   fallback for relational-shaped rows. */
-function mapCourseFromSupabase(c: Record<string, unknown>): Course {
-  const d = (c.data && typeof c.data === "object" ? c.data : {}) as Record<string, unknown>;
-  return {
-    id: c.id as string,
-    name: (c.name as string) || (d.name as string) || "",
-    description: (d.description as string) || (c.description as string) || "",
-    logo: normalizeImageSrc((d.logo as string) || (c.logo as string)) || "",
-    tenantId: (c.tenant_id as string) || (d.tenantId as string) || "",
-    trainerId: (d.trainerId as string) || (c.trainer_id as string) || "",
-    createdAt: (c.created_at as string) || (d.createdAt as string) || "",
-    tuitionType: ((d.tuitionType as string) || (c.tuition_type as string) || "free") as "free" | "paid",
-    amount: (d.amount as number) || (c.amount as number) || 0,
-    startDate: (d.startDate as string) || (c.start_date as string) || "",
-    period: (d.period as string) || (c.period as string) || "",
-    mediaUrl: (d.mediaUrl as string) || (c.media_url as string) || (d.logo as string) || (c.logo as string) || "",
-    mediaType: (d.mediaType as string) || (c.media_type as string) || "image",
-    mediaName: (d.mediaName as string) || (c.media_name as string) || "course-logo",
-  };
-}
-
 export default function TrainerDashboard() {
   const navigate = useNavigate();
 
@@ -527,102 +504,49 @@ export default function TrainerDashboard() {
   /* ---- courses: local Dexie paints instantly, Supabase reconciles behind it ---- */
   const fetchCourses = useCallback(async () => {
     if (!currentUser?.id || !currentUser?.tenantId) return;
-    const assignedIds = currentUser.assignedCourses || [];
 
-    // 1) Local database — near-instant, works fully offline.
+    // 1) Local Dexie — instant, works fully offline. getTrainerCourses reads
+    //    this user's active enrollments (v7.3: role is NOT gated — the role
+    //    field on a user's own enrollment is unreliable) and resolves them
+    //    to course rows already in the local store.
     try {
-      const allLocalCourses = await getCourses();
-      // `c.id` is `string | undefined` in the Course type — guard the includes()
-      // call and drop any local row that somehow lacks an id at the same time.
-      const localCourses = allLocalCourses.filter(
-        (c): c is Course => !!c.id && assignedIds.includes(c.id),
-      );
+      const localCourses = await getTrainerCourses(currentUser.id);
       setCourses((prev) => (prev.length > 0 ? prev : localCourses)); // never clobber cached content with a smaller list
     } catch (e) { console.error("Local courses fetch failed", e); }
     setLoading(false); // skeleton gone at this point — network no longer blocks the UI
 
-    // 2) Supabase — authoritative, runs in the background and swaps in place.
+    // 2) Cloud via SECURITY DEFINER RPCs. The browser Supabase client runs
+    //    as the ANON role (MedStat tokens, not Supabase Auth), so direct
+    //    .from("courses") / .from("enrollments") reads return ZERO rows
+    //    under the authenticated RLS policies — that was the trainer's empty
+    //    dashboard. fetchCoursesFromSupabase / pullEnrollmentsFromCloud call
+    //    the anon-cloud-rpc.sql functions (SECURITY DEFINER, tenant-param),
+    //    and v7.3 courseDB merges their results INTO Dexie (tombstone +
+    //    pending-edit guards). After the pulls, getTrainerCourses reads the
+    //    merged store.
     try {
-      // ENROLLMENTS ARE THE SOURCE OF TRUTH for course assignment (one row
-      // per user + course with role trainer / trainee). The old id source was
-      // users.assigned_courses, which cannot tell trainer courses from trainee
-      // courses and drifts out of sync. Legacy assignedCourses stays as the
-      // fallback (offline, or enrollments not backfilled yet).
-      //
-      // NO-BLINK RULE: pull ALL of this user's enrollment rows (no
-      // server-side status/role filters) and filter client-side, so "the
-      // table doesn't track me at all" (→ legacy fallback) is
-      // distinguishable from "my row for the course is inactive" (→
-      // genuinely unenrolled). The old server-filtered version made courses
-      // blink in from the local store and vanish on the cloud swap when a
-      // row had status NULL (explicit inserts bypass the 'active' default)
-      // or role 'admin' (the DDL check allows it) — other rows kept the id
-      // list non-empty, so the assigned course silently dropped out.
-      let courseIds: string[] = [];
-      let enrollmentsReadable = false;
-      try {
-        const { data: myEnrollments, error: enrollErr } = await supabase
-          .from("enrollments")
-          .select("course_id, role, status, deleted_at")
-          .eq("user_id", currentUser.id);
-        if (!enrollErr && myEnrollments) {
-          enrollmentsReadable = true;
-          if (myEnrollments.length === 0) {
-            // No rows for this user at all (not backfilled / RLS) — the
-            // legacy users.assigned_courses list stays the id source.
-            courseIds = assignedIds;
-          } else {
-            // DISPLAY RULE — the trainer's ENROLLED courses must show: any
-            // enrollment row of this user that is not soft-deleted and not
-            // explicitly 'inactive' displays. Role does NOT gate the list:
-            // the trainer's row may carry role 'trainee' (an
-            // assign-everyone-as-trainee write path), NULL, or 'admin' (the
-            // DDL check allows both) — role-gating hid the course.
-            courseIds = myEnrollments
-              .filter((e: any) =>
-                (e.deleted_at ?? null) === null &&         // soft-deleted = unenrolled
-                (e.status ?? "active") !== "inactive")     // NULL / active / pending display
-              .map((e: { course_id: string }) => e.course_id)
-              .filter(Boolean);
-            // Rows falling out here are genuinely unenrolled — dropping
-            // those courses from the list is the intended behavior.
-          }
-        }
-      } catch {}
-      if (!enrollmentsReadable) courseIds = assignedIds; // offline / 401 → legacy fallback
-
-      if (courseIds.length === 0) {
-        setCourses([]);
-        writeJSON(COURSES_CACHE, []);
-        return;
-      }
-      // Courses + learner counts run in PARALLEL (the stats query used to
-      // wait for the courses response first). Learner pill: trainee-role,
-      // active/NULL, non-deleted rows — never the trainer themself (their
-      // own enrollment row may carry role 'trainee').
-      const [coursesRes, statsRes] = await Promise.all([
-        supabase.from("courses").select("*").in("id", courseIds).order("created_at", { ascending: false }),
-        supabase.from("enrollments").select("course_id").in("course_id", courseIds).eq("role", "trainee").or("status.eq.active,status.is.null").is("deleted_at", null).neq("user_id", currentUser.id),
+      await Promise.all([
+        fetchCoursesFromSupabase(currentUser.tenantId),
+        pullEnrollmentsFromCloud(currentUser.tenantId),
       ]);
-      if (coursesRes.data) {
-        const remoteCourses: Course[] = coursesRes.data.map(mapCourseFromSupabase);
-        // NO-BLINK GUARD: ids the enrollments table listed but the courses
-        // query did not resolve (e.g. a pre-migration course UUID) must not
-        // blank the list — keep what already painted.
-        if (remoteCourses.length === 0 && courseIds.length > 0) {
-          console.warn("[TrainerDashboard] enrollments listed course ids the courses table did not resolve — keeping the painted list:", courseIds);
-        } else {
-          setCourses(remoteCourses);
-          writeJSON(COURSES_CACHE, remoteCourses);
-        }
-      }
-      if (statsRes.data) {
-        const counts: Record<string, number> = {};
-        statsRes.data.forEach((s: { course_id: string }) => { counts[s.course_id] = (counts[s.course_id] || 0) + 1; });
-        setCourseStats(counts);
-        writeJSON(STATS_CACHE, counts);
-      }
-    } catch (err) { console.warn("Offline: Using local courses", err); }
+
+      const merged = await getTrainerCourses(currentUser.id);
+      // NO-BLINK: swap to the merged list when it is non-empty; otherwise
+      // keep what already painted (a silent RPC failure must not blank the
+      // list). A genuinely-unenrolled trainer with no local cache sees [].
+      setCourses((prev) =>
+        merged.length > 0 ? merged : prev.length > 0 ? prev : [],
+      );
+      if (merged.length > 0) writeJSON(COURSES_CACHE, merged);
+
+      // Learner pills from the pulled enrollments (trainee-role, active,
+      // not the trainer themself) — a local Dexie read, so it works the
+      // same way offline. Replaces the old direct .from("enrollments")
+      // stats query that returned zero rows under anon RLS.
+      const counts = await getCourseLearnerCounts(currentUser.tenantId, currentUser.id);
+      setCourseStats(counts);
+      writeJSON(STATS_CACHE, counts);
+    } catch (err) { console.warn("Cloud pull failed — keeping local courses", err); }
   }, [currentUser]);
 
   useEffect(() => { fetchCourses(); }, [fetchCourses]);
@@ -965,3 +889,4 @@ export default function TrainerDashboard() {
     </div>
   );
 }
+
