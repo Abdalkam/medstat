@@ -1,13 +1,10 @@
 
 // src/database/supabaseCourseSync.ts
 
-import { supabase } from "../auth/supabase";
-import { apiFetchAny } from "../auth/supabase";
+import { supabase, apiFetchAny } from "../auth/supabase";
 import type { Course, CourseMaterial } from "../types";
 
-/** Table this module owns. Exposed for console debugging. */
 export const MATERIALS_TABLE = "course_materials";
-
 export const SCHEDULE_TABLE = "schedules";
 export const COURSES_TABLE = "courses";
 
@@ -28,13 +25,18 @@ export function isUuid(value: unknown): value is string {
 
 function toIsoOrNull(value: unknown): string | null {
   if (value == null || value === "") return null;
-  const d = value instanceof Date ? value : new Date(value as string | number);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+
+  const date =
+    value instanceof Date
+      ? value
+      : new Date(value as string | number);
+
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 function toIntOrZero(value: unknown): number {
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) ? Math.trunc(n) : 0;
+  const number = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(number) ? Math.trunc(number) : 0;
 }
 
 function toBool(value: unknown, fallback: boolean): boolean {
@@ -44,13 +46,13 @@ function toBool(value: unknown, fallback: boolean): boolean {
 }
 
 function toNumberOrZero(value: unknown): number {
-  const n = typeof value === "number" ? value : Number(value);
-  return Number.isFinite(n) ? n : 0;
+  const number = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(number) ? number : 0;
 }
 
-function describeError(err: unknown): string {
-  if (err && typeof err === "object") {
-    const e = err as {
+function describeError(error: unknown): string {
+  if (error && typeof error === "object") {
+    const e = error as {
       message?: unknown;
       error?: unknown;
       code?: unknown;
@@ -66,7 +68,7 @@ function describeError(err: unknown): string {
     if (parts.length > 0) return parts.join(" ");
   }
 
-  return String(err ?? "unknown error");
+  return String(error ?? "unknown error");
 }
 
 function isOfflineLogin(): boolean {
@@ -80,7 +82,9 @@ function isOfflineLogin(): boolean {
 function getAuthToken(): string | null {
   try {
     const token = localStorage.getItem("authToken");
+
     if (!token || token === OFFLINE_LOGIN_TOKEN) return null;
+
     return token;
   } catch {
     return null;
@@ -96,13 +100,17 @@ async function renderRequest(
   init: RequestInit = {},
 ): Promise<Response> {
   if (isOfflineLogin()) {
-    throw new Error("Offline sign-in — changes will be retried when online.");
+    throw new Error(
+      "Offline sign-in — changes will be retried when online.",
+    );
   }
 
   const token = getAuthToken();
 
   if (!token) {
-    throw new Error("Your session has expired. Please sign in again.");
+    throw new Error(
+      "Your session has expired. Please sign in again.",
+    );
   }
 
   const headers = new Headers(init.headers || {});
@@ -162,41 +170,26 @@ function currentTenantId(): string | null {
   }
 }
 
-function resolveTenantId(
+/** TEXT tenant resolver for courses and schedules. */
+function resolveCourseTenantId(
   tenantId?: string,
-  scope = "sync",
 ): string | undefined {
-  const tenant = tenantId ?? currentTenantId();
-
-  if (tenant && !isUuid(tenant)) {
-    console.warn(
-      `[${scope}] tenant id "${tenant}" is not a UUID`,
-    );
-    return undefined;
-  }
-
-  return tenant ?? undefined;
-}
-
-/** courses.tenant_id is TEXT, so any non-empty tenant identifier is valid. */
-function resolveCourseTenantId(tenantId?: string): string | undefined {
   const tenant = tenantId ?? currentTenantId();
 
   if (typeof tenant !== "string") return undefined;
 
   const trimmed = tenant.trim();
+
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // COURSE MATERIALS
 //
-// IMPORTANT:
-// Material operations use the Render API, not direct Supabase REST calls.
+// Material operations use the authenticated Render API.
 //
 // The browser has a MedStat JWT, not a Supabase Auth session. Direct Supabase
-// writes would run as anon and fail the course_materials authenticated-only
-// RLS policy.
+// writes would run as anon and may fail authenticated-only RLS policies.
 //
 // The Render server uses its private service-role client and enforces:
 // - Trainer: upload, edit and delete.
@@ -208,13 +201,18 @@ function validateForPush(
   material: CourseMaterial,
   tenantId: string,
 ): string | null {
-  if (!isUuid(tenantId)) return "tenant id is missing or is not a UUID";
+  if (!isUuid(tenantId)) {
+    return "tenant id is missing or is not a UUID";
+  }
+
   if (!isUuid(material.id)) {
     return `material id "${material.id}" is not a UUID`;
   }
+
   if (!isUuid(material.courseId)) {
     return `course id "${material.courseId}" is not a UUID`;
   }
+
   if (!String(material.title ?? "").trim()) {
     return "material title is empty";
   }
@@ -243,14 +241,19 @@ function toApiMaterial(
 }
 
 /** Convert a flat database/API row to the app's camelCase model. */
-function toMaterial(row: Record<string, unknown>): CourseMaterial {
+function toMaterial(
+  row: Record<string, unknown>,
+): CourseMaterial {
   const data =
     row.data && typeof row.data === "object"
       ? (row.data as Record<string, unknown>)
       : {};
 
   const pick = (camel: string, snake: string): unknown =>
-    row[camel] ?? row[snake] ?? data[camel] ?? data[snake];
+    row[camel] ??
+    row[snake] ??
+    data[camel] ??
+    data[snake];
 
   return {
     id: String(row.id ?? ""),
@@ -272,15 +275,21 @@ function toMaterial(row: Record<string, unknown>): CourseMaterial {
     allowDownload:
       (pick("allowDownload", "allow_download") as boolean | null) ?? true,
     isPresentation:
-      (pick("isPresentation", "is_presentation") as boolean | null) ?? false,
+      (pick("isPresentation", "is_presentation") as boolean | null) ??
+      false,
   };
 }
 
-function sortMaterials(materials: CourseMaterial[]): CourseMaterial[] {
+function sortMaterials(
+  materials: CourseMaterial[],
+): CourseMaterial[] {
   return materials.sort(
     (a, b) =>
-      (a.presentationOrder ?? 0) - (b.presentationOrder ?? 0) ||
-      String(a.uploadedAt || "").localeCompare(String(b.uploadedAt || "")),
+      (a.presentationOrder ?? 0) -
+        (b.presentationOrder ?? 0) ||
+      String(a.uploadedAt || "").localeCompare(
+        String(b.uploadedAt || ""),
+      ),
   );
 }
 
@@ -303,7 +312,10 @@ export async function pushMaterialToSupabase(
   }
 
   const invalid = validateForPush(material, tenantId);
-  if (invalid) return { ok: false, error: invalid };
+
+  if (invalid) {
+    return { ok: false, error: invalid };
+  }
 
   try {
     const result = await renderJson<MaterialApiResponse>(
@@ -398,11 +410,17 @@ export async function deleteMaterialFromSupabase(
   }
 
   if (!isUuid(id)) {
-    return { ok: false, error: `material id "${id}" is not a UUID` };
+    return {
+      ok: false,
+      error: `material id "${id}" is not a UUID`,
+    };
   }
 
   if (!isUuid(tenantId)) {
-    return { ok: false, error: "tenant id is missing or is not a UUID" };
+    return {
+      ok: false,
+      error: "tenant id is missing or is not a UUID",
+    };
   }
 
   try {
@@ -418,12 +436,14 @@ export async function deleteMaterialFromSupabase(
   } catch (error) {
     const message = describeError(error);
 
-    // A material that was never uploaded is already absent in the cloud.
     if (/not found/i.test(message)) {
       return { ok: true };
     }
 
-    return { ok: false, error: message };
+    return {
+      ok: false,
+      error: message,
+    };
   }
 }
 
@@ -442,6 +462,7 @@ export async function fetchCourseMaterialsFromSupabase(
       "[materials] fetch skipped — invalid courseId/tenantId",
       { courseId, tenantId },
     );
+
     return null;
   }
 
@@ -460,14 +481,13 @@ export async function fetchCourseMaterialsFromSupabase(
         ? result.materials
         : [];
 
-    return sortMaterials(
-      rows.map((row) => toMaterial(row)),
-    );
+    return sortMaterials(rows.map((row) => toMaterial(row)));
   } catch (error) {
     console.warn(
       "[materials] Render fetch failed:",
       describeError(error),
     );
+
     return null;
   }
 }
@@ -488,187 +508,293 @@ export async function verifyMaterialInSupabase(
       `/api/data/course_materials?${params.toString()}`,
     );
 
-    return Array.isArray(rows) &&
+    return (
+      Array.isArray(rows) &&
       rows.some(
         (row) =>
           String(row.id) === id &&
           String(row.tenant_id) === tenantId,
-      );
+      )
+    );
   } catch {
     return false;
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SCHEDULES — existing direct Supabase synchronization retained.
+// SCHEDULES
+//
+// Table structure:
+//   id            uuid
+//   tenant_id     text
+//   course_id     text
+//   assignment_id text
+//   data          jsonb
+//   updated_at    timestamptz
+//
+// Schedule-specific properties are stored inside data.
 // ─────────────────────────────────────────────────────────────────────────────
 
 function resolveTenantForSchedule(
   tenantId?: string,
 ): string | undefined {
-  return resolveTenantId(tenantId, "schedules");
+  return resolveCourseTenantId(tenantId);
 }
 
-function toSnakeRow(
-  entity: Record<string, unknown>,
+/** Convert schedule properties into the schedules.data JSONB payload. */
+function scheduleData(
+  schedule: Record<string, unknown>,
 ): Record<string, unknown> {
-  const row: Record<string, unknown> = {};
+  const data: Record<string, unknown> = {};
 
-  for (const [key, value] of Object.entries(entity)) {
-    if (
-      value === undefined ||
-      key === "pendingSync" ||
-      key === "synced"
-    ) {
+  const excludedKeys = new Set([
+    "id",
+    "tenantId",
+    "tenant_id",
+    "courseId",
+    "course_id",
+    "assignmentId",
+    "assignment_id",
+    "pendingSync",
+    "synced",
+    "syncedAt",
+    "updatedAt",
+    "updated_at",
+  ]);
+
+  for (const [key, value] of Object.entries(schedule)) {
+    if (value === undefined || excludedKeys.has(key)) {
       continue;
     }
 
-    row[key.replace(/([A-Z])/g, "_$1").toLowerCase()] =
+    data[key] =
       value instanceof Date ? value.toISOString() : value;
   }
 
-  return row;
+  return data;
 }
 
-async function verifiedDeleteStrict(
-  table: string,
-  id: string,
-  tenantId?: string,
-): Promise<void> {
-  if (isOfflineLogin()) {
-    throw new Error("offline sign-in — Supabase unreachable, will retry");
-  }
-
-  if (!isUuid(id)) {
-    throw new Error(`row id "${id}" is not a UUID`);
-  }
-
-  const pre = await supabase
-    .from(table)
-    .select("id")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (pre.error) {
-    throw new Error(
-      `delete pre-check failed: ${describeError(pre.error)}`,
-    );
-  }
-
-  if (!pre.data) {
-    throw new Error(
-      `${table} row ${id} matched no row (nothing to delete — likely never synced)`,
-    );
-  }
-
-  let del = supabase.from(table).delete().eq("id", id);
-
-  if (tenantId) {
-    del = del.eq("tenant_id", tenantId);
-  }
-
-  const { error } = await del;
-
-  if (error) {
-    throw new Error(describeError(error));
-  }
-
-  const post = await supabase
-    .from(table)
-    .select("id")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (post.error) {
-    throw new Error(
-      `deleted but verification failed: ${describeError(post.error)}`,
-    );
-  }
-
-  if (post.data) {
-    throw new Error(
-      "row still present after delete — check the RLS delete policy",
-    );
-  }
-}
-
+/**
+ * Push a schedule to Supabase.
+ * Returns SyncResult so scheduleDB can retain failed records for retry.
+ */
 export async function pushScheduleToSupabase(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  schedule: any,
+  schedule: unknown,
   tenantId?: string,
-): Promise<void> {
+): Promise<SyncResult> {
   if (isOfflineLogin()) {
-    throw new Error("offline sign-in — Supabase unreachable, will retry");
+    return {
+      ok: false,
+      error: "offline sign-in — Supabase unreachable, will retry",
+    };
   }
 
   const tenant = resolveTenantForSchedule(tenantId);
 
   if (!tenant) {
-    throw new Error(
-      `no usable tenant id (argument: ${JSON.stringify(tenantId ?? null)})`,
-    );
+    return {
+      ok: false,
+      error: "no usable tenant id for schedule sync",
+    };
   }
 
   const entity = (schedule ?? {}) as Record<string, unknown>;
 
   if (!isUuid(entity.id)) {
-    throw new Error(
-      `schedule id "${String(entity.id ?? "")}" is not a UUID`,
-    );
+    return {
+      ok: false,
+      error: `schedule id "${String(entity.id ?? "")}" is not a UUID`,
+    };
   }
+
+  const id = entity.id.trim();
+
+  const courseId =
+    entity.courseId ?? entity.course_id ?? null;
+
+  const assignmentId =
+    entity.assignmentId ?? entity.assignment_id ?? null;
 
   const row = {
-    ...toSnakeRow(entity),
-    id: entity.id,
+    id,
     tenant_id: tenant,
+    course_id:
+      courseId == null || courseId === ""
+        ? null
+        : String(courseId),
+    assignment_id:
+      assignmentId == null || assignmentId === ""
+        ? null
+        : String(assignmentId),
+    data: scheduleData(entity),
+    updated_at: new Date().toISOString(),
   };
 
-  const { error } = await supabase
-    .from(SCHEDULE_TABLE)
-    .upsert(row, { onConflict: "id" });
+  try {
+    const { data: existing, error: preError } = await supabase
+      .from(SCHEDULE_TABLE)
+      .select("id, tenant_id")
+      .eq("id", id)
+      .maybeSingle();
 
-  if (error) throw new Error(describeError(error));
+    if (preError) {
+      return {
+        ok: false,
+        error: `schedule pre-check failed: ${describeError(preError)}`,
+      };
+    }
 
-  const { data, error: fetchError } = await supabase
-    .from(SCHEDULE_TABLE)
-    .select("id, tenant_id")
-    .eq("id", row.id)
-    .maybeSingle();
+    if (
+      existing &&
+      String(
+        (existing as Record<string, unknown>).tenant_id,
+      ) !== tenant
+    ) {
+      return {
+        ok: false,
+        error:
+          "schedule belongs to another tenant; refusing to overwrite it",
+      };
+    }
 
-  if (fetchError) {
-    throw new Error(
-      `written but verification failed: ${describeError(fetchError)}`,
-    );
-  }
+    const { error: upsertError } = await supabase
+      .from(SCHEDULE_TABLE)
+      .upsert(row, { onConflict: "id" });
 
-  if (!data) {
-    throw new Error(
-      `written but not visible on read-back — check RLS policies on ${SCHEDULE_TABLE}`,
-    );
-  }
+    if (upsertError) {
+      return {
+        ok: false,
+        error: describeError(upsertError),
+      };
+    }
 
-  if (
-    String((data as Record<string, unknown>).tenant_id) !== tenant
-  ) {
-    throw new Error(
-      "row exists under a different tenant — check tenant wiring / RLS",
-    );
+    const { data, error: verifyError } = await supabase
+      .from(SCHEDULE_TABLE)
+      .select("id, tenant_id")
+      .eq("id", id)
+      .eq("tenant_id", tenant)
+      .maybeSingle();
+
+    if (verifyError) {
+      return {
+        ok: false,
+        error: `schedule written but verification failed: ${describeError(verifyError)}`,
+      };
+    }
+
+    if (!data) {
+      return {
+        ok: false,
+        error:
+          `schedule written but not visible on read-back — check RLS policies on ${SCHEDULE_TABLE}`,
+      };
+    }
+
+    return { ok: true };
+  } catch (error) {
+    return {
+      ok: false,
+      error: describeError(error),
+    };
   }
 }
 
+/**
+ * Delete a schedule from Supabase.
+ * A missing cloud row is treated as already deleted.
+ */
 export async function deleteScheduleFromSupabase(
   id: string,
   tenantId?: string,
-): Promise<void> {
-  await verifiedDeleteStrict(
-    SCHEDULE_TABLE,
-    id,
-    resolveTenantForSchedule(tenantId),
-  );
+): Promise<SyncResult> {
+  if (isOfflineLogin()) {
+    return {
+      ok: false,
+      error: "offline sign-in — Supabase unreachable, will retry",
+    };
+  }
+
+  if (!isUuid(id)) {
+    return {
+      ok: false,
+      error: `schedule id "${id}" is not a UUID`,
+    };
+  }
+
+  const tenant = resolveTenantForSchedule(tenantId);
+
+  if (!tenant) {
+    return {
+      ok: false,
+      error: "no usable tenant id for schedule deletion",
+    };
+  }
+
+  try {
+    const { data: existing, error: preError } = await supabase
+      .from(SCHEDULE_TABLE)
+      .select("id, tenant_id")
+      .eq("id", id)
+      .eq("tenant_id", tenant)
+      .maybeSingle();
+
+    if (preError) {
+      return {
+        ok: false,
+        error: `schedule delete pre-check failed: ${describeError(preError)}`,
+      };
+    }
+
+    if (!existing) {
+      return { ok: true };
+    }
+
+    const { error: deleteError } = await supabase
+      .from(SCHEDULE_TABLE)
+      .delete()
+      .eq("id", id)
+      .eq("tenant_id", tenant);
+
+    if (deleteError) {
+      return {
+        ok: false,
+        error: describeError(deleteError),
+      };
+    }
+
+    const { data: remaining, error: verifyError } = await supabase
+      .from(SCHEDULE_TABLE)
+      .select("id")
+      .eq("id", id)
+      .eq("tenant_id", tenant)
+      .maybeSingle();
+
+    if (verifyError) {
+      return {
+        ok: false,
+        error: `schedule delete verification failed: ${describeError(verifyError)}`,
+      };
+    }
+
+    if (remaining) {
+      return {
+        ok: false,
+        error:
+          "schedule is still present after delete — check the RLS delete policy",
+      };
+    }
+
+    return { ok: true };
+  } catch (error) {
+    return {
+      ok: false,
+      error: describeError(error),
+    };
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// COURSES — existing doc-store synchronization retained.
+// COURSES — doc-store synchronization retained.
 // ─────────────────────────────────────────────────────────────────────────────
 
 function field(
@@ -677,7 +803,7 @@ function field(
 ): unknown {
   const snakeKey = camelKey.replace(
     /[A-Z]/g,
-    (m) => `_${m.toLowerCase()}`,
+    (match) => `_${match.toLowerCase()}`,
   );
 
   return obj[camelKey] ?? obj[snakeKey];
@@ -700,10 +826,12 @@ function toCourse(
   return {
     id: String(row.id),
     name: String(pick("name") ?? ""),
-    description: (pick("description") as string | null) ?? "",
+    description:
+      (pick("description") as string | null) ?? "",
     logo,
     tenantId: (row.tenant_id as string | null) ?? "",
-    trainerId: (pick("trainerId") as string | null) ?? "",
+    trainerId:
+      (pick("trainerId") as string | null) ?? "",
     createdAt:
       toIsoOrNull(pick("createdAt")) ??
       (row.updated_at as string | null) ??
@@ -711,8 +839,10 @@ function toCourse(
     tuitionType:
       (pick("tuitionType") as string | null) ?? "free",
     amount: toNumberOrZero(pick("amount")),
-    startDate: (pick("startDate") as string | null) ?? "",
-    period: (pick("period") as string | null) ?? "",
+    startDate:
+      (pick("startDate") as string | null) ?? "",
+    period:
+      (pick("period") as string | null) ?? "",
     mediaUrl: logo,
     mediaType: "image",
     mediaName: "course-logo",
@@ -732,15 +862,18 @@ function toCourseRow(
   const data: Record<string, unknown> = {
     name: String(field(course, "name") ?? "").trim(),
     description:
-      (field(course, "description") as string | null) || null,
+      (field(course, "description") as string | null) ||
+      null,
     logo: logo || null,
     trainerId:
-      (field(course, "trainerId") as string | null) ?? null,
+      (field(course, "trainerId") as string | null) ??
+      null,
     createdAt:
       toIsoOrNull(field(course, "createdAt")) ??
       new Date().toISOString(),
     tuitionType:
-      (field(course, "tuitionType") as string | null) || "free",
+      (field(course, "tuitionType") as string | null) ||
+      "free",
     amount: toNumberOrZero(field(course, "amount")),
     startDate: toIsoOrNull(field(course, "startDate")),
     period:
@@ -761,7 +894,9 @@ export async function pushCourseToSupabase(
   tenantId?: string,
 ): Promise<void> {
   if (isOfflineLogin()) {
-    throw new Error("offline sign-in — Supabase unreachable, will retry");
+    throw new Error(
+      "offline sign-in — Supabase unreachable, will retry",
+    );
   }
 
   const tenant = resolveCourseTenantId(tenantId);
@@ -793,20 +928,25 @@ export async function pushCourseToSupabase(
     .maybeSingle();
 
   if (preError) {
-    throw new Error(`pre-read failed: ${describeError(preError)}`);
+    throw new Error(
+      `pre-read failed: ${describeError(preError)}`,
+    );
   }
 
   if (existing) {
     if (
-      String((existing as Record<string, unknown>).tenant_id) !==
-      tenant
+      String(
+        (existing as Record<string, unknown>).tenant_id,
+      ) !== tenant
     ) {
       throw new Error(
         "course belongs to another tenant; refusing to overwrite it",
       );
     }
 
-    const cloudData = (existing as Record<string, unknown>).data;
+    const cloudData = (
+      existing as Record<string, unknown>
+    ).data;
 
     if (cloudData && typeof cloudData === "object") {
       row.data = {
@@ -820,7 +960,9 @@ export async function pushCourseToSupabase(
     .from(COURSES_TABLE)
     .upsert(row, { onConflict: "id" });
 
-  if (error) throw new Error(describeError(error));
+  if (error) {
+    throw new Error(describeError(error));
+  }
 
   const { data, error: fetchError } = await supabase
     .from(COURSES_TABLE)
@@ -841,7 +983,9 @@ export async function pushCourseToSupabase(
   }
 
   if (
-    String((data as Record<string, unknown>).tenant_id) !== tenant
+    String(
+      (data as Record<string, unknown>).tenant_id,
+    ) !== tenant
   ) {
     throw new Error(
       "row exists under a different tenant — check tenant wiring / RLS",
@@ -853,11 +997,67 @@ export async function deleteCourseFromSupabase(
   id: string,
   tenantId?: string,
 ): Promise<void> {
-  await verifiedDeleteStrict(
-    COURSES_TABLE,
-    id,
-    resolveCourseTenantId(tenantId),
-  );
+  if (isOfflineLogin()) {
+    throw new Error(
+      "offline sign-in — Supabase unreachable, will retry",
+    );
+  }
+
+  if (!isUuid(id)) {
+    throw new Error(`row id "${id}" is not a UUID`);
+  }
+
+  const tenant = resolveCourseTenantId(tenantId);
+
+  if (!tenant) {
+    throw new Error("no usable tenant id for course deletion");
+  }
+
+  const { data: existing, error: preError } = await supabase
+    .from(COURSES_TABLE)
+    .select("id, tenant_id")
+    .eq("id", id)
+    .eq("tenant_id", tenant)
+    .maybeSingle();
+
+  if (preError) {
+    throw new Error(
+      `delete pre-check failed: ${describeError(preError)}`,
+    );
+  }
+
+  if (!existing) {
+    return;
+  }
+
+  const { error } = await supabase
+    .from(COURSES_TABLE)
+    .delete()
+    .eq("id", id)
+    .eq("tenant_id", tenant);
+
+  if (error) {
+    throw new Error(describeError(error));
+  }
+
+  const { data: remaining, error: verifyError } = await supabase
+    .from(COURSES_TABLE)
+    .select("id")
+    .eq("id", id)
+    .eq("tenant_id", tenant)
+    .maybeSingle();
+
+  if (verifyError) {
+    throw new Error(
+      `deleted but verification failed: ${describeError(verifyError)}`,
+    );
+  }
+
+  if (remaining) {
+    throw new Error(
+      "row still present after delete — check the RLS delete policy",
+    );
+  }
 }
 
 export async function fetchCoursesFromSupabase(
@@ -869,7 +1069,9 @@ export async function fetchCoursesFromSupabase(
   const tenant = (tenantId ?? "").trim();
 
   if (!tenant) {
-    console.warn("[courses] fetch skipped — no tenant id in session");
+    console.warn(
+      "[courses] fetch skipped — no tenant id in session",
+    );
     return null;
   }
 
@@ -894,6 +1096,8 @@ export async function fetchCoursesFromSupabase(
   const trainer = (trainerId ?? "").trim();
 
   return trainer
-    ? courses.filter((course) => course.trainerId === trainer)
+    ? courses.filter(
+        (course) => course.trainerId === trainer,
+      )
     : courses;
 }

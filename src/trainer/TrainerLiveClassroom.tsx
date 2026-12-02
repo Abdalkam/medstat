@@ -10,16 +10,16 @@ import {
 } from "../database/courseDB";
 
 /* ------------------------------------------------------------------ */
-/*  TrainerDashboard — Microsoft Teams (Fluent 2) look                 */
+/*  TrainerDashboard -- Microsoft Teams (Fluent 2) look                 */
 /*                                                                     */
 /*  Instant-data strategy (offline-first, zero skeleton on re-visits): */
-/*   1. First paint reads localStorage synchronously — cached user,    */
+/*   1. First paint reads localStorage synchronously -- cached user,    */
 /*      settings, avatar, courses, learner counts, pending forms.      */
 /*   2. Local Dexie courses paint immediately after mount.             */
 /*   3. Supabase refreshes run in the background (stale-while-         */
 /*      -revalidate) and swap content in place; every result is        */
 /*      written back to localStorage so the next visit is instant.     */
-/*   4. The render-blocking Google Fonts @import is gone — Segoe UI    */
+/*   4. The render-blocking Google Fonts @import is gone -- Segoe UI    */
 /*      is a system font on Windows (and Tauri WebView2).              */
 /* ------------------------------------------------------------------ */
 
@@ -99,7 +99,7 @@ const TD_CSS = `
 .td-rail { position:fixed; top:0; left:0; bottom:0; width:68px; background:${RAIL_BG};
   display:flex; flex-direction:column; align-items:center; gap:4px; padding:10px 0 12px; z-index:40; }
 /* Single brand anchor: the business logo + name live in the top app bar
-   only. The left rail used to repeat the logo (double-logo report) — the
+   only. The left rail used to repeat the logo (double-logo report) -- the
    rail is now pure navigation, matching Microsoft Teams. */
 .td-railnav { display:flex; flex-direction:column; gap:4px; margin-top:10px; }
 .td-railbtn { position:relative; width:48px; height:44px; border:none; border-radius:8px;
@@ -132,7 +132,7 @@ const TD_CSS = `
   align-items:center; gap:5px; margin-top:1px; white-space:nowrap; }
 .td-phone:hover { color:${BRAND}; text-decoration:underline; }
 
-/* Search lives in the page body now (below the heading) — Fluent input style:
+/* Search lives in the page body now (below the heading) -- Fluent input style:
    white surface, hairline border, brand border on focus. */
 .td-search { display:flex; align-items:center; gap:8px; background:#fff;
   border:1px solid ${STROKE_2}; border-radius:6px; padding:6px 12px; color:${TEXT_3};
@@ -180,7 +180,7 @@ const TD_CSS = `
 .td-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));
   gap:clamp(14px,1.8vw,20px); }
 
-/* Cards: soft radius, gentle hover lift — Fluent 2 depth, no layout shift. */
+/* Cards: soft radius, gentle hover lift -- Fluent 2 depth, no layout shift. */
 .td-card { background:#fff; border:1px solid ${STROKE}; border-radius:10px; overflow:hidden;
   display:flex; flex-direction:column; min-width:0;
   box-shadow:0 1px 2px rgba(0,0,0,.06); transition:box-shadow .18s ease, transform .18s ease; }
@@ -198,11 +198,11 @@ const TD_CSS = `
 .td-carddesc { margin:0; color:${TEXT_3}; font-size:13px; line-height:1.55;
   overflow-wrap:break-word; }
 .td-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
-/* Pills wrap as whole units (container flex-wrap) — labels never break mid-word. */
+/* Pills wrap as whole units (container flex-wrap) -- labels never break mid-word. */
 .td-metapill { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600;
   color:${TEXT_2}; background:${CANVAS}; border:1px solid ${STROKE}; border-radius:4px; padding:3px 9px;
   white-space:nowrap; }
-/* Fluent accent-tint CTA — the one prominent action inside each card. */
+/* Fluent accent-tint CTA -- the one prominent action inside each card. */
 .td-schedbtn { align-self:flex-start; margin-top:14px; display:inline-flex; align-items:center; gap:7px;
   padding:8px 14px; border-radius:5px; border:none; background:${BRAND_TINT}; color:${BRAND};
   font-size:13px; font-weight:600; cursor:pointer; font-family:inherit; transition:background .12s;
@@ -329,7 +329,7 @@ const TD_CSS = `
 }
 @media (max-width:560px){
   /* 4 labels in one row overflow below ~560px ("Assignments" needs ~113px
-     per button) — reflow into a 2×2 grid with taller touch targets. */
+     per button) -- reflow into a 2x2 grid with taller touch targets. */
   .td-actions { flex-wrap:wrap; }
   .td-act { flex:1 1 40%; padding:11px 8px; }
 }
@@ -341,7 +341,7 @@ const TD_CSS = `
   .td-bar-grid { gap:8px; padding-inline:10px; }
 }
 /* Short landscape (phone rotated): the sticky bar + bottom rail would eat
-   ~30% of a 375px-tall viewport — let the bar scroll away, slim the rail. */
+   ~30% of a 375px-tall viewport -- let the bar scroll away, slim the rail. */
 @media (max-width:760px) and (max-height:520px){
   .td-bar { position:static; }
   .td-search { padding:4px 10px; }
@@ -349,8 +349,8 @@ const TD_CSS = `
   .td-main { padding-bottom:56px; }
   .td-body { padding:12px 14px 20px; }
 }
-/* Wide layout — three balanced bands: media (~1/3) | body (flexible, but
-   guaranteed ≥260px) | action rail (fixed 176px). The old 560px grid track
+/* Wide layout -- three balanced bands: media (~1/3) | body (flexible, but
+   guaranteed >=260px) | action rail (fixed 176px). The old 560px grid track
    let the two fixed columns starve the body down to a ~25px sliver (title
    wrapping one word per line), so the track now reserves 760px and the body
    carries a hard min-width. Action buttons keep their natural height
@@ -432,7 +432,7 @@ export default function TrainerDashboard() {
   const [newScheduleDesc, setNewScheduleDesc] = useState("");
   const [newScheduleDate, setNewScheduleDate] = useState("");
 
-  /* ---- guard: not logged in → login screen ---- */
+  /* ---- guard: not logged in -> login screen ---- */
   useEffect(() => {
     if (!currentUser) navigate("/");
   }, [currentUser, navigate]);
@@ -442,7 +442,9 @@ export default function TrainerDashboard() {
     if (!currentUser?.tenantId) return;
     (async () => {
       try {
-        const { data: s } = await supabase.from("business_settings").select("*").eq("tenant_id", currentUser.tenantId).maybeSingle();
+        // SECURITY DEFINER RPC -- anon RLS blocks the direct .from() read.
+        const { data: sRows } = await supabase.rpc("fetch_business_settings", { p_tenant_id: currentUser.tenantId });
+        const s = (sRows && sRows.length > 0) ? sRows[0] : null;
         if (s) {
           const mapped = { id: s.id, businessName: s.business_name || "", address: s.address || "", phone: s.phone || "", email: s.email || "", website: s.website || "", logo: s.logo || "", header: s.header || "", adminProfile: s.admin_profile || "", loginBackground: s.login_background || "", themeColor: s.theme_color || "", appBarItems: s.app_bar_items || [], tenantId: s.tenant_id, createdAt: s.created_at };
           setSettings(mapped);
@@ -465,7 +467,8 @@ export default function TrainerDashboard() {
 
     (async () => {
       try {
-        const { data } = await supabase.from("profile_settings").select("avatar_url").eq("user_id", currentUser.id).maybeSingle();
+        const { data: psRows } = await supabase.rpc("fetch_profile_settings", { p_user_id: currentUser.id });
+        const data = (psRows && psRows.length > 0) ? psRows[0] : null;
         if (data?.avatar_url) {
           setProfilePic(data.avatar_url);
           localStorage.setItem(`cachedProfile_${currentUser.id}`, JSON.stringify({ id: currentUser.id, username: currentUser.username, role: currentUser.role, avatar_url: data.avatar_url }));
@@ -473,7 +476,8 @@ export default function TrainerDashboard() {
           return;
         }
 
-        const { data: u } = await supabase.from("users").select("profile_pic").eq("id", currentUser.id).maybeSingle();
+        const { data: uRows } = await supabase.rpc("fetch_user_profile_pic", { p_user_id: currentUser.id });
+        const u = (uRows && uRows.length > 0) ? uRows[0] : null;
         if (u?.profile_pic) {
           setProfilePic(u.profile_pic);
           cacheAvatarImage(currentUser.id, u.profile_pic);
@@ -489,12 +493,9 @@ export default function TrainerDashboard() {
     if (!currentUser?.tenantId || !currentUser?.id) return;
     (async () => {
       try {
-        const [{ data: forms }, { data: subs }] = await Promise.all([
-          supabase.from("forms").select("id").eq("tenant_id", currentUser.tenantId).eq("status", "published"),
-          supabase.from("form_submissions").select("form_id").eq("user_id", currentUser.id),
-        ]);
-        const filled = new Set((subs || []).map((s: { form_id: string }) => s.form_id));
-        const count = (forms || []).filter((f: { id: string }) => !filled.has(f.id)).length;
+        // Single SECURITY DEFINER count RPC -- anon RLS blocked both .from() reads.
+        const { data: rpcCount } = await supabase.rpc("fetch_pending_forms_count", { p_tenant_id: currentUser.tenantId, p_user_id: currentUser.id });
+        const count = typeof rpcCount === "number" ? rpcCount : 0;
         setPendingForms(count);
         writeJSON(FORMS_CACHE, count);
       } catch {}
@@ -505,20 +506,20 @@ export default function TrainerDashboard() {
   const fetchCourses = useCallback(async () => {
     if (!currentUser?.id || !currentUser?.tenantId) return;
 
-    // 1) Local Dexie — instant, works fully offline. getTrainerCourses reads
-    //    this user's active enrollments (v7.3: role is NOT gated — the role
+    // 1) Local Dexie -- instant, works fully offline. getTrainerCourses reads
+    //    this user's active enrollments (v7.3: role is NOT gated -- the role
     //    field on a user's own enrollment is unreliable) and resolves them
     //    to course rows already in the local store.
     try {
       const localCourses = await getTrainerCourses(currentUser.id);
       setCourses((prev) => (prev.length > 0 ? prev : localCourses)); // never clobber cached content with a smaller list
     } catch (e) { console.error("Local courses fetch failed", e); }
-    setLoading(false); // skeleton gone at this point — network no longer blocks the UI
+    setLoading(false); // skeleton gone at this point -- network no longer blocks the UI
 
     // 2) Cloud via SECURITY DEFINER RPCs. The browser Supabase client runs
     //    as the ANON role (MedStat tokens, not Supabase Auth), so direct
     //    .from("courses") / .from("enrollments") reads return ZERO rows
-    //    under the authenticated RLS policies — that was the trainer's empty
+    //    under the authenticated RLS policies -- that was the trainer's empty
     //    dashboard. fetchCoursesFromSupabase / pullEnrollmentsFromCloud call
     //    the anon-cloud-rpc.sql functions (SECURITY DEFINER, tenant-param),
     //    and v7.3 courseDB merges their results INTO Dexie (tombstone +
@@ -540,13 +541,13 @@ export default function TrainerDashboard() {
       if (merged.length > 0) writeJSON(COURSES_CACHE, merged);
 
       // Learner pills from the pulled enrollments (trainee-role, active,
-      // not the trainer themself) — a local Dexie read, so it works the
+      // not the trainer themself) -- a local Dexie read, so it works the
       // same way offline. Replaces the old direct .from("enrollments")
       // stats query that returned zero rows under anon RLS.
       const counts = await getCourseLearnerCounts(currentUser.tenantId, currentUser.id);
       setCourseStats(counts);
       writeJSON(STATS_CACHE, counts);
-    } catch (err) { console.warn("Cloud pull failed — keeping local courses", err); }
+    } catch (err) { console.warn("Cloud pull failed -- keeping local courses", err); }
   }, [currentUser]);
 
   useEffect(() => { fetchCourses(); }, [fetchCourses]);
@@ -561,16 +562,14 @@ export default function TrainerDashboard() {
     setAttendanceCourse(course);
     setLoadingLearners(true);
     try {
-      // Active, non-deleted trainee enrollments only — soft-unenrolled
+      // Active, non-deleted trainee enrollments only -- soft-unenrolled
       // learners must not appear in attendance / SMS targeting. NULL status
-      // ≡ 'active' (column default; legacy inserts bypassed it). The trainer
+      // == 'active' (column default; legacy inserts bypassed it). The trainer
       // themself is excluded (their own row may carry role 'trainee').
-      const { data: enrollments } = await supabase.from("enrollments").select("user_id").eq("course_id", course.id).eq("role", "trainee").or("status.eq.active,status.is.null").is("deleted_at", null).neq("user_id", currentUser?.id).eq("tenant_id", currentUser?.tenantId);
-      if (enrollments && enrollments.length > 0) {
-        const userIds = enrollments.map((e: { user_id: string }) => e.user_id);
-        const { data: users } = await supabase.from("users").select("id, username, phone, profile_pic").in("id", userIds);
-        setAssignedLearners((users || []).map((u: Record<string, string>) => ({ id: u.id, username: u.username || "Unknown", phone: u.phone || "", profilePic: u.profile_pic || "" })));
-      } else { setAssignedLearners([]); }
+      // Single SECURITY DEFINER RPC joins enrollments + users server-side --
+      // anon RLS blocked both .from() reads (returned zero learners).
+      const { data: learners } = await supabase.rpc("fetch_course_learners", { p_course_id: course.id, p_tenant_id: currentUser?.tenantId, p_exclude_user_id: currentUser?.id });
+      setAssignedLearners((learners || []).map((u: { id: string; username: string; phone: string; profile_pic: string }) => ({ id: u.id, username: u.username || "Unknown", phone: u.phone || "", profilePic: u.profile_pic || "" })));
     } catch (e) { console.error("Failed to load learners", e); setAssignedLearners([]); }
     finally { setLoadingLearners(false); }
   }
@@ -578,7 +577,7 @@ export default function TrainerDashboard() {
   const loadSchedules = useCallback(async () => {
     if (!scheduleCourse) return;
     try {
-      const { data } = await supabase.from("schedules").select("*").eq("course_id", scheduleCourse.id).order("scheduled_at", { ascending: true });
+      const { data } = await supabase.rpc("fetch_schedules", { p_course_id: scheduleCourse.id });
       setSchedules((data || []).map((s: { id: string; title: string; scheduled_at: string; description?: string }) => ({ id: s.id, title: s.title, scheduled_at: s.scheduled_at, description: s.description })));
     } catch (e) { console.error("Could not load schedules:", e); setSchedules([]); }
   }, [scheduleCourse]);
@@ -588,9 +587,9 @@ export default function TrainerDashboard() {
   async function handleCreateSchedule() {
     if (!scheduleCourse || !currentUser || !newScheduleTitle || !newScheduleDate) return;
     try {
-      const { error } = await supabase.from("schedules").insert({
-        id: crypto.randomUUID(), tenant_id: currentUser.tenantId, course_id: scheduleCourse.id, trainer_id: currentUser.id, trainer_name: currentUser.username,
-        title: newScheduleTitle, description: newScheduleDesc, scheduled_at: new Date(newScheduleDate).toISOString(),
+      const { error } = await supabase.rpc("create_schedule", {
+        p_id: crypto.randomUUID(), p_tenant_id: currentUser.tenantId, p_course_id: scheduleCourse.id, p_trainer_id: currentUser.id, p_trainer_name: currentUser.username,
+        p_title: newScheduleTitle, p_description: newScheduleDesc, p_scheduled_at: new Date(newScheduleDate).toISOString(),
       });
       if (error) throw error;
       setNewScheduleTitle(""); setNewScheduleDesc(""); setNewScheduleDate("");
@@ -599,7 +598,7 @@ export default function TrainerDashboard() {
   }
 
   async function handleDeleteSchedule(id: string) {
-    try { await supabase.from("schedules").delete().eq("id", id); setSchedules((prev) => prev.filter((s) => s.id !== id)); } catch (e) { console.error("Failed to delete schedule:", e); }
+    try { await supabase.rpc("delete_schedule", { p_id: id }); setSchedules((prev) => prev.filter((s) => s.id !== id)); } catch (e) { console.error("Failed to delete schedule:", e); }
   }
 
   function handleLogout() {
@@ -681,7 +680,7 @@ export default function TrainerDashboard() {
               <div className="td-search td-heading-search">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
                 <input
-                  type="text" placeholder="Search courses…" aria-label="Search courses"
+                  type="text" placeholder="Search courses..." aria-label="Search courses"
                   value={query} onChange={(e) => setQuery(e.target.value)}
                 />
               </div>
@@ -784,7 +783,7 @@ export default function TrainerDashboard() {
               <div style={{ minWidth: 0 }}>
                 <h2 className="td-dialog-title">{attendanceCourse.name}</h2>
                 <p className="td-dialog-sub">
-                  {loadingLearners ? "Loading learners…" : `${assignedLearners.length} learner${assignedLearners.length === 1 ? "" : "s"} enrolled`}
+                  {loadingLearners ? "Loading learners..." : `${assignedLearners.length} learner${assignedLearners.length === 1 ? "" : "s"} enrolled`}
                 </p>
               </div>
               <button className="td-close" onClick={() => setAttendanceCourse(null)} title="Close" aria-label="Close">
@@ -868,7 +867,7 @@ export default function TrainerDashboard() {
                     return (
                       <div className="td-schedrow" key={sch.id}>
                         <div className="td-datesq">
-                          <b>{valid ? d.getDate() : "—"}</b>
+                          <b>{valid ? d.getDate() : "--"}</b>
                           <span>{valid ? d.toLocaleString(undefined, { month: "short" }) : ""}</span>
                         </div>
                         <div className="td-listmeta">
