@@ -1,5 +1,24 @@
 
 // src/database/supabaseCourseSync.ts
+//
+// Medstat Initiative — cloud synchronization
+//
+// Architecture:
+// - Materials: authenticated Render API.
+// - Assignments, fields and submissions: Supabase JSONB document tables.
+// - Schedules and courses: Supabase JSONB document tables.
+//
+// Document-table schema:
+//   id            uuid
+//   tenant_id     text
+//   course_id     text
+//   assignment_id text
+//   data          jsonb
+//   updated_at    timestamptz
+//
+// IMPORTANT:
+// The application uses a custom MedStat JWT, not a Supabase Auth session.
+// Direct Supabase writes therefore depend on the project's RLS policies.
 
 import { supabase, apiFetchAny } from "../auth/supabase";
 import type { Course, CourseMaterial } from "../types";
@@ -7,6 +26,9 @@ import type { Course, CourseMaterial } from "../types";
 export const MATERIALS_TABLE = "course_materials";
 export const SCHEDULE_TABLE = "schedules";
 export const COURSES_TABLE = "courses";
+export const ASSIGNMENTS_TABLE = "assignments";
+export const ASSIGNMENT_FIELDS_TABLE = "assignment_fields";
+export const ASSIGNMENT_SUBMISSIONS_TABLE = "assignment_submissions";
 
 const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
 
@@ -181,6 +203,336 @@ function resolveCourseTenantId(
   const trimmed = tenant.trim();
 
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/* -------------------------------------------------------------------------- */
+/* JSONB DOCUMENT HELPERS                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Converts a local document into JSON-safe data.
+ *
+ * Database identity and synchronization metadata are kept in table columns,
+ * not duplicated inside the JSONB data object.
+ */
+function documentData(
+  entity: Record<string, unknown>,
+): Record<string, unknown> {
+  const excluded = new Set([
+    "id",
+    "tenantId",
+    "tenant_id",
+    "courseId",
+    "course_id",
+    "assignmentId",
+    "assignment_id",
+    "synced",
+    "pendingSync",
+    "syncedAt",
+    "updatedAt",
+    "updated_at",
+  ]);
+
+  const existingData =
+    entity.data && typeof entity.data === "object"
+      ? (entity.data as Record<string, unknown>)
+      : {};
+
+  const result: Record<string, unknown> = { ...existingData };
+
+  for (const [key, value] of Object.entries(entity)) {
+    if (excluded.has(key) || key === "data" || value === undefined) {
+      continue;
+    }
+
+    result[key] =
+      value instanceof Date ? value.toISOString() : value;
+  }
+
+  return result;
+}
+
+/** Resolve and validate the tenant for a document operation. */
+function requireDocumentTenant(
+  tenantId?: string,
+  entityTenantId?: unknown,
+): string {
+  const tenant = resolveCourseTenantId(tenantId);
+
+  if (!tenant) {
+    throw new Error("No usable tenant id for cloud synchronization.");
+  }
+
+  if (
+    typeof entityTenantId === "string" &&
+    entityTenantId.trim() &&
+    entityTenantId.trim() !== tenant
+  ) {
+    throw new Error(
+      "Record belongs to another tenant; refusing cross-tenant synchronization.",
+    );
+  }
+
+  return tenant;
+}
+
+/** Build a standard JSONB document row. */
+function makeDocumentRow(
+  entity: Record<string, unknown>,
+  tenantId: string,
+  assignmentId?: string | null,
+): Record<string, unknown> {
+  const courseId = entity.courseId ?? entity.course_id ?? null;
+
+  return {
+    id: entity.id,
+    tenant_id: tenantId,
+    course_id:
+      courseId == null || courseId === ""
+        ? null
+        : String(courseId),
+    assignment_id:
+      assignmentId ??
+      (entity.assignmentId ?? entity.assignment_id ?? null),
+    data: documentData(entity),
+    updated_at: new Date().toISOString(),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* ASSIGNMENTS                                                                */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Push one assignment to public.assignments.
+ *
+ * Assignment properties are stored in the data JSONB column.
+ */
+export async function pushAssignmentToSupabase(
+  assignment: unknown,
+  tenantId?: string,
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error(
+      "Offline sign-in — assignment changes will be retried when online.",
+    );
+  }
+
+  const entity = (assignment ?? {}) as Record<string, unknown>;
+
+  if (!isUuid(entity.id)) {
+    throw new Error(
+      `Assignment id "${String(entity.id ?? "")}" is not a UUID.`,
+    );
+  }
+
+  const tenant = requireDocumentTenant(
+    tenantId,
+    entity.tenantId ?? entity.tenant_id,
+  );
+
+  const row = makeDocumentRow(entity, tenant);
+
+  const { error } = await supabase
+    .from(ASSIGNMENTS_TABLE)
+    .upsert(row, { onConflict: "id" });
+
+  if (error) {
+    throw new Error(
+      `Assignment sync failed: ${describeError(error)}`,
+    );
+  }
+}
+
+/**
+ * Delete an assignment from public.assignments.
+ * The tenant condition prevents deleting another institution's record.
+ */
+export async function deleteAssignmentFromSupabase(
+  id: string,
+  tenantId?: string,
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error(
+      "Offline sign-in — assignment deletion will be retried when online.",
+    );
+  }
+
+  if (!isUuid(id)) {
+    throw new Error(`Assignment id "${id}" is not a UUID.`);
+  }
+
+  const tenant = requireDocumentTenant(tenantId);
+
+  const { error } = await supabase
+    .from(ASSIGNMENTS_TABLE)
+    .delete()
+    .eq("id", id)
+    .eq("tenant_id", tenant);
+
+  if (error) {
+    throw new Error(
+      `Assignment deletion failed: ${describeError(error)}`,
+    );
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* ASSIGNMENT FIELDS                                                          */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Push assignment fields to public.assignment_fields.
+ *
+ * Each field is stored as a separate JSONB document linked by assignment_id.
+ */
+export async function pushAssignmentFieldsToSupabase(
+  assignmentId: string,
+  tenantId: string,
+  fields: unknown[],
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error(
+      "Offline sign-in — assignment fields will be retried when online.",
+    );
+  }
+
+  if (!assignmentId.trim()) {
+    throw new Error("Assignment id is required for field synchronization.");
+  }
+
+  const tenant = requireDocumentTenant(tenantId);
+
+  if (!Array.isArray(fields) || fields.length === 0) {
+    return;
+  }
+
+  const rows = fields.map((field) => {
+    const entity = (field ?? {}) as Record<string, unknown>;
+
+    if (!isUuid(entity.id)) {
+      throw new Error(
+        `Assignment field id "${String(entity.id ?? "")}" is not a UUID.`,
+      );
+    }
+
+    const fieldAssignmentId =
+      entity.assignmentId ?? entity.assignment_id ?? assignmentId;
+
+    if (String(fieldAssignmentId) !== assignmentId) {
+      throw new Error(
+        "Assignment field references a different assignment.",
+      );
+    }
+
+    return makeDocumentRow(
+      entity,
+      tenant,
+      assignmentId,
+    );
+  });
+
+  const { error } = await supabase
+    .from(ASSIGNMENT_FIELDS_TABLE)
+    .upsert(rows, { onConflict: "id" });
+
+  if (error) {
+    throw new Error(
+      `Assignment field sync failed: ${describeError(error)}`,
+    );
+  }
+}
+
+/**
+ * Delete all fields belonging to one assignment in the current tenant.
+ */
+export async function deleteAssignmentFieldsFromSupabase(
+  assignmentId: string,
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error(
+      "Offline sign-in — assignment field deletion will be retried.",
+    );
+  }
+
+  if (!assignmentId.trim()) {
+    throw new Error("Assignment id is required for field deletion.");
+  }
+
+  const tenant = requireDocumentTenant();
+
+  const { error } = await supabase
+    .from(ASSIGNMENT_FIELDS_TABLE)
+    .delete()
+    .eq("assignment_id", assignmentId)
+    .eq("tenant_id", tenant);
+
+  if (error) {
+    throw new Error(
+      `Assignment field deletion failed: ${describeError(error)}`,
+    );
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* ASSIGNMENT SUBMISSIONS                                                     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Push one assignment submission to public.assignment_submissions.
+ *
+ * The submission must already have a UUID id.
+ */
+export async function pushSubmissionToSupabase(
+  submission: unknown,
+  tenantId?: string,
+): Promise<void> {
+  if (isOfflineLogin()) {
+    throw new Error(
+      "Offline sign-in — submission changes will be retried when online.",
+    );
+  }
+
+  const entity = (submission ?? {}) as Record<string, unknown>;
+
+  if (!isUuid(entity.id)) {
+    throw new Error(
+      `Submission id "${String(entity.id ?? "")}" is not a UUID.`,
+    );
+  }
+
+  const assignmentId =
+    entity.assignmentId ?? entity.assignment_id;
+
+  if (
+    typeof assignmentId !== "string" ||
+    !assignmentId.trim()
+  ) {
+    throw new Error(
+      "Submission is missing its assignmentId.",
+    );
+  }
+
+  const tenant = requireDocumentTenant(
+    tenantId,
+    entity.tenantId ?? entity.tenant_id,
+  );
+
+  const row = makeDocumentRow(
+    entity,
+    tenant,
+    assignmentId,
+  );
+
+  const { error } = await supabase
+    .from(ASSIGNMENT_SUBMISSIONS_TABLE)
+    .upsert(row, { onConflict: "id" });
+
+  if (error) {
+    throw new Error(
+      `Submission sync failed: ${describeError(error)}`,
+    );
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
