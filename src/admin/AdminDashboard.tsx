@@ -1,4 +1,4 @@
-// src/admin/AdminDashboard.tsx — Material You (Android) responsive rewrite
+// src/admin/AdminDashboard.tsx -- Material You (Android) responsive rewrite
 // ----------------------------------------------------------------------------
 
 import { useEffect, useState } from "react";
@@ -6,10 +6,10 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } fr
 import { useNavigate } from "react-router-dom";
 import { supabase } from "../auth/supabase";
 import { db } from "../database/db";
-import { getUsers } from "../database/userDB";
-import { getCourses } from "../database/courseDB";
+import { getUsersDetailed } from "../database/userDB";
+import { getCourses, pullEnrollmentsFromCloud } from "../database/courseDB";
 import { pullRemoteSmsLogs, syncUnsyncedSmsLogs } from "../database/smsLogDB";
-// Shape-aware courses pull (doc-store { data jsonb } vs relational) — the
+// Shape-aware courses pull (doc-store { data jsonb } vs relational) -- the
 // dashboard must NOT filter courses on columns that do not exist in the cloud.
 import { fetchCoursesFromSupabase } from "../database/supabaseCourseSync";
 // MTN PREPAID WALLET: prepaid balance data layer (same JWT as the rest of the app)
@@ -104,16 +104,16 @@ const cardBase: CSSProperties = {
 };
 
 /* ============================================================================
-   GLOBAL RESPONSIVE STYLESHEET — injected once per dashboard mount.
+   GLOBAL RESPONSIVE STYLESHEET -- injected once per dashboard mount.
    Plain CSS (no interpolation) so it stays a single constant string.
 
    Breakpoint ladder (Android device classes):
-     base    ≤479px  phones portrait            stats 2-col, everything 1-col
+     base    <=479px  phones portrait            stats 2-col, everything 1-col
      480px           large phones / landscape   stats 3-col
      600px           phablets                   hero switches to one row
      768px           tablets                    stats 4-col, charts 2-col
      1024px          desktop / tablet-landscape stats 7-col, courses 3-col
-     ≤379px          tiny phones                .mdx-hide-xs trims secondary info
+     <=379px          tiny phones                .mdx-hide-xs trims secondary info
    ============================================================================ */
 const GLOBAL_CSS = `
 *, *::before, *::after { box-sizing: border-box; }
@@ -164,7 +164,7 @@ const GLOBAL_CSS = `
 /* keyboard / TalkBack focus ring */
 .mdx-btn:focus-visible, .mdx-tap:focus-visible { outline: 2px solid #1A73E8; outline-offset: 2px; }
 
-/* ---------- stat grid: 2 → 3 → 4 → 7 columns ---------- */
+/* ---------- stat grid: 2 -> 3 -> 4 -> 7 columns ---------- */
 .mdx-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding-top: 14px; }
 @media (min-width: 480px) { .mdx-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; padding-top: 16px; } }
 @media (min-width: 768px) { .mdx-stats { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
@@ -180,7 +180,7 @@ const GLOBAL_CSS = `
 @media (min-width: 480px) { .mdx-stat-value { font-size: 18px; } }
 @media (min-width: 1024px) { .mdx-stat-value { font-size: 17px; } }
 
-/* ---------- chart grid: 1 → 2 columns ---------- */
+/* ---------- chart grid: 1 -> 2 columns ---------- */
 .mdx-charts { display: grid; grid-template-columns: 1fr; gap: 12px; padding-top: 16px; }
 @media (min-width: 768px) { .mdx-charts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding-top: 20px; } }
 .mdx-chartcard { padding: 14px 16px; }
@@ -222,7 +222,7 @@ const GLOBAL_CSS = `
 .mdx-row-title { font-size: 14px; font-weight: 500; color: #202124; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .mdx-row-sub { font-size: 13px; color: #5F6368; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* ---------- courses grid: 1 → 2 → 3 columns ---------- */
+/* ---------- courses grid: 1 -> 2 -> 3 columns ---------- */
 .mdx-courses { display: grid; grid-template-columns: 1fr; gap: 12px; }
 @media (min-width: 600px) { .mdx-courses { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; } }
 @media (min-width: 1024px) { .mdx-courses { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
@@ -234,7 +234,7 @@ const GLOBAL_CSS = `
 .mdx-chip { border-radius: 10px; padding: 8px 10px; min-width: 0; }
 @media (min-width: 768px) { .mdx-chip { padding: 8px 12px; } }
 
-/* ---------- tiny-phone tier (≤379px, incl. foldables' cover screens) ------- */
+/* ---------- tiny-phone tier (<=379px, incl. foldables' cover screens) ------- */
 @media (max-width: 379px) {
   .mdx-hide-xs { display: none !important; }
   .mdx-row { padding: 12px; gap: 10px; }
@@ -281,7 +281,7 @@ function getAvatarColor(str: string) {
 }
 
 /** Newest-first (createdAt camelCase locally, created_at from Supabase).
- *  Keeps "Recent Users" showing genuinely recent accounts — without this a
+ *  Keeps "Recent Users" showing genuinely recent accounts -- without this a
  *  just-created user could sit beyond the first 5 rows and never be seen. */
 function sortUsersByCreatedDesc(arr: any[]): any[] {
   return [...arr].sort((a, b) => {
@@ -303,7 +303,7 @@ function calculateDuration(startDate: string, endDate: string) {
   const y = Math.floor(diffDays / 365); return `${y} year${y > 1 ? "s" : ""}`;
 }
 
-/** Keyboard activation for tappable cards/rows — TalkBack + physical-keyboard
+/** Keyboard activation for tappable cards/rows -- TalkBack + physical-keyboard
  *  users get the same action as a pointer tap (Android a11y parity). */
 function pressActivates(onClick?: () => void) {
   if (!onClick) return undefined;
@@ -441,7 +441,7 @@ const BarChart = ({ data, colors }: any) => {
   );
 };
 
-/** Smooth area trend chart — SVG line (stretched) + perfectly round HTML dots overlay */
+/** Smooth area trend chart -- SVG line (stretched) + perfectly round HTML dots overlay */
 const TrendChart = ({ data, color, gradientId, emptyText }: {
   data: { day: string; value: number }[]; color: string; gradientId: string; emptyText?: string;
 }) => {
@@ -542,9 +542,9 @@ export default function AdminDashboard() {
   const [allUsers, setAllUsers] = useState<any[]>([]);
   const [allCourses, setAllCourses] = useState<any[]>([]);
   const [allSchedules, setAllSchedules] = useState<any[]>([]);
-  // Active enrollment rows (course_id / user_id / role) — the enrollments
+  // Active enrollment rows (course_id / user_id / role) -- the enrollments
   // table is the source of truth for which trainees and trainers belong to
-  // which course. Empty (offline / pre-refresh) → course chips fall back to
+  // which course. Empty (offline / pre-refresh) -> course chips fall back to
   // the legacy users.assigned_courses scan.
   const [enrollments, setEnrollments] = useState<any[]>([]);
   const [smsStats, setSmsStats] = useState({ totalThisMonth: 0, last7Days: [] as { day: string; value: number }[] });
@@ -555,34 +555,53 @@ export default function AdminDashboard() {
     async function loadDashboardData() {
       try {
         const currentUser = JSON.parse(localStorage.getItem("currentUser") || "{}");
-        const tenantId = currentUser?.tenantId;
+        const tenantId =
+          currentUser?.tenantId || currentUser?.tenant_id || "";
 
         let localUsers: any[] = [];
         let localCourses: any[] = [];
         let localSchedules: any[] = [];
 
-        // STEP 1: Load from Local DB FIRST (Instant Load — offline-first).
-        // The three Dexie reads run in PARALLEL — the sequential awaits made
-        // the first paint wait for users AND THEN courses AND THEN schedules;
-        // each failure stays a per-item empty array, exactly as before.
+        // STEP 1: Local-first instant paint -- Dexie only, no network. Each
+        // read is independent; a failure leaves that item as []. Users are
+        // normalized to the camelCase fields the render expects (profilePic /
+        // assignedCourses) so cloud-cached snake_case rows render identically
+        // to locally-created ones. The authoritative RPC refresh is STEP 2.
+        // getUsersDetailed is NOT used here on purpose: it is RPC-first, and
+        // the old getUsers() (no tenant) called fetch_tenant_users('') which
+        // matched no rows -- reading Dexie directly keeps the first paint both
+        // instant AND non-empty on a warm device.
         try {
-          const [users, courses, schedules] = await Promise.all([
-            getUsers().catch(() => [] as any[]),
+          const [rawUsers, courses, schedules] = await Promise.all([
+            (db as any).users.toArray().catch(() => [] as any[]),
             getCourses().catch(() => [] as any[]),
             db.schedules.toArray().catch(() => [] as any[]),
           ]);
-          localUsers = users;
+          localUsers = rawUsers
+            .filter(
+              (u: any) =>
+                (!tenantId ||
+                  u.tenant_id === tenantId ||
+                  u.tenantId === tenantId) &&
+                u.role !== "admin" &&
+                !u.deleted_at,
+            )
+            .map((u: any) => ({
+              ...u,
+              assignedCourses: u.assignedCourses ?? u.assigned_courses ?? [],
+              profilePic: u.profilePic ?? u.profile_pic ?? null,
+            }));
           localCourses = courses;
           localSchedules = schedules;
-        } catch (e) { console.warn("Local DB fetch failed", e); }
+        } catch (e) {
+          console.warn("Local DB fetch failed", e);
+        }
 
-        const nonAdminUsers = localUsers.filter((u: any) => u.role !== "admin");
-
-        setAllUsers(sortUsersByCreatedDesc(nonAdminUsers));
+        setAllUsers(sortUsersByCreatedDesc(localUsers));
         setAllCourses(localCourses);
         setAllSchedules(localSchedules);
 
-        // SMS stats — read from local Dexie (cloud logs get merged into it below).
+        // SMS stats -- read from local Dexie (cloud logs get merged into it below).
         // Wrapped in a reusable fn so it can re-run after the cloud merge.
         const refreshSmsStats = async () => {
           let logs: any[] = [];
@@ -610,64 +629,50 @@ export default function AdminDashboard() {
 
         setIsLoading(false);
 
-        // STEP 2: Silently refresh from Supabase in the background
+        // STEP 2: Authoritative background refresh from Supabase.
+        // The browser client runs as the ANON role (MedStat tokens, not
+        // Supabase Auth), so direct .from() reads on users / enrollments
+        // return ZERO rows under the TO authenticated RLS policies -- and
+        // because [] carries no error, the old `length > 0` / `if (er)`
+        // guards silently skipped the set-state call, leaving trainers,
+        // trainees and the enrollment-backed course chips empty. Every
+        // refresh below goes through the SECURITY DEFINER RPCs
+        // (fetch_tenant_users / fetch_enrollments / fetch_courses) that
+        // bypass RLS with an explicit, validated tenant parameter -- the
+        // same pattern userDB and courseDB already use.
         if (tenantId && navigator.onLine) {
-          // MTN PREPAID WALLET: tiny independent read — runs in parallel with
+          // MTN PREPAID WALLET: tiny independent read -- runs in parallel with
           // the Supabase refresh; failure (offline, not provisioned yet) just
           // leaves the card neutral, never blocks the dashboard.
           fetchWallet().then(setWallet).catch(() => { /* wallet stays null */ });
 
-          // All four cloud refreshes run IN PARALLEL now. They used to be
-          // strictly sequential (users → courses → schedules → SMS), so the
-          // courses list could not even START until the users query had fully
-          // finished — a wasted round trip on every dashboard load. Each
-          // refresh keeps its own try/catch (one failure never blocks the
-          // others) and allSettled never gates the page on any of them.
+          // All five cloud refreshes run IN PARALLEL. Each keeps its own
+          // try/catch (one failure never blocks the others) and allSettled
+          // never gates the page on any of them.
           const refreshUsers = async () => {
-            // Users — the users table IS relational (has deleted_at), so this
-            // direct query stays. Guarded so a failure can't kill the rest.
+            // Users -- via the fetch_tenant_users SECURITY DEFINER RPC.
+            // getUsersDetailed does the RPC call, strips the password
+            // server-side, filters deleted_at + tombstones, merges local
+            // pending (synced:false) rows, and normalizes to the camelCase
+            // shape the render expects. Replaces the old direct
+            // .from("users") read that returned [] under anon RLS.
             try {
-              const usersRes = await supabase
-                .from("users")
-                .select("*")
-                .eq("tenant_id", tenantId)
-                .is("deleted_at", null);
-
-              if (usersRes.data && usersRes.data.length > 0) {
-                const mappedUsers = usersRes.data.map((u: any) => ({
-                  ...u,
-                  assignedCourses: u.assigned_courses || [],
-                  profilePic: u.profile_pic,
-                  tuitionType: u.tuition_type,
-                }));
-                const mappedNonAdmin = mappedUsers.filter((u: any) => u.role !== "admin");
-
-                // MERGE remote + local instead of replacing local with remote.
-                // A newly created user whose cloud upsert failed (offline / API
-                // cold-start) must not vanish from the dashboard. Remote wins
-                // for known ids; local users not yet synced (cloud confirm
-                // still pending) always stay visible.
-                const remoteUserIds = new Set(mappedNonAdmin.map((u: any) => u.id));
-                const pendingLocalUsers = nonAdminUsers.filter(
-                  (u: any) => !u.synced && !remoteUserIds.has(u.id)
-                );
-                setAllUsers(sortUsersByCreatedDesc([...mappedNonAdmin, ...pendingLocalUsers]));
-              } else if (usersRes.error) {
-                console.warn("Dashboard user refresh failed, keeping local DB", usersRes.error.message);
-              }
+              const { users } = await getUsersDetailed(tenantId);
+              const nonAdmin = users.filter((u: any) => u.role !== "admin");
+              setAllUsers(sortUsersByCreatedDesc(nonAdmin));
             } catch (e) {
               console.warn("Dashboard user refresh threw, keeping local DB", e);
             }
           };
 
           const refreshCourses = async () => {
-            // Courses — SHAPE-AWARE pull (supabaseCourseSync v5). The cloud
+            // Courses -- SHAPE-AWARE pull (supabaseCourseSync v5). The cloud
             // public.courses table is doc-store { id, tenant_id, course_id,
             // data jsonb, updated_at } with NO deleted_at / created_at columns,
             // so the old `select("*").is("deleted_at", null)` answered 400 on
             // every dashboard load. fetchCoursesFromSupabase filters soft-
             // deletes itself (relational deleted_at OR data.deleted_at) and
-            // returns local-shape courses — or null offline (local stays).
+            // returns local-shape courses -- or null offline (local stays).
             try {
               const cloudCourses = await fetchCoursesFromSupabase(tenantId);
               if (cloudCourses && cloudCourses.length > 0) {
@@ -683,9 +688,18 @@ export default function AdminDashboard() {
           };
 
           const refreshSchedules = async () => {
-            // Schedules — map BOTH table shapes. Doc-store schedule rows carry
+            // Schedules -- map BOTH table shapes. Doc-store schedule rows carry
             // everything inside `data` (no scheduled_at / created_at columns),
             // relational rows are the schedule itself.
+            //
+            // NOTE: there is no fetch_schedules SECURITY DEFINER RPC yet, so
+            // this direct .from("schedules") read returns [] under anon RLS
+            // (length 0 -> the local schedules from STEP 1 are kept, which is
+            // why the Schedules card works on a warm device but is empty on a
+            // fresh one). To populate schedules on a fresh device, add a
+            // fetch_schedules RPC in anon-cloud-rpc.sql mirroring
+            // fetch_courses and call it here. Until then, schedules are
+            // local-only.
             try {
               const { data: schedData } = await supabase
                 .from("schedules")
@@ -708,24 +722,47 @@ export default function AdminDashboard() {
                       src.createdAt ?? src.created_at ?? s.updated_at,
                   };
                 });
-                setAllSchedules(mappedSchedules);
+                // Merge: keep local pending (synced:false) schedules not in
+                // the remote set so an offline-created schedule is never lost.
+                const remoteIds = new Set(mappedSchedules.map((s: any) => s.id));
+                const pendingLocal = localSchedules.filter(
+                  (s: any) => s.synced === false && !remoteIds.has(s.id),
+                );
+                setAllSchedules([...mappedSchedules, ...pendingLocal]);
               }
             } catch (e) { /* schedules table may not exist */ }
           };
 
           const refreshEnrollments = async () => {
-            // ENROLLMENTS = source of truth for course → trainee / trainer
-            // assignment. Minimal columns, active + non-deleted rows only.
+            // ENROLLMENTS = source of truth for course -> trainee / trainer
+            // assignment. Pulled via the fetch_enrollments SECURITY DEFINER
+            // RPC and merged into Dexie (tombstone + pending-delete guarded),
+            // then read back locally. The old direct .from("enrollments")
+            // read returned [] under anon RLS -- and because [] is truthy,
+            // setEnrollments([]) wiped the chips' source of truth and forced
+            // the course cards onto the unreliable users.assigned_courses
+            // fallback (which labels trainers as trainee / NULL).
+            //
+            // pullEnrollmentsFromCloud stores camelCase keys (courseId /
+            // userId); the course-card chip logic below reads snake_case
+            // (course_id / user_id), so the read-back is mapped to the shape
+            // the render expects. Active rows only, mirroring the old filter.
             try {
-              const { data: er } = await supabase
-                .from("enrollments")
-                .select("course_id, user_id, role")
-                .eq("tenant_id", tenantId)
-                .eq("status", "active")
-                .is("deleted_at", null)
-                .limit(10000);
-              if (er) setEnrollments(er);
-            } catch (e) { /* best-effort — chips fall back to assigned_courses */ }
+              await pullEnrollmentsFromCloud(tenantId);
+              const rows = await (db as any).enrollments
+                .toArray()
+                .catch(() => [] as any[]);
+              const er = rows
+                .filter((e: any) =>
+                  String(e?.status || "active").toLowerCase() === "active",
+                )
+                .map((e: any) => ({
+                  course_id: e.courseId ?? e.course_id,
+                  user_id: e.userId ?? e.user_id,
+                  role: e.role,
+                }));
+              setEnrollments(er);
+            } catch (e) { /* best-effort -- chips fall back to assigned_courses */ }
           };
 
           const refreshSms = async () => {
@@ -757,9 +794,9 @@ export default function AdminDashboard() {
   const totalOutstanding = totalExpected - totalPaid;
 
   // MTN PREPAID WALLET: health buckets for the balance card
-  //   red    → 0 UGX (prepaid stopped, SMS will 402)
-  //   orange → at or under low_balance_threshold_ugx (top up soon)
-  //   green  → healthy
+  //   red    -> 0 UGX (prepaid stopped, SMS will 402)
+  //   orange -> at or under low_balance_threshold_ugx (top up soon)
+  //   green  -> healthy
   const walletThreshold = wallet?.low_balance_threshold_ugx ?? 0;
   const walletEmpty = !!wallet && wallet.balance_ugx <= 0;
   const walletLow = !!wallet && !walletEmpty && wallet.balance_ugx <= walletThreshold;
@@ -837,18 +874,18 @@ export default function AdminDashboard() {
       hint: totalExpected <= 0 ? "No tuition expected yet" : `Outstanding balance: ${formatCurrency(totalOutstanding)}`,
       icon: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" /></svg>,
     },
-    // MTN PREPAID WALLET: live prepaid balance — click opens /admin/wallet
+    // MTN PREPAID WALLET: live prepaid balance -- click opens /admin/wallet
     {
       label: "Wallet",
       // HARDENED: balance_ugx can be undefined (API shape) or a string (Supabase
-      // bigint columns arrive as text) — Number() makes both render correctly.
-      value: wallet ? `UGX ${formatCompact(Number(wallet.balance_ugx) || 0)}` : "—",
+      // bigint columns arrive as text) -- Number() makes both render correctly.
+      value: wallet ? `UGX ${formatCompact(Number(wallet.balance_ugx) || 0)}` : "--",
       bg: walletBg,
       fg: walletFg,
       valueColor: wallet ? walletFg : undefined,
       hint: wallet
-        ? `Prepaid balance: UGX ${Number(wallet.balance_ugx ?? 0).toLocaleString("en-US")}${walletEmpty ? " — SMS sending is blocked until you top up" : walletLow ? " — below the low-balance threshold, top up soon" : ""}`
-        : "Wallet not loaded yet — open Wallet & Top-up",
+        ? `Prepaid balance: UGX ${Number(wallet.balance_ugx ?? 0).toLocaleString("en-US")}${walletEmpty ? " -- SMS sending is blocked until you top up" : walletLow ? " -- below the low-balance threshold, top up soon" : ""}`
+        : "Wallet not loaded yet -- open Wallet & Top-up",
       onClick: () => navigate("/admin/wallet"),
       icon: <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4" /><path d="M3 5v14a2 2 0 0 0 2 2h16v-5" /><path d="M18 12a2 2 0 0 0 0 4h4v-4Z" /></svg>,
     },
@@ -859,12 +896,12 @@ export default function AdminDashboard() {
       className="mdx-root"
       style={{ width: "100%", minHeight: "100%", background: C.background, fontFamily: font, overflowX: "hidden" }}
     >
-      {/* Responsive MD3 stylesheet — one injection, real media queries */}
+      {/* Responsive MD3 stylesheet -- one injection, real media queries */}
       <style>{GLOBAL_CSS}</style>
 
       <div className="mdx-page">
 
-        {/* ===== HERO — greeting bar (stacks on phones, one row from 600px) ===== */}
+        {/* ===== HERO -- greeting bar (stacks on phones, one row from 600px) ===== */}
         <section className="mdx-card mdx-hero mdx-anim">
           <div className="mdx-hero-top">
             {/* Blue accent circle */}
@@ -881,15 +918,15 @@ export default function AdminDashboard() {
               </div>
             </div>
           </div>
-          {/* MTN PREPAID WALLET: quick action → /admin/wallet (STK-push top-up).
-              Full-width tap target on phones, inline pill on ≥600px. */}
+          {/* MTN PREPAID WALLET: quick action -> /admin/wallet (STK-push top-up).
+              Full-width tap target on phones, inline pill on >=600px. */}
           <button onClick={() => navigate("/admin/wallet")} className="mdx-btn mdx-btn-primary mdx-hero-action">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12V7H5a2 2 0 0 1 0-4h14v4" /><path d="M3 5v14a2 2 0 0 0 2 2h16v-5" /><path d="M18 12a2 2 0 0 0 0 4h4v-4Z" /></svg>
             Wallet &amp; Top-up
           </button>
         </section>
 
-        {/* ===== STAT CARDS — 2-col phone · 3-col large phone · 4-col tablet · 7-col desktop ===== */}
+        {/* ===== STAT CARDS -- 2-col phone * 3-col large phone * 4-col tablet * 7-col desktop ===== */}
         <div className="mdx-stats">
           {isLoading
             ? Array.from({ length: 7 }).map((_, i) => <SkeletonStat key={i} />)
@@ -898,7 +935,7 @@ export default function AdminDashboard() {
             ))}
         </div>
 
-        {/* ===== CHARTS — 1-col mobile, 2-col from 768px ===== */}
+        {/* ===== CHARTS -- 1-col mobile, 2-col from 768px ===== */}
         <div className="mdx-charts">
           {isLoading ? (
             <><SkeletonChart /><SkeletonChart /><SkeletonChart /><SkeletonChart /></>
@@ -919,14 +956,14 @@ export default function AdminDashboard() {
                 <TrendChart data={scheduleWeekData} color={C.primary} gradientId="gradSchedules" emptyText="No schedules this week" />
               </ChartCard>
 
-              <ChartCard title="SMS — Last 7 Days" chip={smsStats.totalThisMonth} chipColor={C.green}>
+              <ChartCard title="SMS -- Last 7 Days" chip={smsStats.totalThisMonth} chipColor={C.green}>
                 <TrendChart data={smsStats.last7Days} color={C.green} gradientId="gradSms" emptyText="No SMS activity this week" />
               </ChartCard>
             </>
           )}
         </div>
 
-        {/* ===== RECENT USERS — 56dp Material rows; tuition + chevron trimmed on tiny phones ===== */}
+        {/* ===== RECENT USERS -- 56dp Material rows; tuition + chevron trimmed on tiny phones ===== */}
         <SectionHeader title="Recent Users" onViewAll={() => navigate("/admin/users")} />
         {isLoading ? (
           <SkeletonList rows={4} />
@@ -991,7 +1028,7 @@ export default function AdminDashboard() {
           </div>
         )}
 
-        {/* ===== COURSES — 1-col mobile · 2-col phablet/tablet · 3-col desktop ===== */}
+        {/* ===== COURSES -- 1-col mobile * 2-col phablet/tablet * 3-col desktop ===== */}
         <SectionHeader title="Courses" onViewAll={() => navigate("/admin/courses")} />
         {isLoading ? (
           <SkeletonList rows={3} />
@@ -1043,7 +1080,7 @@ export default function AdminDashboard() {
                     </div>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke={C.outlineVariant} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}><polyline points="9 18 15 12 9 6" /></svg>
                   </div>
-                  {/* MD3 tonal chip grid — 2×2 on phones, 4-across from 480px */}
+                  {/* MD3 tonal chip grid -- 2x2 on phones, 4-across from 480px */}
                   <div className="mdx-chipgrid">
                     {[
                       { label: "Trainer", value: courseTrainer?.username || "None", bg: C.purpleBg, fg: C.purple },
