@@ -16,15 +16,21 @@
 //   Word / PowerPoint / Excel → Microsoft's Office web viewer (needs the
 //            file's public http URL; embedded base64 copies cannot be
 //            fetched by that service)
-//   anything else / no URL → a neutral placeholder with NO file details
+//   anything else / no URL → SCREEN-SHARE FALLBACK (Teams-style):
+//            when the host is sharing their screen (props.screenShareStream),
+//            the live screen track is shown in place of the file; otherwise
+//            a neutral placeholder invites the host to start a screen share
+//            so the file can be shown from its native app. This is how files
+//            that LiveClass can't open (.psd, .fig, .dwg, .zip, …) are shown
+//            to the class — just like Microsoft Teams.
 //
-// Drop-in compatible with the previous component: same two props
-// (material, page), used by TrainerLiveClassroom and the trainee
-// Classroom.
+// Drop-in compatible with the previous component: the two original props
+// (material, page) are unchanged; screenShareStream and onRequestShare are
+// optional and only consumed by the host classroom.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import type { CourseMaterial } from "../types";
 
 /* Material Design 3 (Material You) light scheme — same tokens as
@@ -66,8 +72,19 @@ function classify(m: CourseMaterial | null): Kind {
 }
 
 /* ── Neutral placeholder — deliberately shows NO file name / title and no
-      open/download wording, per the live-classroom content contract. ── */
-function Placeholder({ icon, message }: { icon: ReactNode; message: string }) {
+      open/download wording, per the live-classroom content contract.
+      When `shareAction` is supplied (host side) it becomes a Teams-style
+      "Share screen" CTA so a file LiveClass can't render can still be
+      shown to everyone from its native app. ── */
+function Placeholder({
+  icon,
+  message,
+  shareAction,
+}: {
+  icon: ReactNode;
+  message: string;
+  shareAction?: { label: string; onClick: () => void; busy?: boolean };
+}) {
   return (
     <div
       style={{
@@ -101,6 +118,33 @@ function Placeholder({ icon, message }: { icon: ReactNode; message: string }) {
       <p style={{ margin: 0, fontSize: 13.5, fontWeight: 500, color: C.onSurfaceVariant, maxWidth: 380, lineHeight: 1.55 }}>
         {message}
       </p>
+      {shareAction && (
+        <button
+          onClick={shareAction.onClick}
+          disabled={shareAction.busy}
+          style={{
+            marginTop: 4,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "10px 18px",
+            borderRadius: 999,
+            border: "none",
+            background: shareAction.busy ? C.surfaceVariant : C.primary,
+            color: shareAction.busy ? C.onSurfaceVariant : "#FFFFFF",
+            fontSize: 13.5,
+            fontWeight: 600,
+            cursor: shareAction.busy ? "default" : "pointer",
+            boxShadow: shareAction.busy
+              ? "none"
+              : "0 1px 2px rgba(11,87,208,0.25), 0 2px 6px rgba(11,87,208,0.18)",
+            opacity: shareAction.busy ? 0.7 : 1,
+          }}
+        >
+          <ShareIcon />
+          {shareAction.busy ? "Starting…" : shareAction.label}
+        </button>
+      )}
     </div>
   );
 }
@@ -218,6 +262,90 @@ function OfficePane({ material }: { material: CourseMaterial }) {
   );
 }
 
+/* ── Screen-share pane (Teams-style fallback) ── shown when the current
+      material can't be rendered inline. The host's screen track is bound
+      to a <video> here; trainees receive the same track over Daily and
+      their own LiveClassView binds the remote track the same way. ── */
+function ScreenSharePane({
+  stream,
+  isHost,
+  onRequestShare,
+  shareBusy,
+}: {
+  stream: MediaStream | null;
+  isHost: boolean;
+  onRequestShare?: () => void;
+  shareBusy?: boolean;
+}) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+
+  /* Bind the live MediaStream once per stream. Re-assigning srcObject on
+     every render restarts the element — guard with an effect. */
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (stream) {
+      el.srcObject = stream;
+      el.play().catch(() => {});
+    }
+    return () => {
+      if (el) el.srcObject = null;
+    };
+  }, [stream]);
+
+  if (stream) {
+    return (
+      <div style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0, background: "#000000", position: "relative" }}>
+        <video
+          ref={videoRef}
+          autoPlay
+          playsInline
+          muted /* host hears themselves via Daily audio; trainees hear via DailyAudio */
+          style={{ flex: 1, width: "100%", height: "100%", objectFit: "contain", background: "#000000" }}
+        />
+        <div
+          style={{
+            position: "absolute",
+            top: 10,
+            left: 10,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 7,
+            padding: "5px 11px",
+            borderRadius: 999,
+            background: "rgba(0,0,0,0.6)",
+            color: "#FFFFFF",
+            fontSize: 12,
+            fontWeight: 600,
+            backdropFilter: "blur(6px)",
+            WebkitBackdropFilter: "blur(6px)",
+          }}
+        >
+          <span style={{ width: 7, height: 7, borderRadius: "50%", background: "#34C759", animation: "lcvPulse 1.6s ease infinite" }} />
+          Screen share
+        </div>
+      </div>
+    );
+  }
+
+  /* No stream yet — invite the host to start one. Trainees simply wait. */
+  return (
+    <Placeholder
+      icon={<ScreenIcon />}
+      message={
+        isHost
+          ? "This file can’t open in LiveClass. Share your screen so the class can see it from its own app — like Microsoft Teams."
+          : "The trainer is about to share their screen to show this file."
+      }
+      shareAction={
+        isHost && onRequestShare
+          ? { label: "Share screen", onClick: onRequestShare, busy: shareBusy }
+          : undefined
+      }
+    />
+  );
+}
+
 /* MD3 outline icons. */
 function PageIcon() {
   return (
@@ -236,16 +364,77 @@ function SlideIcon() {
     </svg>
   );
 }
+function ShareIcon() {
+  return (
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2" y="4" width="20" height="13" rx="2" />
+      <path d="M8 21h8M12 17v4" />
+    </svg>
+  );
+}
+function ScreenIcon() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="2" y="4" width="20" height="13" rx="2" />
+      <path d="M8 21h8M12 17v4" />
+    </svg>
+  );
+}
+
+/* Style for the host-side "Stop sharing" pill — only present while a screen
+   share is live, so trainees never see it. */
+const stopPillStyle: CSSProperties = {
+  position: "absolute",
+  top: 10,
+  right: 10,
+  display: "inline-flex",
+  alignItems: "center",
+  gap: 7,
+  padding: "6px 12px",
+  borderRadius: 999,
+  background: "#FF3B30",
+  color: "#FFFFFF",
+  border: "none",
+  fontSize: 12.5,
+  fontWeight: 600,
+  cursor: "pointer",
+  boxShadow: "0 2px 8px rgba(255,59,48,0.35)",
+  zIndex: 5,
+};
 
 export default function LiveClassView({
   material,
   page = 1,
+  screenShareStream = null,
+  isHost = false,
+  shareBusy = false,
+  onRequestShare,
+  onStopShare,
 }: {
   material?: CourseMaterial | null;
   page?: number;
+  /* Teams-style screen-share fallback: when set, the live screen track is
+     shown INSTEAD of any non-renderable material. Inline-renderable kinds
+     (pdf/image/video/audio/office-with-url) still render normally even if
+     a share is active — only the "none"/failed kinds fall back to it. */
+  screenShareStream?: MediaStream | null;
+  isHost?: boolean;
+  shareBusy?: boolean;
+  onRequestShare?: () => void;
+  onStopShare?: () => void;
 }) {
   const m = material ?? null;
   const kind = classify(m);
+
+  /* A material that LiveClass CAN render inline always wins — the screen
+     share only fills in for the "none" (unknown/unsupported) and failed
+     cases, exactly the Teams behavior. */
+  const useScreenShare = kind === "none" || kind === "office";
+  /* Office with a public URL renders fine; only Office WITHOUT a URL (e.g.
+     base64 / offline copy) falls back to screen share. */
+  const officeHasUrl = kind === "office" && isHttpUrl(m?.fileUrl);
+  const showScreenShare = useScreenShare && !officeHasUrl;
+
   return (
     <div
       style={{
@@ -256,11 +445,21 @@ export default function LiveClassView({
         minWidth: 0,
         minHeight: 0,
         fontFamily: FONT,
+        position: "relative",
       }}
     >
-      <style>{`@keyframes lcvSlide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } }`}</style>
-      {kind === "pdf" && m && <PdfPane material={m} page={page} />}
-      {kind === "image" && m && (
+      <style>{`@keyframes lcvSlide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } } @keyframes lcvPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }`}</style>
+
+      {showScreenShare ? (
+        <ScreenSharePane
+          stream={screenShareStream ?? null}
+          isHost={isHost}
+          onRequestShare={onRequestShare}
+          shareBusy={shareBusy}
+        />
+      ) : kind === "pdf" && m ? (
+        <PdfPane material={m} page={page} />
+      ) : kind === "image" && m ? (
         <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", padding: 12, minWidth: 0, minHeight: 0 }}>
           <img
             src={String(m.fileUrl ?? "")}
@@ -268,13 +467,11 @@ export default function LiveClassView({
             style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", borderRadius: 6 }}
           />
         </div>
-      )}
-      {kind === "video" && m && (
+      ) : kind === "video" && m ? (
         <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", background: "#000000", minWidth: 0, minHeight: 0 }}>
           <video controls playsInline src={String(m.fileUrl ?? "")} style={{ maxWidth: "100%", maxHeight: "100%" }} />
         </div>
-      )}
-      {kind === "audio" && m && (
+      ) : kind === "audio" && m ? (
         <div style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", padding: 24, minWidth: 0, minHeight: 0 }}>
           <div
             style={{
@@ -293,14 +490,26 @@ export default function LiveClassView({
             <audio controls src={String(m.fileUrl ?? "")} style={{ width: 300, maxWidth: "70vw" }} />
           </div>
         </div>
-      )}
-      {kind === "office" && m && <OfficePane material={m} />}
-      {kind === "none" && (
+      ) : kind === "office" && m ? (
+        <OfficePane material={m} />
+      ) : (
         <Placeholder
           icon={<PageIcon />}
           message={m ? "This page type is not shown in the live view yet." : "Nothing is being presented right now."}
         />
       )}
+
+      {/* Host-only "Stop sharing" pill — sits over the screen-share pane
+          while a share is live, so the trainer can end it in one tap. */}
+      {isHost && showScreenShare && screenShareStream && onStopShare && (
+        <button onClick={onStopShare} style={stopPillStyle} title="Stop screen share">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+          </svg>
+          Stop sharing
+        </button>
+      )}
     </div>
   );
 }
+

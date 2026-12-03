@@ -120,6 +120,14 @@ export default function Classroom() {
   const [audioError, setAudioError] = useState(false);
   const [trainerVideoTrack, setTrainerVideoTrack] = useState<MediaStreamTrack | null>(null);
   const [localVideoTrack, setLocalVideoTrack] = useState<MediaStreamTrack | null>(null);
+  /* ── Screen-share receive (Teams-style) ── When the trainer shares their
+     screen, Daily delivers the remote screen track here. We wrap it in a
+     MediaStream and hand it to LiveClassView via screenShareStream so the
+     class sees the trainer's screen in the content pane (instead of the
+     file LiveClass can't render). isHost is always false on this side, so
+     the trainee never sees Share/Stop controls — only the live share. */
+  const [trainerScreenStream, setTrainerScreenStream] = useState<MediaStream | null>(null);
+  const trainerScreenTrackRef = useRef<MediaStreamTrack | null>(null);
   // Guards against double-join races (StrictMode mounts the auto-join effect twice)
   const joiningRef = useRef(false);
 
@@ -139,6 +147,16 @@ export default function Classroom() {
   useDailyEvent("track-started", (event: any) => {
     if (event.participant?.local && event.track?.kind === "video") setLocalVideoTrack(event.track as MediaStreamTrack);
     if (!event.participant?.local && event.track?.kind === "video") setTrainerVideoTrack(event.track as MediaStreamTrack);
+    // Screen share (Teams-style): the trainer broadcasts a screen track;
+    // Daily delivers it with track.kind === "screen". Wrap it in a
+    // MediaStream for LiveClassView so the class sees the trainer's screen
+    // in the content pane — the file LiveClass can't open inline is shown
+    // from its native app on the trainer's machine, mirrored to everyone.
+    if (!event.participant?.local && (event.track?.kind === "screen" || event.track?.screenTrack)) {
+      const track = event.track as MediaStreamTrack;
+      trainerScreenTrackRef.current = track;
+      setTrainerScreenStream(new MediaStream([track]));
+    }
     // Audio proof lines: remote = the trainer's voice ARRIVED (DailyAudio
     // renders it — you should hear them now); local = your own mic is live.
     // Without these, "I hear nobody" was indistinguishable from "no audio
@@ -151,6 +169,12 @@ export default function Classroom() {
   useDailyEvent("track-stopped", (event: any) => {
     if (event.participant?.local && event.track?.kind === "video") setLocalVideoTrack(null);
     if (!event.participant?.local && event.track?.kind === "video") setTrainerVideoTrack(null);
+    // Trainer stopped sharing (or ended the call): drop the screen stream
+    // so LiveClassView returns to its normal placeholder/file rendering.
+    if (!event.participant?.local && (event.track?.kind === "screen" || event.track?.screenTrack)) {
+      trainerScreenTrackRef.current = null;
+      setTrainerScreenStream(null);
+    }
   });
 
   /* Chrome/Safari block UNMUTED audio autoplay until the page has seen a
@@ -546,7 +570,15 @@ export default function Classroom() {
   }
 
   async function exitClassroom() {
-    if (daily && isVoiceJoined) { try { await daily.leave(); } catch (e) {} }
+    if (daily && isVoiceJoined) {
+      // Clear any screen-share state before leaving — daily.leave() fires
+      // track-stopped, but dropping it explicitly guarantees no stale frame
+      // is shown for a frame or two during teardown.
+      const t = trainerScreenTrackRef.current; if (t) { try { t.stop(); } catch {} }
+      trainerScreenTrackRef.current = null;
+      setTrainerScreenStream(null);
+      try { await daily.leave(); } catch (e) {}
+    }
     localStorage.removeItem("activeAttendanceCourseId");
     if (dbUser?.id && courseId) { db.activeAttendances.where("userId").equals(dbUser.id).delete().catch(() => {}); supabase.from("active_attendances").delete().eq("user_id", dbUser.id).eq("course_id", courseId).then(() => {}, () => {}); supabase.from("raised_hands").delete().eq("user_id", dbUser.id).eq("course_id", courseId).then(() => {}, () => {}); } // FIX: Dexie delete by userId index, not the random row id
     navigate("/user");
@@ -600,7 +632,20 @@ export default function Classroom() {
             {/* LiveClassView renders ONLY the content — no material title,
                 no "Open PDF / Open PPT" links, and the PDF viewer's own
                 file-name toolbar is hidden via #toolbar=0. */}
-            {presentation ? <LiveClassView material={presentation} page={liveState?.currentPage ?? 1} /> : (
+            {presentation ? (
+              <LiveClassView
+                material={presentation}
+                page={liveState?.currentPage ?? 1}
+                /* Teams-style screen share (receive side): the trainer's
+                   screen track is mirrored here over Daily. LiveClassView
+                   shows it in place of any file it can't render inline.
+                   isHost={false} — trainees never see Share/Stop controls,
+                   only the live share or the "trainer is about to share"
+                   wait state. */
+                screenShareStream={trainerScreenStream}
+                isHost={false}
+              />
+            ) : (
               <div style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", textAlign: "center" }}>
                 <div style={{ width: "80px", height: "80px", borderRadius: 999, background: C.medBlueBg, margin: "0 auto 20px", display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke={C.medBlue} strokeWidth="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
