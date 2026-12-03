@@ -380,33 +380,34 @@ export default function TrainerLiveClassroom() {
     if (cached) return cached;
 
     try {
-      const { data, error } = await supabase
-        .from("courses")
-        .select("daily_room_url")
-        .eq("id", courseId)
-        .maybeSingle();
+      // Use the tenant-scoped SECURITY DEFINER RPC instead of
+      // querying courses directly, which may be restricted by RLS.
+      const { data, error } = await supabase.rpc("fetch_courses", {
+        p_tenant_id: tenantId
+      });
 
       if (error) {
-        console.error(
-          `[Trainer] Daily room lookup failed for course ${courseId}:`,
-          error.message,
-          error.code ?? ""
-        );
+        console.error("[Trainer] fetch_courses RPC failed:", error.message, error.code ?? "");
       } else {
-        const url = String(data?.daily_room_url || "").trim();
+        const course = Array.isArray(data)
+          ? data.find((row: any) => String(row.id) === String(courseId))
+          : null;
+
+        const url = String(course?.daily_room_url || "").trim();
 
         if (url) {
           dailyRoomCache.set(courseId, url);
-          console.info("[Trainer] Daily room resolved:", url);
+          console.info("[Trainer] Daily room resolved through fetch_courses:", url);
           return url;
         }
 
-        console.warn(
-          `[Trainer] Course ${courseId} was found, but daily_room_url is empty.`
+        console.error(
+          "[Trainer] Course not returned by fetch_courses or its daily_room_url is empty.",
+          { courseId, tenantId, returnedCourse: !!course }
         );
       }
     } catch (error) {
-      console.error("[Trainer] Daily room lookup threw an exception:", error);
+      console.error("[Trainer] Daily room RPC exception:", error);
     }
 
     const envUrl = String(
@@ -417,11 +418,6 @@ export default function TrainerLiveClassroom() {
       console.info("[Trainer] Using VITE_DAILY_ROOM_URL fallback:", envUrl);
       return envUrl;
     }
-
-    console.warn(
-      "[Trainer] Could not resolve the Daily room. Check network and Supabase access. " +
-      "The course has a configured URL, so retry after connectivity is restored."
-    );
 
     return null;
   }
@@ -1141,5 +1137,6 @@ export default function TrainerLiveClassroom() {
     </div>
   );
 }
+
 
 
