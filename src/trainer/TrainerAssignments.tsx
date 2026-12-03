@@ -1,3 +1,4 @@
+
 import React, { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { supabase } from "../auth/supabase";
@@ -108,8 +109,11 @@ function readLocalBusiness(): BusinessInfo | null {
 }
 
 function formatDate(iso: string): string {
+  if (!iso) return "";
   try {
-    return new Date(iso).toLocaleDateString(undefined, {
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    return date.toLocaleDateString(undefined, {
       day: "numeric",
       month: "short",
       year: "numeric",
@@ -126,6 +130,7 @@ function StatusBadge({ status }: { status: string }) {
   if (!s) return null;
   const isDraft = s === "draft" || s === "unpublished";
   const label = s.charAt(0).toUpperCase() + s.slice(1);
+
   return (
     <span
       style={{
@@ -237,17 +242,21 @@ export default function TrainerAssignments() {
 
   useEffect(() => {
     const raw = localStorage.getItem("currentUser");
+
     if (!raw) {
       navigate("/");
       return;
     }
+
     let user: any = null;
+
     try {
       user = JSON.parse(raw);
     } catch {
       navigate("/");
       return;
     }
+
     if (!user?.tenantId || !courseId) {
       setError("No course selected.");
       setLoading(false);
@@ -255,6 +264,7 @@ export default function TrainerAssignments() {
     }
 
     let cancelled = false;
+
     setLoading(true);
     setError(null);
 
@@ -266,14 +276,18 @@ export default function TrainerAssignments() {
           .select("business_name, phone, logo")
           .eq("tenant_id", user.tenantId)
           .maybeSingle();
+
         if (cancelled) return;
+
         if (bs) {
           const mapped: BusinessInfo = {
             name: bs.business_name ?? "",
             phone: bs.phone ?? "",
             logo: bs.logo ?? null,
           };
+
           setBusiness(mapped);
+
           try {
             localStorage.setItem("localBusinessSettings", JSON.stringify(mapped));
           } catch {
@@ -281,57 +295,103 @@ export default function TrainerAssignments() {
           }
         }
 
+        // Assignments use the JSONB document schema:
+        // id, tenant_id, course_id, assignment_id, data, updated_at.
         const { data: rows, error: aerr } = await supabase
           .from("assignments")
-          .select("id, title, description, created_at, status, passmark")
+          .select("id, tenant_id, course_id, assignment_id, data, updated_at")
           .eq("course_id", courseId)
           .eq("tenant_id", user.tenantId)
-          .order("created_at", { ascending: false });
+          .order("updated_at", { ascending: false });
+
         if (cancelled) return;
+
         if (aerr) {
           setError(aerr.message);
           setLoading(false);
           return;
         }
-        const list = (rows ?? []) as AssignmentSummary[];
+
+        // Extract assignment fields from the JSONB data object.
+        const list: AssignmentSummary[] = (rows ?? []).map((row: any) => {
+          const saved =
+            row.data && typeof row.data === "object" ? row.data : {};
+
+          return {
+            id: row.id,
+            title: saved.title ?? "",
+            description: saved.description ?? "",
+            created_at:
+              saved.createdAt ??
+              saved.created_at ??
+              row.updated_at ??
+              "",
+            status: saved.status ?? "published",
+            passmark: Number(saved.passmark ?? 0),
+          };
+        });
+
         setAssignments(list);
 
         if (list.length > 0) {
           const ids = list.map((a) => a.id);
-          // Count only this business's responses: match our tenant_id, and
-          // keep older rows that were saved before the column existed
-          // (tenant_id is null). If the column is missing entirely, fall
-          // back to the unfiltered count so numbers never vanish.
+
+          // Count only this business's responses, while retaining older
+          // rows that may have a null tenant_id.
           const tenantScoped = await supabase
             .from("assignment_submissions")
             .select("assignment_id, graded_at, grade")
             .in("assignment_id", ids)
             .or(`tenant_id.eq.${user.tenantId},tenant_id.is.null`);
+
           if (cancelled) return;
+
           let subsRows: any[] = [];
+
           if (!tenantScoped.error) {
             subsRows = (tenantScoped.data ?? []) as any[];
           } else {
+            // Compatibility fallback for installations without tenant_id
+            // on assignment_submissions.
             const plain = await supabase
               .from("assignment_submissions")
               .select("assignment_id, graded_at, grade")
               .in("assignment_id", ids);
+
             if (cancelled) return;
+
+            if (plain.error) throw plain.error;
+
             subsRows = (plain.data ?? []) as any[];
           }
+
           const counts: Record<string, SubCounts> = {};
-          for (const a of list) counts[a.id] = { total: 0, graded: 0, pending: 0 };
+
+          for (const a of list) {
+            counts[a.id] = { total: 0, graded: 0, pending: 0 };
+          }
+
           for (const s of subsRows) {
             const c = counts[s.assignment_id];
             if (!c) continue;
+
             c.total += 1;
-            if (s.graded_at || s.grade != null) c.graded += 1;
-            else c.pending += 1;
+
+            if (s.graded_at || s.grade != null) {
+              c.graded += 1;
+            } else {
+              c.pending += 1;
+            }
           }
+
           setSubCounts(counts);
+        } else {
+          setSubCounts({});
         }
       } catch (e: any) {
-        if (!cancelled) setError(e?.message ?? "Failed to load modules.");
+        if (!cancelled) {
+          setError(e?.message ?? "Failed to load modules.");
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -347,6 +407,7 @@ export default function TrainerAssignments() {
     localStorage.removeItem("authToken");
     localStorage.removeItem("adminDeviceId");
     localStorage.removeItem("activeAttendanceCourseId");
+
     window.dispatchEvent(new Event("authStateChanged"));
     navigate("/");
   };
@@ -355,15 +416,21 @@ export default function TrainerAssignments() {
     const ok = window.confirm(
       `Delete every response for "${title || "this module"}"?\n\nUse this to remove test submissions. This cannot be undone.`
     );
+
     if (!ok) return;
+
     setClearingId(assignmentId);
     setError(null);
+
     try {
       const { error } = await supabase
         .from("assignment_submissions")
         .delete()
-        .eq("assignment_id", assignmentId);
+        .eq("assignment_id", assignmentId)
+        .eq("tenant_id", JSON.parse(localStorage.getItem("currentUser") || "{}").tenantId);
+
       if (error) throw error;
+
       setSubCounts((prev) => ({
         ...prev,
         [assignmentId]: { total: 0, graded: 0, pending: 0 },
@@ -378,9 +445,11 @@ export default function TrainerAssignments() {
   const totals = assignments.reduce(
     (acc, a) => {
       const c = subCounts[a.id] ?? { total: 0, graded: 0, pending: 0 };
+
       acc.subs += c.total;
       acc.graded += c.graded;
       acc.pending += c.pending;
+
       return acc;
     },
     { subs: 0, graded: 0, pending: 0 }
@@ -399,6 +468,7 @@ export default function TrainerAssignments() {
           <button style={iconBtn} onClick={() => navigate("/trainer")} title="Back">
             <IconChevronLeft />
           </button>
+
           {business.logo ? (
             <img src={business.logo} alt="" style={{ width: 38, height: 38, borderRadius: 10, objectFit: "cover" }} />
           ) : (
@@ -420,19 +490,23 @@ export default function TrainerAssignments() {
               {logoInitial}
             </div>
           )}
+
           <div style={{ minWidth: 0 }}>
             <div style={{ ...TS.headline, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
               {business.name || "Business"}
             </div>
             <div style={{ ...TS.caption, color: C.sub }}>Trainer console</div>
           </div>
+
           <div style={{ flex: 1 }} />
+
           <button
             style={primaryBtn}
             onClick={() => navigate(`/trainer/assignment-builder/${courseId}`)}
           >
             <IconPlus /> New Module
           </button>
+
           <button style={iconBtn} onClick={handleLogout} title="Log out">
             <IconLogout />
           </button>
@@ -442,8 +516,10 @@ export default function TrainerAssignments() {
       {/* -------------------------------- Body -------------------------------- */}
       <div style={{ padding: "28px clamp(18px, 4vw, 40px) 80px" }}>
         <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignments</div>
+
         <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", flexWrap: "wrap", gap: 16, marginBottom: 24 }}>
           <h1 style={{ ...TS.largeTitle, margin: 0 }}>Modules</h1>
+
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             {[
               { label: "Modules", value: assignments.length, color: C.blue },
@@ -500,9 +576,11 @@ export default function TrainerAssignments() {
             }}
           >
             <span style={{ width: 8, height: 8, borderRadius: 4, background: C.orange, flexShrink: 0 }} />
+
             <span style={{ ...TS.body, color: "#8a5300", fontWeight: 600, flex: 1, minWidth: 200 }}>
               {totals.pending} submission{totals.pending === 1 ? "" : "s"} waiting for grading
             </span>
+
             <button
               style={{ ...primaryBtn, boxShadow: "none", padding: "8px 14px", fontSize: 13 }}
               onClick={() => navigate(`/trainer/submissions/${firstPendingId}`)}
@@ -517,7 +595,6 @@ export default function TrainerAssignments() {
             Loading modules…
           </div>
         ) : assignments.length === 0 ? (
-          /* ------------------------------ Empty state ----------------------------- */
           <div
             style={{
               background: C.card,
@@ -546,20 +623,26 @@ export default function TrainerAssignments() {
             >
               <IconDoc />
             </div>
+
             <div style={{ ...TS.headline, fontSize: 18 }}>No Modules Yet</div>
+
             <div style={{ ...TS.body, color: C.sub, maxWidth: 420 }}>
               Create your first module for this course. Add slides, media and questions in the
               assignment builder — trainees unlock each module in order.
             </div>
-            <button style={{ ...primaryBtn, marginTop: 6 }} onClick={() => navigate(`/trainer/assignment-builder/${courseId}`)}>
+
+            <button
+              style={{ ...primaryBtn, marginTop: 6 }}
+              onClick={() => navigate(`/trainer/assignment-builder/${courseId}`)}
+            >
               <IconPlus /> New Module
             </button>
           </div>
         ) : (
-          /* ------------------------------ Module cards ---------------------------- */
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             {assignments.map((a) => {
               const c = subCounts[a.id] ?? { total: 0, graded: 0, pending: 0 };
+
               return (
                 <div
                   key={a.id}
@@ -608,6 +691,7 @@ export default function TrainerAssignments() {
                       <span style={{ ...TS.headline, fontSize: 17 }}>{a.title || "Untitled module"}</span>
                       <StatusBadge status={a.status} />
                     </div>
+
                     {a.description && (
                       <div
                         style={{
@@ -623,13 +707,16 @@ export default function TrainerAssignments() {
                         {a.description}
                       </div>
                     )}
+
                     <div style={{ display: "flex", gap: 16, marginTop: 9, alignItems: "center", flexWrap: "wrap" }}>
                       <span style={{ ...TS.caption, color: C.sub }}>{formatDate(a.created_at)}</span>
+
                       {c.total > 0 ? (
                         <>
                           <MetaDot color={C.purple}>
                             {c.total} submission{c.total === 1 ? "" : "s"}
                           </MetaDot>
+
                           {c.graded > 0 && <MetaDot color={C.green}>{c.graded} graded</MetaDot>}
                           {c.pending > 0 && <MetaDot color={C.orange}>{c.pending} to mark</MetaDot>}
                         </>
@@ -652,6 +739,7 @@ export default function TrainerAssignments() {
                         >
                           {clearingId === a.id ? "Clearing…" : "Clear"}
                         </button>
+
                         <button
                           style={outlineBtn}
                           onClick={(e) => {
@@ -663,6 +751,7 @@ export default function TrainerAssignments() {
                         </button>
                       </>
                     )}
+
                     <button
                       style={ghostBtn}
                       onClick={(e) => {
