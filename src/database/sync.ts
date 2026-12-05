@@ -1,4 +1,11 @@
-// src/database/sync.ts — v11: ALWAYS-DRAINING offline-first engine + live status store
+
+// src/database/sync.ts — v12: ALWAYS-DRAINING OFFLINE-FIRST ENGINE
+// Fixes:
+// 1. Assignments use JSONB `data` — not flat columns.
+// 2. No deleted_at filter on assignments (column does not exist).
+// 3. Pending local assignment edits are never overwritten by cloud pulls.
+// 4. Assignment tombstones continue to prevent deleted records returning.
+// 5. Existing users, courses, enrollments, SMS, retry and status logic retained.
 
 import { useEffect, useState } from "react";
 import { db } from "./db";
@@ -7,8 +14,12 @@ import {
   purgeDeletedFromDexie,
   retryFailedCloudDeletes,
   getTombstoneStats,
+  getDeletedIds,
 } from "./deletedIdsTracker";
-import { getPendingRemovals } from "./enrollmentDB";
+import {
+  getPendingRemovals,
+  syncPendingEnrollments,
+} from "./enrollmentDB";
 import { shapeRemunerationLocal, shapeTuition } from "./supabaseUserSync";
 import { fetchCoursesFromSupabase } from "./supabaseCourseSync";
 import { retryPendingCoursePushes } from "./courseDB";
@@ -22,23 +33,24 @@ function isOnline(): boolean {
   return typeof navigator === "undefined" ? true : navigator.onLine !== false;
 }
 
-const API_BASE_URL = import.meta.env.PROD ? "https://medstat-3rxl.onrender.com" : "";
+const API_BASE_URL = import.meta.env.PROD
+  ? "https://medstat-3rxl.onrender.com"
+  : "";
 
-// The offline sign-in placeholder token: reads/pushes are deferred while this
-// is in localStorage — everything drains on the first real online login.
 const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
 
 // ==========================================
-// LOCAL AUTH HELPERS
-// (Defined here so sync.ts is self-contained —
-//  no dependency on supabase.ts exports for these)
+// 1. LOCAL AUTH HELPERS
 // ==========================================
+
 function hasValidAuth(): boolean {
-  return !!localStorage.getItem("authToken") && !!localStorage.getItem("currentUser");
+  return !!localStorage.getItem("authToken") &&
+    !!localStorage.getItem("currentUser");
 }
 
 function getAuthHeaders(): Record<string, string> {
   const token = localStorage.getItem("authToken");
+
   return {
     "Content-Type": "application/json",
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -46,127 +58,184 @@ function getAuthHeaders(): Record<string, string> {
 }
 
 async function apiFetch(path: string) {
-  if (!hasValidAuth()) throw new Error("No auth token available");
-  const res = await fetch(`${API_BASE_URL}${path}`, { headers: getAuthHeaders() });
-  if (!res.ok) throw new Error(`API fetch failed: ${res.status}`);
+  if (!hasValidAuth()) {
+    throw new Error("No auth token available");
+  }
+
+  const res = await fetch(`${API_BASE_URL}${path}`, {
+    headers: getAuthHeaders(),
+  });
+
+  if (!res.ok) {
+    throw new Error(`API fetch failed: ${res.status}`);
+  }
+
   return res.json();
 }
 
-// Single source of truth for logging out.
 export function hardRedirectToLogin() {
   stopPeriodicPull();
+
   localStorage.removeItem("authToken");
   localStorage.removeItem("currentUser");
   localStorage.removeItem("activeTenantId");
+
   window.dispatchEvent(new Event("authStateChanged"));
 }
 
 // ==========================================
-// 1. REALTIME SYNC (Disabled for stability)
+// 2. REALTIME SYNC — POLLING MODE
 // ==========================================
+
 export function enableSyncHooks() {
   console.log("Sync hooks enabled (Polling mode).");
 }
 
 // ==========================================
-// 1b. PER-QUEUE BACKOFF
+// 3. PER-QUEUE BACKOFF
 // ==========================================
-const BACKOFF_BASE_MS = 60000; // first retry after a failure: next tick
-const BACKOFF_MAX_MS = 600000; // cap: 10 minutes
 
-const queueBackoff: Record<string, { failures: number; nextAt: number }> = {};
+const BACKOFF_BASE_MS = 60000;
+const BACKOFF_MAX_MS = 600000;
+
+const queueBackoff: Record<
+  string,
+  { failures: number; nextAt: number }
+> = {};
 
 function queueDue(queue: string, bypass: boolean): boolean {
   if (bypass) return true;
-  const s = queueBackoff[queue];
-  return !s || Date.now() >= s.nextAt;
+
+  const state = queueBackoff[queue];
+
+  return !state || Date.now() >= state.nextAt;
 }
 
 function markQueueSuccess(queue: string): void {
   delete queueBackoff[queue];
 }
 
-function markQueueFailure(queue: string, msg: string, silent = false): void {
+function markQueueFailure(
+  queue: string,
+  msg: string,
+  silent = false
+): void {
   const failures = (queueBackoff[queue]?.failures || 0) + 1;
-  const delay = Math.min(BACKOFF_BASE_MS * Math.pow(2, failures - 1), BACKOFF_MAX_MS);
-  queueBackoff[queue] = { failures, nextAt: Date.now() + delay };
-  // silent=true keeps repeated failures OFF the console (non-critical tables
-  // like sms_logs can 401/400 forever — one warning per outage streak is enough).
+
+  const delay = Math.min(
+    BACKOFF_BASE_MS * Math.pow(2, failures - 1),
+    BACKOFF_MAX_MS
+  );
+
+  queueBackoff[queue] = {
+    failures,
+    nextAt: Date.now() + delay,
+  };
+
   if (!silent) {
     console.warn(
-      `[sync] ${queue} failed (${failures}x) — backing off ${Math.round(delay / 1000)}s: ${msg}`
+      `[sync] ${queue} failed (${failures}x) — backing off ${
+        Math.round(delay / 1000)
+      }s: ${msg}`
     );
   }
 }
 
 function resetAllBackoff(): void {
-  for (const k of Object.keys(queueBackoff)) delete queueBackoff[k];
+  for (const key of Object.keys(queueBackoff)) {
+    delete queueBackoff[key];
+  }
 }
 
 // ==========================================
-// 2. THE FLUSH — one path for every queue
+// 4. THE FLUSH — ONE PATH FOR EVERY QUEUE
 // ==========================================
-async function doFlush(tenantId: string, bypassBackoff: boolean): Promise<void> {
+
+async function doFlush(
+  tenantId: string,
+  bypassBackoff: boolean
+): Promise<void> {
   if (!isOnline()) return;
 
   notifySyncStart();
+
   let hadError = false;
   let errMsg = "";
 
-  // 1) Courses edited/created while offline or after a failed push.
+  // 1. Retry pending course pushes.
   if (queueDue("courses", bypassBackoff)) {
     try {
       await retryPendingCoursePushes();
       markQueueSuccess("courses");
     } catch (e) {
       hadError = true;
-      if (!errMsg) errMsg = `Course push: ${errMsgOf(e)}`;
+
+      if (!errMsg) {
+        errMsg = `Course push: ${errMsgOf(e)}`;
+      }
+
       markQueueFailure("courses", errMsgOf(e));
     }
   }
 
-  // 2) Cloud deletes that failed earlier (tombstoned users/courses).
+  // 2. Retry failed cloud deletes.
   if (queueDue("deletes", bypassBackoff)) {
     try {
       await retryFailedCloudDeletes();
       markQueueSuccess("deletes");
     } catch (e) {
       hadError = true;
-      if (!errMsg) errMsg = `Cloud deletes: ${errMsgOf(e)}`;
+
+      if (!errMsg) {
+        errMsg = `Cloud deletes: ${errMsgOf(e)}`;
+      }
+
       markQueueFailure("deletes", errMsgOf(e));
     }
   }
 
-  // 3) ✅ THE FIX: pending USERS now drain on every trigger too — this used
-  //    to run only on the browser "online" event, which is why a single
-  //    failed push left "Admin" pending forever on an always-online device.
+  // 3. Push pending users.
   try {
     const usersOk = await syncUp(bypassBackoff);
+
     if (!usersOk) {
       hadError = true;
-      if (!errMsg) errMsg = "User sync failed — will retry";
+
+      if (!errMsg) {
+        errMsg = "User sync failed — will retry";
+      }
     }
   } catch (e) {
     hadError = true;
-    if (!errMsg) errMsg = `User sync: ${errMsgOf(e)}`;
+
+    if (!errMsg) {
+      errMsg = `User sync: ${errMsgOf(e)}`;
+    }
   }
 
-  // 4) Pull cloud → local. Also retries pending enrollments and unconfirmed
-  //    removals (inside pullAllTenantData → syncPendingEnrollments).
+  // 4. Pull cloud data into Dexie.
   try {
     await pullAllTenantData(tenantId);
   } catch (e) {
     hadError = true;
-    if (!errMsg) errMsg = `Pull: ${errMsgOf(e)}`;
+
+    if (!errMsg) {
+      errMsg = `Pull: ${errMsgOf(e)}`;
+    }
   }
 
   notifySyncEnd(!hadError, errMsg);
+
   void refreshPendingCounts();
 }
 
-/** Re-entrant flush: concurrent triggers share one in-flight run. */
-function runFlush(tenantId: string, bypassBackoff: boolean): Promise<void> {
+/** Concurrent triggers share one in-flight sync operation. */
+function runFlush(
+  tenantId: string,
+  bypassBackoff: boolean
+): Promise<void> {
   if (flushInFlight) return flushInFlight;
+
   flushInFlight = (async () => {
     try {
       await doFlush(tenantId, bypassBackoff);
@@ -174,22 +243,29 @@ function runFlush(tenantId: string, bypassBackoff: boolean): Promise<void> {
       flushInFlight = null;
     }
   })();
+
   return flushInFlight;
 }
 
-/** ✅ OFFLINE-FIRST: drain everything queued — manual "Sync now", reconnect,
- *  refocus, re-login. User intent bypasses per-queue backoff. */
+/** Drain pending work on manual sync, reconnect, refocus or re-login. */
 export function syncNow(tenantId?: string): Promise<void> {
   let tid = tenantId;
+
   if (!tid) {
     try {
-      tid = JSON.parse(localStorage.getItem("currentUser") || "{}")?.tenantId;
-    } catch { tid = undefined; }
+      tid = JSON.parse(
+        localStorage.getItem("currentUser") || "{}"
+      )?.tenantId;
+    } catch {
+      tid = undefined;
+    }
   }
+
   if (!tid || !hasValidAuth()) {
     void refreshPendingCounts();
     return Promise.resolve();
   }
+
   return runFlush(tid, true);
 }
 
@@ -198,11 +274,14 @@ function errMsgOf(e: unknown): string {
 }
 
 // ==========================================
-// 3. TRIGGERS (tick + reconnect + refocus + login)
+// 5. TRIGGERS
 // ==========================================
+
 function currentTenantId(): string {
   try {
-    return JSON.parse(localStorage.getItem("currentUser") || "{}")?.tenantId || "";
+    return JSON.parse(
+      localStorage.getItem("currentUser") || "{}"
+    )?.tenantId || "";
   } catch {
     return "";
   }
@@ -210,23 +289,32 @@ function currentTenantId(): string {
 
 function triggerFlush(bypassBackoff: boolean): void {
   if (!hasValidAuth()) return;
+
   const tenantId = currentTenantId();
-  if (tenantId) void runFlush(tenantId, bypassBackoff);
+
+  if (tenantId) {
+    void runFlush(tenantId, bypassBackoff);
+  }
 }
 
 export function startPeriodicPull(ms: number = 60000) {
-  if (periodicPullInterval) clearInterval(periodicPullInterval);
+  if (periodicPullInterval) {
+    clearInterval(periodicPullInterval);
+  }
 
   periodicPullInterval = setInterval(() => {
     if (!hasValidAuth()) return;
-
-    // ✅ OFFLINE-FIRST: skip doomed work while the network is down.
     if (!isOnline()) return;
 
     const token = localStorage.getItem("authToken");
+
     if (token === OFFLINE_LOGIN_TOKEN) return;
 
-    if (currentTenantId()) void runFlush(currentTenantId(), false);
+    const tenantId = currentTenantId();
+
+    if (tenantId) {
+      void runFlush(tenantId, false);
+    }
   }, ms);
 
   bindFlushListeners();
@@ -234,27 +322,39 @@ export function startPeriodicPull(ms: number = 60000) {
 
 function bindFlushListeners(): void {
   if (listenersBound || typeof window === "undefined") return;
+
   listenersBound = true;
 
-  // Network back → drain the offline queue immediately (user-intent trigger).
-  window.addEventListener("online", () => triggerFlush(true));
+  window.addEventListener("online", () => {
+    triggerFlush(true);
+  });
 
-  // Tab refocus → fresh chance to sync (bypasses backoff, de-duped by the
-  // in-flight guard in runFlush).
   const refocus = () => {
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+    if (
+      typeof document !== "undefined" &&
+      document.visibilityState !== "visible"
+    ) {
+      return;
+    }
+
     if (!isOnline()) return;
+
     triggerFlush(true);
   };
+
   document.addEventListener("visibilitychange", refocus);
   window.addEventListener("focus", refocus);
 
-  // Re-login → flush whatever the previous session queued, and forget any
-  // backoff accumulated against the old session's failures.
   window.addEventListener("authStateChanged", () => {
     resetAllBackoff();
-    if (authFlushTimer) clearTimeout(authFlushTimer);
-    authFlushTimer = setTimeout(() => triggerFlush(true), 1500);
+
+    if (authFlushTimer) {
+      clearTimeout(authFlushTimer);
+    }
+
+    authFlushTimer = setTimeout(() => {
+      triggerFlush(true);
+    }, 1500);
   });
 }
 
@@ -263,93 +363,118 @@ export function stopPeriodicPull() {
     clearInterval(periodicPullInterval);
     periodicPullInterval = null;
   }
-  // Global listeners stay bound on purpose: they are no-ops without auth and
-  // keep manual "Sync now" working across re-logins.
 }
 
 // ==========================================
-// 4. PULL ALL DATA
+// 6. PULL ALL TENANT DATA
 // ==========================================
-export async function pullAllTenantData(tenantId: string) {
-  if (!tenantId) return;
 
-  // ✅ OFFLINE-FIRST: reads without a network are pure noise — the local
-  //    Dexie data is already on screen and stays authoritative until a
-  //    later online tick merges the cloud again.
-  if (!isOnline()) return;
+export async function pullAllTenantData(tenantId: string) {
+  if (!tenantId || !isOnline()) return;
 
   const token = localStorage.getItem("authToken");
+
   if (token === OFFLINE_LOGIN_TOKEN) return;
 
   try {
-    const { getDeletedIds } = await import("./deletedIdsTracker");
+    const deletedUserIds = new Set(
+      await getDeletedIds("user")
+    );
 
-    // Pre-load ALL tombstoned IDs to block re-insertion.
-    // For enrollments this includes both row ids AND the composite
-    // `${userId}:${courseId}` keys written by enrollmentDB.removeEnrollmentRows().
-    const deletedUserIds = new Set(await getDeletedIds("user"));
-    const deletedCourseIds = new Set(await getDeletedIds("course"));
-    const deletedEnrollmentIds = new Set(await getDeletedIds("enrollment"));
-    const deletedAssignmentIds = new Set(await getDeletedIds("assignment"));
+    const deletedCourseIds = new Set(
+      await getDeletedIds("course")
+    );
 
-    // --- Pull Users ---
+    const deletedEnrollmentIds = new Set(
+      await getDeletedIds("enrollment")
+    );
+
+    const deletedAssignmentIds = new Set(
+      await getDeletedIds("assignment")
+    );
+
+    // --------------------------------------
+    // PULL USERS
+    // --------------------------------------
+
     try {
       const { data: users } = await sbFetch("users", {
         select: "*",
         tenant_id: `eq.${tenantId}`,
-        is: { column: "deleted_at", value: null },
+        is: {
+          column: "deleted_at",
+          value: null,
+        },
       });
 
       if (users) {
         for (const u of users) {
           if (deletedUserIds.has(u.id)) continue;
           if (u.deleted_at) continue;
-          // ✅ Never clobber pending local edits (incl. the assignedCourses
-          //    mirror) — they win until their own push completes.
+
           const local: any = await db.users.get(u.id);
+
+          // Pending local changes always win.
           if (local && local.synced === false) continue;
+
           await db.users.put(mapUser(u));
         }
       }
     } catch (e) {
-      console.warn("Pull users from Supabase failed:", e instanceof Error ? e.message : e);
+      console.warn(
+        "Pull users from Supabase failed:",
+        errMsgOf(e)
+      );
     }
 
-    // --- Pull Courses (shape-aware — see supabaseCourseSync v4) ---
+    // --------------------------------------
+    // PULL COURSES
+    // --------------------------------------
+
     try {
       const courses = await fetchCoursesFromSupabase(tenantId);
+
       if (courses) {
-        for (const c of courses) {
-          // ✅ Course.id is optional on the shared type — skip id-less rows.
-          if (!c.id || deletedCourseIds.has(c.id)) continue;
-          // ✅ Same pending-edit guard as users — locally edited rows win
-          //    until their own push completes.
-          const local: any = await db.courses.get(c.id);
+        for (const course of courses) {
+          if (!course.id) continue;
+          if (deletedCourseIds.has(course.id)) continue;
+
+          const local: any = await db.courses.get(course.id);
+
           if (local && local.synced === false) continue;
-          // Rows arrive already mapped to the local shape with synced:true.
-          await db.courses.put(c);
+
+          await db.courses.put(course);
         }
       }
     } catch (e) {
-      console.warn("Pull courses from Supabase failed:", e instanceof Error ? e.message : e);
+      console.warn(
+        "Pull courses from Supabase failed:",
+        errMsgOf(e)
+      );
     }
 
-    // --- Pull Enrollments ---
+    // --------------------------------------
+    // PULL ENROLLMENTS
+    // --------------------------------------
+
     try {
       const { data: enrollments } = await sbFetch("enrollments", {
         select: "*",
         tenant_id: `eq.${tenantId}`,
-        is: { column: "deleted_at", value: null },
+        is: {
+          column: "deleted_at",
+          value: null,
+        },
       });
 
       if (enrollments) {
-        // ✅ Pairs whose cloud removal is NOT confirmed yet (enrollmentDB
-        //    retry log) must stay hidden from the pull.
         let pendingPairs: Set<string> | null = null;
+
         try {
-          const m = await import("./enrollmentDB");
-          pendingPairs = m.getPendingRemovals();
-        } catch { /* row-id tombstones still guard */ }
+          pendingPairs = getPendingRemovals();
+        } catch {
+          // Row-id tombstones still guard against reinsertion.
+        }
 
         for (const e of enrollments) {
           if (deletedEnrollmentIds.has(e.id)) continue;
@@ -357,309 +482,498 @@ export async function pullAllTenantData(tenantId: string) {
 
           const userId = e.user_id || e.userId || "";
           const courseId = e.course_id || e.courseId || "";
+
           if (!userId || !courseId) continue;
 
-          // ✅ Pair-level tombstone (composite) or pending removal → never re-insert
-          if (deletedEnrollmentIds.has(`${userId}:${courseId}`)) continue;
-          if (pendingPairs && pendingPairs.has(`${userId}:${courseId}`)) continue;
+          if (
+            deletedEnrollmentIds.has(`${userId}:${courseId}`)
+          ) {
+            continue;
+          }
 
-          // ✅ Only trust a role that is EXPLICITLY on the cloud row —
-          //    mapEnrollment's "trainee" fallback must never look like cloud truth.
+          if (
+            pendingPairs &&
+            pendingPairs.has(`${userId}:${courseId}`)
+          ) {
+            continue;
+          }
+
           const cloudRole =
-            e.role === "trainer" || e.role === "trainee" ? (e.role as string) : "";
+            e.role === "trainer" || e.role === "trainee"
+              ? e.role
+              : "";
 
           const mapped = mapEnrollment(e);
 
           const existing: any = await db.enrollments
-            .where({ userId: mapped.userId, courseId: mapped.courseId })
+            .where({
+              userId: mapped.userId,
+              courseId: mapped.courseId,
+            })
             .first();
 
           if (!existing) {
-            // New row from the cloud. Legacy rows without a role are backfilled
-            // from the user's own record (users were pulled just above, so fresh).
             if (!cloudRole) {
               try {
-                const u: any = await db.users.get(mapped.userId);
-                if (u && (u.role === "trainer" || u.role === "trainee")) {
-                  mapped.role = u.role;
+                const user: any = await db.users.get(
+                  mapped.userId
+                );
+
+                if (
+                  user &&
+                  (user.role === "trainer" ||
+                    user.role === "trainee")
+                ) {
+                  mapped.role = user.role;
                 }
-              } catch { /* keep mapped default */ }
+              } catch {
+                // Keep mapped default.
+              }
             }
+
             await db.enrollments.put(mapped);
           } else if (existing.id === mapped.id) {
-            // Same row — conflict rule: pending local edits (synced:false) win;
-            // otherwise an explicit cloud role heals a wrong/missing local one.
             const patch: any = {};
+
             if (existing.synced === false) {
-              if (!existing.role && cloudRole) patch.role = cloudRole;
-              if (!existing.tenantId && !existing.tenant_id && mapped.tenantId) {
+              if (!existing.role && cloudRole) {
+                patch.role = cloudRole;
+              }
+
+              if (
+                !existing.tenantId &&
+                !existing.tenant_id &&
+                mapped.tenantId
+              ) {
                 patch.tenantId = mapped.tenantId;
               }
             } else {
-              if (cloudRole && existing.role !== cloudRole) patch.role = cloudRole;
-              if (!existing.tenantId && !existing.tenant_id && mapped.tenantId) {
+              if (
+                cloudRole &&
+                existing.role !== cloudRole
+              ) {
+                patch.role = cloudRole;
+              }
+
+              if (
+                !existing.tenantId &&
+                !existing.tenant_id &&
+                mapped.tenantId
+              ) {
                 patch.tenantId = mapped.tenantId;
               }
             }
+
             if (Object.keys(patch).length > 0) {
-              await db.enrollments.update(existing.id, patch);
+              await db.enrollments.update(
+                existing.id,
+                patch
+              );
             }
           }
-          // existing.id !== mapped.id → duplicate cloud row for the same pair:
-          // keep the local row; cloud-side dedupe is handled by
-          // reconcileUserEnrollments() in enrollmentDB.
         }
       }
     } catch (e) {
-      console.warn("Pull enrollments from Supabase failed:", e instanceof Error ? e.message : e);
+      console.warn(
+        "Pull enrollments from Supabase failed:",
+        errMsgOf(e)
+      );
     }
 
-    // --- Pull Assignments ---
+    // --------------------------------------
+    // PULL ASSIGNMENTS — JSONB DOCUMENT MODEL
+    // --------------------------------------
+    //
+    // Confirmed schema:
+    // id, tenant_id, course_id, assignment_id, data, updated_at
+    //
+    // Do not query deleted_at, title, description, created_at,
+    // status, passmark or content as database columns.
+    //
+    // Assignment content lives inside `data`.
+
     try {
-      const { data: assignments } = await sbFetch("assignments", {
-        select: "*",
-        tenant_id: `eq.${tenantId}`,
-        is: { column: "deleted_at", value: null },
-      });
+      const { data: assignments, error } = await sbFetch(
+        "assignments",
+        {
+          select:
+            "id,tenant_id,course_id,assignment_id,data,updated_at",
+          tenant_id: `eq.${tenantId}`,
+        }
+      );
+
+      if (error) {
+        throw error;
+      }
 
       if (assignments) {
-        for (const a of assignments) {
-          if (deletedAssignmentIds.has(a.id)) continue;
-          if (a.deleted_at) continue;
-          await db.assignments.put(mapAssignment(a));
+        for (const row of assignments) {
+          if (!row?.id) continue;
+
+          if (deletedAssignmentIds.has(row.id)) {
+            continue;
+          }
+
+          const local: any = await db.assignments.get(row.id);
+
+          // Do not overwrite a locally edited assignment.
+          if (local && local.synced === false) {
+            continue;
+          }
+
+          await db.assignments.put(
+            mapAssignment(row)
+          );
         }
       }
     } catch (e) {
-      console.warn("Pull assignments from Supabase failed:", e instanceof Error ? e.message : e);
+      console.warn(
+        "Pull assignments from Supabase failed:",
+        errMsgOf(e)
+      );
     }
 
-    // --- Pull SMS Logs (non-critical, self-throttling) ---
-    // sms_logs is the one table that can 401/400 forever (RLS policy, token
-    // scope) without breaking anything else. Reuse the per-queue backoff so
-    // it retries at exponential intervals (60s → 10min cap) and logs exactly
-    // ONCE per outage streak — no more per-tick console spam.
+    // --------------------------------------
+    // PULL SMS LOGS
+    // --------------------------------------
+
     if (queueDue("sms-pull", false)) {
       try {
         const { data: smsLogs } = await sbFetch("sms_logs", {
           select: "*",
           tenant_id: `eq.${tenantId}`,
-          order: { column: "sent_at", ascending: false },
+          order: {
+            column: "sent_at",
+            ascending: false,
+          },
           limit: "1000",
         });
+
         markQueueSuccess("sms-pull");
 
         if (smsLogs) {
           for (const log of smsLogs) {
             if (log.deleted_at) continue;
-            await db.smsLogs.put(mapSmsLog(log));
+
+            await db.smsLogs.put(
+              mapSmsLog(log)
+            );
           }
         }
       } catch (e) {
         const wasAlreadyFailing = !!queueBackoff["sms-pull"];
-        markQueueFailure("sms-pull", e instanceof Error ? e.message : String(e), true);
+
+        markQueueFailure(
+          "sms-pull",
+          errMsgOf(e),
+          true
+        );
+
         if (!wasAlreadyFailing) {
           console.warn(
             "Pull SMS logs failed (non-critical — retries continue silently every few minutes):",
-            e instanceof Error ? e.message : e
+            errMsgOf(e)
           );
         }
       }
     }
 
-    // Defensively purge any tombstoned items that snuck back into Dexie
+    // Remove any tombstoned items that may have reappeared.
     await purgeDeletedFromDexie();
 
-    // ✅ Retry pending enrollment pushes + unconfirmed cloud removals
-    //    (from enrollmentDB) — cheap, safe, runs every tick.
+    // Retry pending enrollment pushes and cloud removals.
     try {
-      const { syncPendingEnrollments } = await import("./enrollmentDB");
       await syncPendingEnrollments(tenantId);
-    } catch { /* offline — retried next tick */ }
+    } catch {
+      // Retry on next sync cycle.
+    }
   } catch (error) {
-    if (!(error instanceof Error && error.message === "401")) {
-      console.error("Pull tenant data failed:", error);
+    if (
+      !(error instanceof Error && error.message === "401")
+    ) {
+      console.error(
+        "Pull tenant data failed:",
+        error
+      );
     }
   }
 }
 
 // ==========================================
-// 5. PULL SETTINGS
+// 7. PULL SETTINGS
 // ==========================================
+
 export async function pullSettings() {
-  const user = JSON.parse(localStorage.getItem("currentUser") || "{}");
+  const user = JSON.parse(
+    localStorage.getItem("currentUser") || "{}"
+  );
+
   const tenantId = user?.tenantId;
+
   if (!tenantId) return null;
 
   const token = localStorage.getItem("authToken");
+
   if (token === OFFLINE_LOGIN_TOKEN) return null;
 
   try {
-    return await apiFetch(`/api/settings/get?tenant_id=${tenantId}`);
+    return await apiFetch(
+      `/api/settings/get?tenant_id=${tenantId}`
+    );
   } catch (error) {
-    if (!(error instanceof Error && error.message === "API fetch failed: 401")) {
-      console.error("Failed to pull settings:", error);
+    if (
+      !(
+        error instanceof Error &&
+        error.message === "API fetch failed: 401"
+      )
+    ) {
+      console.error(
+        "Failed to pull settings:",
+        error
+      );
     }
+
     return null;
   }
 }
 
 // ==========================================
-// 6. MANUAL SYNC DOWN
+// 8. MANUAL SYNC DOWN
 // ==========================================
+
 export async function syncDown() {
-  const user = JSON.parse(localStorage.getItem("currentUser") || "{}");
-  if (user?.tenantId) await pullAllTenantData(user.tenantId);
+  const user = JSON.parse(
+    localStorage.getItem("currentUser") || "{}"
+  );
+
+  if (user?.tenantId) {
+    await pullAllTenantData(user.tenantId);
+  }
 }
 
 // ==========================================
-// 7. PUSH LOCAL USERS TO CLOUD — chunked + fallback
+// 9. PUSH LOCAL USERS TO CLOUD
 // ==========================================
 
-/** True while the session is the offline sign-in placeholder: pushes are
- *  deferred (a fake token can only produce 401s) — the queue drains on the
- *  first real login via the authStateChanged flush. */
 function isOfflineLoginSession(): boolean {
-  return localStorage.getItem("authToken") === OFFLINE_LOGIN_TOKEN;
+  return (
+    localStorage.getItem("authToken") ===
+    OFFLINE_LOGIN_TOKEN
+  );
 }
 
-/** POST one chunk to the existing Express batch route. Returns true when the
- *  chunk was accepted. On failure the response body is logged — after months
- *  of silent `res.status` warnings this finally shows WHY a row is stuck. */
-async function pushUsersViaExpress(chunk: any[]): Promise<boolean> {
-  const res = await fetch(`${API_BASE_URL}/api/sync/push-users`, {
-    method: "POST",
-    headers: getAuthHeaders(),
-    body: JSON.stringify({ users: chunk }),
-  });
+async function pushUsersViaExpress(
+  chunk: any[]
+): Promise<boolean> {
+  const res = await fetch(
+    `${API_BASE_URL}/api/sync/push-users`,
+    {
+      method: "POST",
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        users: chunk,
+      }),
+    }
+  );
+
   if (!res.ok) {
     let body = "";
-    try { body = (await res.text()).slice(0, 300); } catch { /* ignore */ }
-    console.warn(`[sync] push-users failed: ${res.status}${body ? ` — ${body}` : ""}`);
+
+    try {
+      body = (await res.text()).slice(0, 300);
+    } catch {
+      // Ignore response read failure.
+    }
+
+    console.warn(
+      `[sync] push-users failed: ${res.status}${
+        body ? ` — ${body}` : ""
+      }`
+    );
+
     return false;
   }
-  // Tolerate a server that reports per-row failures inside a 200 body.
+
   try {
     const data: any = await res.json();
-    if (data && Array.isArray(data.failed) && data.failed.length > 0) {
-      console.warn(`[sync] push-users reported ${data.failed.length} rejected row(s)`);
+
+    if (
+      data &&
+      Array.isArray(data.failed) &&
+      data.failed.length > 0
+    ) {
+      console.warn(
+        `[sync] push-users reported ${data.failed.length} rejected row(s)`
+      );
+
       return false;
     }
-  } catch { /* non-JSON body — treat as accepted */ }
+  } catch {
+    // Non-JSON success response.
+  }
+
   return true;
 }
 
-/** Local Dexie row → public.users column shape (per the DDL documented on
- *  mapUser). Deliberately OMITS created_at (never clobber a cloud row's
- *  creation time) and deleted_at (never resurrect a soft-deleted row), and
- *  drops every local-only field (synced). */
-function toNum(v: any): number {
-  const n = parseFloat(String(v ?? 0).replace(/,/g, ""));
-  return isNaN(n) ? 0 : n;
+function toNum(value: any): number {
+  const number = parseFloat(
+    String(value ?? 0).replace(/,/g, "")
+  );
+
+  return Number.isNaN(number) ? 0 : number;
 }
 
-function mapUserToCloud(u: any): Record<string, unknown> {
-  const courses = Array.isArray(u.assigned_courses)
-    ? u.assigned_courses
-    : Array.isArray(u.assignedCourses)
-      ? u.assignedCourses
+function mapUserToCloud(
+  user: any
+): Record<string, unknown> {
+  const courses = Array.isArray(user.assigned_courses)
+    ? user.assigned_courses
+    : Array.isArray(user.assignedCourses)
+      ? user.assignedCourses
       : [];
-  const departments = Array.isArray(u.assignedDepartments)
-    ? u.assignedDepartments
-    : Array.isArray(u.assigned_departments)
-      ? u.assigned_departments
+
+  const departments = Array.isArray(
+    user.assignedDepartments
+  )
+    ? user.assignedDepartments
+    : Array.isArray(user.assigned_departments)
+      ? user.assigned_departments
       : [];
-  const r = u.remuneration || {};
+
+  const remuneration = user.remuneration || {};
 
   return {
-    id: u.id,
-    username: u.username,
-    email: u.email || "",
-    phone: u.phone || "",
-    password: u.password || "",
-    role: u.role || "trainee",
-    profile_pic: u.profilePic || u.profile_pic || null,
+    id: user.id,
+    username: user.username,
+    email: user.email || "",
+    phone: user.phone || "",
+    password: user.password || "",
+    role: user.role || "trainee",
+    profile_pic:
+      user.profilePic || user.profile_pic || null,
     assigned_courses: courses,
-    // The departments column is literally camelCase in the cloud DDL.
     assignedDepartments: departments,
-    tuition: { expected: toNum(u.tuition?.expected), paid: toNum(u.tuition?.paid) },
-    remuneration: {
-      per_diem: toNum(r.perDiem ?? r.per_diem),
-      net_salary: toNum(r.netSalary ?? r.net_salary),
+    tuition: {
+      expected: toNum(user.tuition?.expected),
+      paid: toNum(user.tuition?.paid),
     },
-    tenant_id: u.tenantId || u.tenant_id,
+    remuneration: {
+      per_diem: toNum(
+        remuneration.perDiem ??
+          remuneration.per_diem
+      ),
+      net_salary: toNum(
+        remuneration.netSalary ??
+          remuneration.net_salary
+      ),
+    },
+    tenant_id:
+      user.tenantId || user.tenant_id,
   };
 }
 
-/** Direct Supabase upsert (onConflict "id") — the fallback that heals the
- *  Admin case: an Express route doing a plain INSERT on a row that already
- *  exists fails with a duplicate-key error on EVERY retry, while upsert is
- *  idempotent. Uses the same supabase client enrollmentDB already relies on. */
-async function pushUsersViaSupabase(chunk: any[]): Promise<boolean> {
+async function pushUsersViaSupabase(
+  chunk: any[]
+): Promise<boolean> {
   const rows = chunk.map(mapUserToCloud);
-  const { error } = await supabase.from("users").upsert(rows, { onConflict: "id" });
+
+  const { error } = await supabase
+    .from("users")
+    .upsert(rows, {
+      onConflict: "id",
+    });
+
   if (error) {
-    console.warn("[sync] direct Supabase user upsert failed:", error.message);
+    console.warn(
+      "[sync] direct Supabase user upsert failed:",
+      error.message
+    );
+
     return false;
   }
+
   return true;
 }
 
-export async function syncUp(bypassBackoff = false): Promise<boolean> {
-  if (!hasValidAuth()) return true; // nothing attempted — not a failure
+export async function syncUp(
+  bypassBackoff = false
+): Promise<boolean> {
+  if (!hasValidAuth()) return true;
 
-  // Offline sign-in: nothing can push yet — do not spam 401s from the tick.
   if (isOfflineLoginSession()) return true;
 
-  // Backoff window still open — skipping is success from the flush's point
-  // of view (the pill must not flash "error" for a deliberately deferred
-  // retry).
-  if (!queueDue("users", bypassBackoff)) return true;
+  if (!queueDue("users", bypassBackoff)) {
+    return true;
+  }
 
   try {
     const localUsers = await db.users.toArray();
-    let usersToSync: any[] = localUsers.filter((u: any) => u.synced === false);
+
+    let usersToSync: any[] = localUsers.filter(
+      (user: any) => user.synced === false
+    );
 
     if (usersToSync.length === 0) {
       markQueueSuccess("users");
       return true;
     }
 
-    // Tombstoned users must never resurrect in the cloud.
-    const { getDeletedIds } = await import("./deletedIdsTracker");
-    const deletedUserIds = new Set(await getDeletedIds("user"));
-    usersToSync = usersToSync.filter((u) => !deletedUserIds.has(u.id));
+    const deletedUserIds = new Set(
+      await getDeletedIds("user")
+    );
+
+    usersToSync = usersToSync.filter(
+      (user) => !deletedUserIds.has(user.id)
+    );
 
     if (usersToSync.length === 0) {
       markQueueSuccess("users");
       return true;
     }
 
-    console.info(`[sync] Pushing ${usersToSync.length} pending user(s)…`);
-    // ✅ Push-then-flag (same pattern as trainerDB/courseDB): rows are marked
-    //    synced:true only AFTER the cloud accepted them, so a failure can
-    //    never fake a completed sync. Chunked so one bad row cannot poison
-    //    the whole batch.
+    console.info(
+      `[sync] Pushing ${usersToSync.length} pending user(s)…`
+    );
+
     const CHUNK = 25;
     const failedRows: any[] = [];
 
-    for (let i = 0; i < usersToSync.length; i += CHUNK) {
-      const chunk = usersToSync.slice(i, i + CHUNK);
+    for (
+      let i = 0;
+      i < usersToSync.length;
+      i += CHUNK
+    ) {
+      const chunk = usersToSync.slice(
+        i,
+        i + CHUNK
+      );
+
       let ok = false;
+
       try {
         ok = await pushUsersViaExpress(chunk);
-      } catch { /* network — fall through */ }
+      } catch {
+        // Try Supabase fallback.
+      }
 
       if (!ok) {
-        // Express down / rejected the chunk (cold start, 401, duplicate
-        // INSERT, 500 …) — the idempotent Supabase upsert heals it.
         try {
           ok = await pushUsersViaSupabase(chunk);
-        } catch { /* stays pending */ }
+        } catch {
+          // Leave rows pending.
+        }
       }
 
       if (ok) {
-        for (const u of chunk) {
-          try { await db.users.update(u.id, { synced: true } as any); } catch { /* ignore */ }
+        for (const user of chunk) {
+          try {
+            await db.users.update(
+              user.id,
+              { synced: true } as any
+            );
+          } catch {
+            // Ignore individual local update failure.
+          }
         }
       } else {
         failedRows.push(...chunk);
@@ -668,40 +982,52 @@ export async function syncUp(bypassBackoff = false): Promise<boolean> {
 
     if (failedRows.length === 0) {
       markQueueSuccess("users");
+
       console.info("[sync] User push complete.");
+
       return true;
     }
 
-    markQueueFailure("users", `${failedRows.length} user(s) not accepted`);
+    markQueueFailure(
+      "users",
+      `${failedRows.length} user(s) not accepted`
+    );
+
     return false;
   } catch (error) {
-    markQueueFailure("users", errMsgOf(error));
+    markQueueFailure(
+      "users",
+      errMsgOf(error)
+    );
+
     return false;
   }
 }
 
 // ==========================================
-// MAPPER HELPERS
+// 10. MAPPER HELPERS
 // ==========================================
 
-/** tuition jsonb — camelCase keys on BOTH sides ({expected, paid}); the
- *  Supabase column default is '{"paid": 0, "expected": 0}'. */
 function mapTuitionLocal(tuition: any) {
   return shapeTuition(tuition);
 }
 
-/** remuneration jsonb — the cloud column is snake_case
- *  ('{"per_diem": 0, "net_salary": 0}'), local rows use camelCase; accepts
- *  either spelling and always emits the local shape. */
-function mapRemunerationLocal(remuneration: any) {
+function mapRemunerationLocal(
+  remuneration: any
+) {
   return shapeRemunerationLocal(remuneration);
 }
 
 function mapUser(u: any) {
-  const courses = u.assigned_courses || u.assignedCourses || [];
-  // The departments column is literally "assignedDepartments" in the DDL —
-  // carry it under the camelCase key local readers already tolerate.
-  const departments = u.assignedDepartments || u.assigned_departments || [];
+  const courses =
+    u.assigned_courses ||
+    u.assignedCourses ||
+    [];
+
+  const departments =
+    u.assignedDepartments ||
+    u.assigned_departments ||
+    [];
 
   return {
     id: u.id,
@@ -710,21 +1036,23 @@ function mapUser(u: any) {
     phone: u.phone || "",
     password: u.password || "",
     role: u.role || "trainee",
-    profilePic: u.profile_pic || u.profilePic || "",
+    profilePic:
+      u.profile_pic || u.profilePic || "",
     assigned_courses: courses,
     assignedCourses: courses,
     assignedDepartments: departments,
     tuition: mapTuitionLocal(u.tuition),
-    remuneration: mapRemunerationLocal(u.remuneration),
+    remuneration: mapRemunerationLocal(
+      u.remuneration
+    ),
     tenantId: u.tenant_id || u.tenantId,
-    createdAt: u.created_at || u.createdAt || new Date().toISOString(),
+    createdAt:
+      u.created_at ||
+      u.createdAt ||
+      new Date().toISOString(),
     synced: true,
   };
 }
-
-// mapCourse was removed in v8 — course mapping now lives in
-// supabaseCourseSync.mapCloudCourseToLocal (one source of truth for BOTH
-// cloud table shapes). Pull Courses uses fetchCoursesFromSupabase above.
 
 function mapEnrollment(e: any) {
   return {
@@ -733,22 +1061,96 @@ function mapEnrollment(e: any) {
     courseId: e.course_id || e.courseId || "",
     role: e.role || "trainee",
     tenantId: e.tenant_id || e.tenantId,
-    enrolledAt: e.enrolled_at || e.enrolledAt || new Date().toISOString(),
-    createdAt: e.created_at || e.createdAt || new Date().toISOString(),
+    enrolledAt:
+      e.enrolled_at ||
+      e.enrolledAt ||
+      new Date().toISOString(),
+    createdAt:
+      e.created_at ||
+      e.createdAt ||
+      new Date().toISOString(),
     synced: true,
   };
 }
 
-function mapAssignment(a: any) {
+/**
+ * Supabase assignment row → local Dexie Assignment.
+ *
+ * The assignment's actual fields are stored in JSONB `data`.
+ * The relational columns supply identity and tenant/course context.
+ *
+ * Flat-column fallbacks are retained for compatibility with older
+ * records, but the current query does not request those columns.
+ */
+function mapAssignment(row: any) {
+  const data =
+    row?.data &&
+    typeof row.data === "object" &&
+    !Array.isArray(row.data)
+      ? row.data
+      : {};
+
   return {
-    id: a.id,
-    courseId: a.course_id || a.courseId || "",
-    trainerId: a.trainer_id || a.trainerId || "",
-    title: a.title || "",
-    description: a.description || "",
-    dueDate: a.due_date || a.dueDate || "",
-    tenantId: a.tenant_id || a.tenantId,
-    createdAt: a.created_at || a.createdAt || new Date().toISOString(),
+    ...data,
+
+    id: row.id,
+
+    tenantId:
+      row.tenant_id ||
+      data.tenantId ||
+      data.tenant_id ||
+      "",
+
+    courseId:
+      row.course_id ||
+      data.courseId ||
+      data.course_id ||
+      "",
+
+    trainerId:
+      data.trainerId ||
+      data.trainer_id ||
+      row.trainer_id ||
+      "",
+
+    title:
+      data.title ??
+      row.title ??
+      "",
+
+    description:
+      data.description ??
+      row.description ??
+      "",
+
+    dueDate:
+      data.dueDate ||
+      data.due_date ||
+      row.due_date ||
+      "",
+
+    createdAt:
+      data.createdAt ||
+      data.created_at ||
+      row.created_at ||
+      row.updated_at ||
+      new Date().toISOString(),
+
+    status:
+      data.status ??
+      row.status ??
+      "",
+
+    passmark:
+      data.passmark ??
+      row.passmark ??
+      0,
+
+    content:
+      data.content ??
+      row.content ??
+      null,
+
     synced: true,
   };
 }
@@ -756,36 +1158,51 @@ function mapAssignment(a: any) {
 function mapSmsLog(log: any) {
   return {
     id: log.id,
-    tenant_id: log.tenant_id || log.tenantId || "",
+    tenant_id:
+      log.tenant_id ||
+      log.tenantId ||
+      "",
     phone: log.phone || "",
     message: log.message || "",
     status: log.status || "Unknown",
-    sent_by: log.sent_by || log.sentBy || "",
-    sentAt: log.sent_at ? new Date(log.sent_at).toISOString() : new Date().toISOString(),
+    sent_by:
+      log.sent_by ||
+      log.sentBy ||
+      "",
+    sentAt: log.sent_at
+      ? new Date(log.sent_at).toISOString()
+      : new Date().toISOString(),
   };
 }
 
 // ==========================================
-// 8. LIVE SYNC-STATUS STORE (framework-free) + React hook
+// 11. LIVE SYNC-STATUS STORE + REACT HOOK
 // ==========================================
 
-export type SyncPhase = "idle" | "syncing" | "error";
+export type SyncPhase =
+  | "idle"
+  | "syncing"
+  | "error";
 
 export interface SyncSnapshot {
   online: boolean;
-  offlineLogin: boolean; // signed in with the offline placeholder token
+  offlineLogin: boolean;
   phase: SyncPhase;
   pendingUsers: number;
   pendingCourses: number;
   pendingEnrollments: number;
-  pendingDeletes: number; // failed tombstones + unconfirmed removals
-  lastSyncAt: number;     // epoch ms — 0 = never synced this session
+  pendingDeletes: number;
+  lastSyncAt: number;
   lastError: string;
 }
 
 const syncListeners = new Set<() => void>();
+
 let syncSnapshot: SyncSnapshot = {
-  online: typeof navigator === "undefined" ? true : navigator.onLine !== false,
+  online:
+    typeof navigator === "undefined"
+      ? true
+      : navigator.onLine !== false,
   offlineLogin: false,
   phase: "idle",
   pendingUsers: 0,
@@ -796,66 +1213,116 @@ let syncSnapshot: SyncSnapshot = {
   lastError: "",
 };
 
-function publishSyncSnapshot(next: SyncSnapshot): void {
+function publishSyncSnapshot(
+  next: SyncSnapshot
+): void {
   syncSnapshot = next;
-  for (const cb of syncListeners) {
-    try { cb(); } catch { /* a broken subscriber must not break the store */ }
+
+  for (const callback of syncListeners) {
+    try {
+      callback();
+    } catch {
+      // Subscriber errors must not break the store.
+    }
   }
 }
 
-function patchSyncSnapshot(p: Partial<SyncSnapshot>): void {
-  publishSyncSnapshot({ ...syncSnapshot, ...p });
+function patchSyncSnapshot(
+  patch: Partial<SyncSnapshot>
+): void {
+  publishSyncSnapshot({
+    ...syncSnapshot,
+    ...patch,
+  });
 }
 
 export function notifySyncStart(): void {
-  patchSyncSnapshot({ phase: "syncing" });
+  patchSyncSnapshot({
+    phase: "syncing",
+  });
 }
 
-/** ok=false marks the phase "error" and records a short reason; ok=true
- *  stamps lastSyncAt and clears the error. */
-export function notifySyncEnd(ok: boolean, errMsg?: string): void {
+export function notifySyncEnd(
+  ok: boolean,
+  errMsg?: string
+): void {
   patchSyncSnapshot(
     ok
-      ? { phase: "idle", lastError: "", lastSyncAt: Date.now() }
-      : { phase: "error", lastError: errMsg || "Sync failed" }
+      ? {
+          phase: "idle",
+          lastError: "",
+          lastSyncAt: Date.now(),
+        }
+      : {
+          phase: "error",
+          lastError: errMsg || "Sync failed",
+        }
   );
 }
 
-async function countUnsynced(table: "users" | "courses" | "enrollments"): Promise<number> {
+async function countUnsynced(
+  table: "users" | "courses" | "enrollments"
+): Promise<number> {
   try {
-    return await (db as any)[table].filter((r: any) => r?.synced === false).count();
+    return await (db as any)[table]
+      .filter(
+        (row: any) => row?.synced === false
+      )
+      .count();
   } catch {
-    return 0; // table missing / private mode — never let a counter crash the UI
+    return 0;
   }
 }
 
-/** Recompute every queued-work counter and refresh the online/offline-login
- *  flags. Cheap at tenant scale; safe to call as often as you like. */
 export async function refreshPendingCounts(): Promise<void> {
-  const [pendingUsers, pendingCourses, pendingEnrollments] = await Promise.all([
+  const [
+    pendingUsers,
+    pendingCourses,
+    pendingEnrollments,
+  ] = await Promise.all([
     countUnsynced("users"),
     countUnsynced("courses"),
     countUnsynced("enrollments"),
   ]);
 
   let failedDeletes = 0;
+
   try {
-    const t = await getTombstoneStats();
-    failedDeletes = t.failed + t.pending;
-  } catch { /* ignore */ }
+    const tombstones = await getTombstoneStats();
+
+    failedDeletes =
+      tombstones.failed +
+      tombstones.pending;
+  } catch {
+    // Ignore counter failure.
+  }
 
   let pendingRemovalPairs = 0;
+
   try {
-    pendingRemovalPairs = getPendingRemovals().size;
-  } catch { /* ignore */ }
+    pendingRemovalPairs =
+      getPendingRemovals().size;
+  } catch {
+    // Ignore counter failure.
+  }
 
   let online = syncSnapshot.online;
-  try { online = navigator.onLine !== false; } catch { /* keep previous */ }
+
+  try {
+    online = navigator.onLine !== false;
+  } catch {
+    // Keep previous value.
+  }
 
   let offlineLogin = false;
+
   try {
-    offlineLogin = localStorage.getItem("authToken") === OFFLINE_LOGIN_TOKEN;
-  } catch { /* ignore */ }
+    offlineLogin =
+      localStorage.getItem("authToken") ===
+      OFFLINE_LOGIN_TOKEN;
+  } catch {
+    // Ignore.
+  }
 
   publishSyncSnapshot({
     ...syncSnapshot,
@@ -864,63 +1331,122 @@ export async function refreshPendingCounts(): Promise<void> {
     pendingUsers,
     pendingCourses,
     pendingEnrollments,
-    pendingDeletes: failedDeletes + pendingRemovalPairs,
+    pendingDeletes:
+      failedDeletes + pendingRemovalPairs,
   });
 }
 
-/** Total queued changes — the number behind "N pending" chips. */
-export function totalPending(s: SyncSnapshot): number {
-  return s.pendingUsers + s.pendingCourses + s.pendingEnrollments + s.pendingDeletes;
+export function totalPending(
+  snapshot: SyncSnapshot
+): number {
+  return (
+    snapshot.pendingUsers +
+    snapshot.pendingCourses +
+    snapshot.pendingEnrollments +
+    snapshot.pendingDeletes
+  );
 }
 
 export function getSyncSnapshot(): SyncSnapshot {
   return syncSnapshot;
 }
 
-export function subscribeSyncStatus(cb: () => void): () => void {
-  syncListeners.add(cb);
-  if (syncListeners.size === 1) startSyncWatch();
+export function subscribeSyncStatus(
+  callback: () => void
+): () => void {
+  syncListeners.add(callback);
+
+  if (syncListeners.size === 1) {
+    startSyncWatch();
+  }
+
   return () => {
-    syncListeners.delete(cb);
-    if (syncListeners.size === 0) stopSyncWatch();
+    syncListeners.delete(callback);
+
+    if (syncListeners.size === 0) {
+      stopSyncWatch();
+    }
   };
 }
 
-/* ---------------- background watch ----------------
-   Runs only while at least one component is subscribed: recount every 20s,
-   and instantly reflect online/offline + auth changes so UI never lies. */
+// ==========================================
+// BACKGROUND STATUS WATCH
+// ==========================================
 
 const SYNC_WATCH_MS = 20000;
-let syncWatchTimer: ReturnType<typeof setInterval> | null = null;
+
+let syncWatchTimer: ReturnType<typeof setInterval> | null =
+  null;
+
 let syncWatchBound = false;
 
 function onSyncWatchOnline(): void {
-  patchSyncSnapshot({ online: true });
+  patchSyncSnapshot({
+    online: true,
+  });
+
   void refreshPendingCounts();
 }
+
 function onSyncWatchOffline(): void {
-  patchSyncSnapshot({ online: false });
+  patchSyncSnapshot({
+    online: false,
+  });
 }
+
 function onSyncWatchAuth(): void {
   void refreshPendingCounts();
 }
+
 function onSyncWatchVisible(): void {
-  if (typeof document === "undefined" || document.visibilityState === "visible") {
+  if (
+    typeof document === "undefined" ||
+    document.visibilityState === "visible"
+  ) {
     void refreshPendingCounts();
   }
 }
 
 function startSyncWatch(): void {
-  if (syncWatchTimer) clearInterval(syncWatchTimer);
-  syncWatchTimer = setInterval(() => void refreshPendingCounts(), SYNC_WATCH_MS);
+  if (syncWatchTimer) {
+    clearInterval(syncWatchTimer);
+  }
 
-  if (!syncWatchBound && typeof window !== "undefined") {
+  syncWatchTimer = setInterval(
+    () => void refreshPendingCounts(),
+    SYNC_WATCH_MS
+  );
+
+  if (
+    !syncWatchBound &&
+    typeof window !== "undefined"
+  ) {
     syncWatchBound = true;
-    window.addEventListener("online", onSyncWatchOnline);
-    window.addEventListener("offline", onSyncWatchOffline);
-    window.addEventListener("authStateChanged", onSyncWatchAuth);
-    window.addEventListener("storage", onSyncWatchAuth);
-    document.addEventListener("visibilitychange", onSyncWatchVisible);
+
+    window.addEventListener(
+      "online",
+      onSyncWatchOnline
+    );
+
+    window.addEventListener(
+      "offline",
+      onSyncWatchOffline
+    );
+
+    window.addEventListener(
+      "authStateChanged",
+      onSyncWatchAuth
+    );
+
+    window.addEventListener(
+      "storage",
+      onSyncWatchAuth
+    );
+
+    document.addEventListener(
+      "visibilitychange",
+      onSyncWatchVisible
+    );
   }
 
   void refreshPendingCounts();
@@ -933,16 +1459,18 @@ function stopSyncWatch(): void {
   }
 }
 
-/** React binding — re-renders on every published sync-state change.
- *  useState/useEffect (not useSyncExternalStore) so it also works on React 17. */
+/** React binding for the live sync-status store. */
 export function useSyncStatus(): SyncSnapshot {
-  const [snap, setSnap] = useState<SyncSnapshot>(getSyncSnapshot);
+  const [snapshot, setSnapshot] =
+    useState<SyncSnapshot>(getSyncSnapshot);
 
   useEffect(() => {
-    // Catch state changes that happened between render and subscribe.
-    setSnap(getSyncSnapshot());
-    return subscribeSyncStatus(() => setSnap(getSyncSnapshot()));
+    setSnapshot(getSyncSnapshot());
+
+    return subscribeSyncStatus(() => {
+      setSnapshot(getSyncSnapshot());
+    });
   }, []);
 
-  return snap;
+  return snapshot;
 }
