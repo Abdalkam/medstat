@@ -403,26 +403,54 @@ export default function UserAssignments() {
         }
 
         // Modules for the tenant — narrowed to one course when the URL carries one.
-        const cols = "id, title, description, created_at, status, passmark, course_id, content";
+        // Assignments use the JSONB document schema:
+        // id, tenant_id, course_id, assignment_id, data, updated_at.
+        const cols = "id, tenant_id, course_id, assignment_id, data, updated_at";
         const { data: rows, error: aerr } = courseId
           ? await supabase
               .from("assignments")
               .select(cols)
               .eq("tenant_id", tenantId)
               .eq("course_id", courseId)
-              .order("created_at", { ascending: true })
+              .order("updated_at", { ascending: true })
           : await supabase
               .from("assignments")
               .select(cols)
               .eq("tenant_id", tenantId)
-              .order("created_at", { ascending: true });
+              .order("updated_at", { ascending: true });
         if (cancelled) return;
         if (aerr) {
           setError(aerr.message);
           setLoading(false);
           return;
         }
-        const list = (rows ?? []) as UserAssignment[];
+        // Extract assignment fields from the JSONB data object.
+        // The builder stores unlockNext at the document top level;
+        // older rows kept it inside content.
+        const list: UserAssignment[] = (rows ?? []).map((row: any) => {
+          const doc =
+            row.data && typeof row.data === "object" ? row.data : {};
+
+          const unlockNext =
+            typeof doc.unlockNext === "string"
+              ? doc.unlockNext
+              : doc.content && typeof doc.content === "object" &&
+                  typeof doc.content.unlockNext === "string"
+                ? doc.content.unlockNext
+                : undefined;
+
+          return {
+            id: row.id,
+            title: typeof doc.title === "string" ? doc.title : "",
+            description:
+              typeof doc.description === "string" ? doc.description : "",
+            created_at: row.updated_at || doc.createdAt || "",
+            status: typeof doc.status === "string" ? doc.status : "published",
+            passmark: typeof doc.passmark === "number" ? doc.passmark : 0,
+            course_id: row.course_id ?? null,
+            content: { unlockNext },
+          };
+        });
         setAssignments(list);
 
         // Derive the course list from the modules and fetch friendly titles.

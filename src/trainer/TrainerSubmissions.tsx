@@ -347,9 +347,11 @@ export default function TrainerSubmissions() {
 
     (async () => {
       try {
+        // Assignments use the JSONB document schema:
+        // id, tenant_id, course_id, assignment_id, data, updated_at.
         const { data: a, error: aerr } = await supabase
           .from("assignments")
-          .select("id, title, passmark, content, course_id")
+          .select("id, tenant_id, course_id, assignment_id, data, updated_at")
           .eq("id", assignmentId)
           .eq("tenant_id", tenantId)
           .maybeSingle();
@@ -360,12 +362,14 @@ export default function TrainerSubmissions() {
           setLoading(false);
           return;
         }
+        const doc = a.data && typeof a.data === "object" ? a.data : {};
+
         setAssignment({
           id: a.id,
-          title: a.title ?? "",
-          passmark: typeof a.passmark === "number" ? a.passmark : 0,
+          title: typeof doc.title === "string" ? doc.title : "",
+          passmark: typeof doc.passmark === "number" ? doc.passmark : 0,
           course_id: a.course_id ?? null,
-          content: a.content as AssignmentRow["content"],
+          content: (doc.content ?? null) as AssignmentRow["content"],
         });
 
         // Submissions for this module — tenant-scoped, tolerant of older rows.

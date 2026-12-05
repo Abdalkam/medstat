@@ -662,9 +662,11 @@ export default function AssignmentTaker() {
           }
         }
 
+        // Assignments use the JSONB document schema:
+        // id, tenant_id, course_id, assignment_id, data, updated_at.
         const { data: a, error: aerr } = await supabase
           .from("assignments")
-          .select("id, title, description, passmark, content")
+          .select("id, tenant_id, course_id, assignment_id, data, updated_at")
           .eq("id", assignmentId)
           .eq("tenant_id", tenantId)
           .maybeSingle();
@@ -675,12 +677,14 @@ export default function AssignmentTaker() {
           setLoading(false);
           return;
         }
+        const doc = a.data && typeof a.data === "object" ? a.data : {};
+
         setAssignment({
           id: a.id,
-          title: a.title ?? "",
-          description: a.description ?? "",
-          passmark: typeof a.passmark === "number" ? a.passmark : 0,
-          content: parseContent(a.content),
+          title: typeof doc.title === "string" ? doc.title : "",
+          description: typeof doc.description === "string" ? doc.description : "",
+          passmark: typeof doc.passmark === "number" ? doc.passmark : 0,
+          content: parseContent(doc.content),
         });
 
         const { data: subs } = await supabase
