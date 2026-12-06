@@ -1,47 +1,17 @@
 /* ============================================================================
    src/auth/Login.tsx — v7: USERNAME SIGN-IN + ENTER-INSTITUTION FLOW (MD3)
 
-   v7 change: sign-in now uses USERNAME, not email. It goes through
-   database/userDB.loginWithIdentifier() — the app's real auth path, the
-   same call src/screens/LoginScreen.tsx makes. The email field, the
-   supabase.auth.signInWithPassword call and the forgot-password email are
-   gone (RegisterAdmin accounts are username accounts — they have no email).
+     Screen 1 — "Enter institution name":
+        • The institution name is prefilled from local branding when present.
+          Typing it and pressing Continue scopes the sign-in lookup and opens
+          the sign-in card. The admin-uploaded login background (Settings.tsx)
+          paints the screen behind the card.
 
-   v6 change: Screen 1 is now ALWAYS the first thing a signed-out user sees.
-   The sign-in page opens only AFTER the institution name is entered — a
-   name already saved on this device just prefills the field (one tap on
-   "Continue"). Previously a saved name skipped straight to sign-in.
-   ============================================================================
-
-   WHAT THIS FILE IS
-
-   The app's front door, rebuilt around ONE idea: the institution is the app.
-   There is no product logo and no product brand anywhere on this screen —
-   the institution name the user types becomes the app's identity.
-
-   THE FLOW (the login algorithm, three clean screens)
-
-     Screen 1 — "Enter institution name" (the front door):
-        • ALWAYS shown first. The login page is reached BY entering the
-          institution name — it is never shown before that.
-        • One MD3 card: institution name field + "Continue". Continue saves
-          the name on this device (localStorage.localBusinessSettings — the
-          key every other screen reads) and routes to sign-in.
-        • A "Create institution" button sits in the CORNER (top-right) and
-          opens screen 2.
-
-     Screen 2 — "Create institution" (its own page):
-        • A back arrow in the corner returns to screen 1.
-        • Name field + "Create institution": stores the name, reuses the
-          device tenant id or mints a fresh one ("sp-…"), best-effort writes
-          business_settings.business_name to the cloud (never blocks), then
-          opens sign-in.
-
-     Screen 3 — "Sign in" (opens after the name is entered, or via "Change"):
+     Screen 2 — "Sign in" (opens after the name is entered, or via "Change"):
         • The INSTITUTION NAME is the card title. A small "Change" text
           button reopens screen 1 to rename it.
-        • USERNAME + password sign-in via userDB.loginWithIdentifier, and
-          "Continue offline" (uses the account cached on this device).
+        • USERNAME + password sign-in via userDB.loginWithIdentifier. A dead
+          network falls back to the cached account on this device.
 
    AUTH (USERNAME — the app's real path, not email)
 
@@ -50,9 +20,9 @@
         then username + password are checked against public.users (bcrypt).
         userDB itself persists the session ("authToken" + "currentUser")
         and caches the credentials in Dexie for offline sign-ins.
-     2. "Continue offline" → finds the cached account (Dexie roster or the
-        last successful sign-in on this device) and signs in with the
-        "offline-mode-pending-sync" token database/sync.ts understands.
+     2. When the network is down, userDB falls back to the cached account
+        (Dexie roster or the last successful sign-in on this device) so the
+        user can still sign in.
 
    ROUTING / INTEGRATION
 
@@ -66,8 +36,6 @@ import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { supabase } from "./supabase";
-import { db } from "../database/db";
 // The app's REAL auth path — username + password checked against
 // public.users, scoped by the institution name, credentials cached in
 // Dexie for offline. Same call src/screens/LoginScreen.tsx makes.
@@ -82,9 +50,8 @@ const syncNow = (SyncEngine as any).syncNow ?? (async () => {});
 /* Shared constants (same values as database/sync.ts)                  */
 /* ------------------------------------------------------------------ */
 
-const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
 /** Last successful sign-in on this device ({username, id, role, tenantId…})
- *  — username prefill + the "Continue offline" fallback account. */
+ *  — used for username prefill and the offline fallback account. */
 const LAST_USER_KEY = "medstat_last_user";
 /** One full-page redirect per target per 10 s — shared with startup.tsx so a
  *  broken router can never cause a reload loop. */
@@ -285,15 +252,6 @@ function IconCloudOn({ size = 18 }: { size?: number }) {
     <svg width={size} height={size} viewBox="0 0 24 24" {...iconProps}>
       <path d="M17.5 18.5a4.5 4.5 0 0 0 .4-8.98A7 7 0 0 0 4.1 11.7 3.5 3.5 0 0 0 6.5 18.5z" />
       <path d="m9 13 2.2 2.2L15.5 11" />
-    </svg>
-  );
-}
-
-function IconCloudOff({ size = 18 }: { size?: number }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" {...iconProps}>
-      <path d="M17.5 18.5a4.5 4.5 0 0 0 .4-8.98A7 7 0 0 0 4.1 11.7 3.5 3.5 0 0 0 6.5 18.5z" />
-      <line x1="3" y1="4" x2="21" y2="21" />
     </svg>
   );
 }
@@ -596,33 +554,6 @@ function localShapeFrom(row: any, fallbackEmail: string, authId?: string): AnyUs
 /** Find the account in the OFFLINE caches by USERNAME (or a legacy email
  *  value): Dexie users first (the synced roster), then the last account
  *  that signed in on this device. */
-async function findLocalUser(handle: string): Promise<AnyUser | null> {
-  const needle = handle.trim().toLowerCase();
-  try {
-    const all = await db.users.toArray();
-    const hit = all.find((u: any) => {
-      if (needle === "") return false;
-      const un = String(u?.username ?? "").trim().toLowerCase();
-      const em = String(u?.email ?? "").trim().toLowerCase();
-      return un === needle || (em === needle && em !== "");
-    });
-    if (hit) return hit as AnyUser;
-  } catch {
-    /* Dexie not open / table missing — fall through to the last-user cache */
-  }
-  try {
-    const last = JSON.parse(localStorage.getItem(LAST_USER_KEY) || "null");
-    const un = String(last?.username ?? "").trim().toLowerCase();
-    const em = String(last?.email ?? "").trim().toLowerCase();
-    if (last && (needle === "" || un === needle || (em === needle && em !== ""))) {
-      return last as AnyUser;
-    }
-  } catch {
-    /* no cache */
-  }
-  return null;
-}
-
 function friendlyAuthError(raw: string): string {
   const msg = String(raw ?? "");
   if (/invalid login|invalid credentials|incorrect (email|username) or password|wrong (email|username) or password|username not found|user not found/i.test(msg)) {
@@ -648,23 +579,22 @@ export default function Login(props: LoginProps) {
   const [savedName, setSavedName] = useState("");
   const [institution, setInstitution] = useState("");
   const [instError, setInstError] = useState(false);
-  const [createBusy, setCreateBusy] = useState(false);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [offlineBusy, setOfflineBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const [notice, setNotice] = useState("");
   const [noticeKind, setNoticeKind] = useState<"info" | "success">("info");
   const [usernameError, setUsernameError] = useState(false);
   const [pwError, setPwError] = useState(false);
-  const [hasLocalAccount, setHasLocalAccount] = useState(false);
+  const [bgImage, setBgImage] = useState<string | null>(null);
 
   /* ---- mount: prefill, session forward, local account check -------------- */
   useEffect(() => {
     try {
       const settings = localStorage.getItem("localBusinessSettings");
+      let bgFromSettings = "";
       if (settings) {
         const parsed = JSON.parse(settings);
         if (parsed?.businessName) {
@@ -673,6 +603,17 @@ export default function Login(props: LoginProps) {
           // page is reached BY entering the institution name.
           setInstitution(String(parsed.businessName));
         }
+        if (parsed?.loginBackground) bgFromSettings = String(parsed.loginBackground);
+      }
+      // Admin-uploaded login background (Settings.tsx). localBusinessSettings is
+      // the canonical key; fall back to the institutionBranding mirror.
+      if (bgFromSettings) {
+        setBgImage(bgFromSettings);
+      } else {
+        try {
+          const ib = JSON.parse(localStorage.getItem("institutionBranding") || "null");
+          if (ib?.loginBackground) setBgImage(String(ib.loginBackground));
+        } catch { /* ignore */ }
       }
       const brand = brandFromSettings();
       if (brand) {
@@ -697,83 +638,9 @@ export default function Login(props: LoginProps) {
         navigateWithFallback(routeForRole(cu.role, props.routes), navigate);
         return;
       }
-      try {
-        // Capped at 2 s so a blocked IndexedDB can never stall the login card.
-        const count = await Promise.race([
-          db.users.count(),
-          new Promise<number>((res) => window.setTimeout(() => res(0), 2000)),
-        ]);
-        setHasLocalAccount(count > 0 || !!localStorage.getItem(LAST_USER_KEY));
-      } catch {
-        setHasLocalAccount(!!localStorage.getItem(LAST_USER_KEY));
-      }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  /* ---------------------------- session write ---------------------------- */
-
-  function setUserSession(user: AnyUser, token: string, offline: boolean) {
-    try {
-      localStorage.setItem("authToken", token);
-      localStorage.setItem("currentUser", JSON.stringify(user));
-      if (user.tenantId) localStorage.setItem("activeTenantId", user.tenantId);
-      // The institution typed on this screen outlives the session — persist it
-      // with the same key every other screen reads.
-      if (institution.trim()) {
-        let prevSettings: any = {};
-        try { prevSettings = JSON.parse(localStorage.getItem("localBusinessSettings") || "{}") || {}; } catch {}
-        localStorage.setItem(
-          "localBusinessSettings",
-          JSON.stringify({ ...prevSettings, businessName: institution.trim() })
-        );
-      }
-    } catch {
-      /* storage full/blocked — session still lives in memory for this page */
-    }
-    window.dispatchEvent(new Event("authStateChanged"));
-    // The engine is idempotent (it clears its previous interval first) and it
-    // skips doomed cloud work by itself while the offline token is set.
-    startPeriodicPull();
-    if (!offline) void syncNow(user.tenantId);
-    navigateWithFallback(routeForRole(user.role, props.routes), navigate);
-  }
-
-  /* ------------------------- OFFLINE sign-in path ------------------------ */
-
-  async function finishOffline(afterNetworkFailure: boolean) {
-    const uname = username.trim();
-    if (!hasLocalAccount) {
-      setErrorMsg(
-        "There is no saved account on this device yet. Sign in once with an internet connection — after that, offline sign-in works everywhere."
-      );
-      return;
-    }
-    setOfflineBusy(true);
-    setErrorMsg("");
-    setNotice("");
-    try {
-      const hit = await findLocalUser(uname);
-      if (!hit || !hit.id) {
-        setErrorMsg(
-          uname
-            ? `"${uname}" is not saved on this device. Connect to the internet once and sign in with it to enable offline access.`
-            : "Enter your username above so the saved account can be found."
-        );
-        return;
-      }
-      const user = localShapeFrom(hit, "", String(hit.id));
-      if (afterNetworkFailure) {
-        setNoticeKind("info");
-        setNotice(
-          "You're offline — signed in to the local copy. Everything you do will sync automatically when you reconnect."
-        );
-      }
-      setUserSession(user, OFFLINE_LOGIN_TOKEN, true);
-    } finally {
-      setOfflineBusy(false);
-    }
-  }
 
   /* --------------------------- USERNAME sign-in --------------------------- */
 
@@ -781,8 +648,8 @@ export default function Login(props: LoginProps) {
    *  path — userDB.loginWithIdentifier(). The institution name from screen
    *  1 scopes the lookup; userDB itself persists the session and caches the
    *  credentials in Dexie, so a dead network falls back to the cached
-   *  account inside userDB (the explicit "Continue offline" button below is
-   *  the manual path for the same thing). */
+   *  account inside userDB as the automatic fallback when the network is
+   *  down). */
   async function finishSignIn() {
     const uname = username.trim();
     const pass = password;
@@ -869,13 +736,6 @@ export default function Login(props: LoginProps) {
 
   /* ---------------------- corner navigation helpers ---------------------- */
 
-  /** Corner button on screen 1 → the create-institution page. */
-  function goCreate() {
-    setStep("create");
-    setErrorMsg("");
-    setNotice("");
-  }
-
   /** Back arrow on screen 2 → back to screen 1. */
   function goEnter() {
     setStep("enter");
@@ -883,111 +743,33 @@ export default function Login(props: LoginProps) {
     setNotice("");
   }
 
-  /* ------------------------ CREATE INSTITUTION --------------------------- */
-
-  async function createInstitution() {
-    const name = institution.trim();
-    if (!name) {
-      setInstError(true);
-      setErrorMsg("Enter a name for the new institution first.");
-      return;
-    }
-    setCreateBusy(true);
-    setErrorMsg("");
-    setNotice("");
-    try {
-      // 1) Persist locally — localBusinessSettings is the key the rest of the
-      //    app (UploadMaterials, startup splash) already reads for branding.
-      let prevSettings: any = {};
-      try { prevSettings = JSON.parse(localStorage.getItem("localBusinessSettings") || "{}") || {}; } catch {}
-      localStorage.setItem(
-        "localBusinessSettings",
-        JSON.stringify({ ...prevSettings, businessName: name })
-      );
-      setSavedName(name);
-
-      // 2) Tenant context: reuse the signed-in account's tenant when present;
-      //    otherwise mint a fresh id for the brand-new institution.
-      let tenantId = "";
-      try {
-        tenantId = String(
-          JSON.parse(localStorage.getItem("currentUser") || "{}")?.tenantId ||
-            localStorage.getItem("activeTenantId") ||
-            ""
-        );
-      } catch { tenantId = ""; }
-      if (!tenantId) {
-        tenantId =
-          typeof crypto !== "undefined" && "randomUUID" in crypto
-            ? `sp-${crypto.randomUUID()}`
-            : `sp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-        try { localStorage.setItem("activeTenantId", tenantId); } catch {}
-      }
-
-      // 3) Best-effort cloud write — never blocks the button: offline or RLS
-      //    failures degrade to "saved on this device" with a clear notice.
-      let cloudNote = "It will sync to the cloud once you're signed in online.";
-      if (
-        typeof navigator !== "undefined" &&
-        navigator.onLine &&
-        localStorage.getItem("authToken") &&
-        localStorage.getItem("authToken") !== OFFLINE_LOGIN_TOKEN
-      ) {
-        try {
-          const { data: updated, error: updErr } = await supabase
-            .from("business_settings")
-            .update({ business_name: name })
-            .eq("tenant_id", tenantId)
-            .select("tenant_id");
-          if (updErr || !updated || updated.length === 0) {
-            const { error: insErr } = await supabase
-              .from("business_settings")
-              .insert({ tenant_id: tenantId, business_name: name });
-            if (insErr) {
-              cloudNote = "Saved on this device — the cloud copy will follow once you sign in.";
-            } else {
-              cloudNote = "Saved to the cloud.";
-            }
-          } else {
-            cloudNote = "Saved to the cloud.";
-          }
-        } catch {
-          /* keep the local-only note */
-        }
-      }
-
-      setNoticeKind("success");
-      setNotice(`Institution “${name}” is ready on this device. ${cloudNote}`);
-      setStep("signin");
-    } finally {
-      setCreateBusy(false);
-    }
-  }
-
   const displayName = savedName || institution.trim();
 
   /* -------------------------------- view -------------------------------- */
 
   return (
-    <div className="lg-root">
+    <div
+      className="lg-root"
+      style={
+        bgImage
+          ? {
+              backgroundImage: `url("${bgImage}")`,
+              backgroundSize: "cover",
+              backgroundPosition: "center",
+              backgroundRepeat: "no-repeat",
+            }
+          : undefined
+      }
+    >
       <style>{CSS}</style>
       <main className="lg-panel">
-        {/* Corner row: "Create institution" (screen 1) / back arrow (screen 2). */}
+        {/* Corner row spacer. */}
         <div
           className={
             step === "create" ? "lg-topbar lg-topbar-left" : "lg-topbar lg-topbar-right"
           }
         >
-          {step === "enter" ? (
-            <button
-              type="button"
-              className="lg-link lg-focusable"
-              onClick={goCreate}
-              title="New institution? Create it here"
-            >
-              Create institution
-            </button>
-          ) : step === "create" ? (
+          {step === "create" ? (
             <button
               type="button"
               className="lg-iconbtn lg-focusable"
@@ -1007,10 +789,6 @@ export default function Login(props: LoginProps) {
             <>
               <div>
                 <h1 className="lg-card-title">Enter institution name</h1>
-                <p className="lg-card-sub">
-                  Type your institution's name to continue. New institution?
-                  Use “Create institution” in the corner.
-                </p>
               </div>
 
               {errorMsg && <Banner kind="error">{errorMsg}</Banner>}
@@ -1036,54 +814,6 @@ export default function Login(props: LoginProps) {
               >
                 Continue
                 <IconArrowRight />
-              </button>
-            </>
-          ) : step === "create" ? (
-            /* ========== SCREEN 2 — CREATE INSTITUTION (own page) ======= */
-            <>
-              <div>
-                <h1 className="lg-card-title">Create institution</h1>
-                <p className="lg-card-sub">
-                  Register a new institution on this device — its name becomes
-                  the app's name here. You'll sign in right after.
-                </p>
-              </div>
-
-              {errorMsg && <Banner kind="error">{errorMsg}</Banner>}
-              {notice && <Banner kind={noticeKind}>{notice}</Banner>}
-
-              <TextField
-                label="Institution name"
-                value={institution}
-                onChange={(v) => {
-                  setInstitution(v);
-                  setInstError(false);
-                }}
-                autoComplete="organization"
-                icon={<IconBuilding />}
-                error={instError}
-                disabled={createBusy}
-                onEnter={() => void createInstitution()}
-              />
-
-              <button
-                type="button"
-                className="lg-btn lg-btn-filled lg-focusable"
-                onClick={() => void createInstitution()}
-                disabled={createBusy}
-                title="Save this institution as the app's name on this device"
-              >
-                {createBusy ? (
-                  <>
-                    <span className="lg-spinner" aria-hidden="true" />
-                    Creating…
-                  </>
-                ) : (
-                  <>
-                    <IconBuilding size={18} />
-                    Create institution
-                  </>
-                )}
               </button>
             </>
           ) : (
@@ -1179,27 +909,6 @@ export default function Login(props: LoginProps) {
                 )}
               </button>
 
-              <div className="lg-divider-row">or</div>
-
-              <button
-                type="button"
-                className="lg-btn lg-btn-tonal lg-focusable"
-                onClick={() => void finishOffline(false)}
-                disabled={busy}
-                title="Use the account saved on this device — no internet needed"
-              >
-                {offlineBusy ? (
-                  <>
-                    <span className="lg-spinner" aria-hidden="true" />
-                    Opening offline mode…
-                  </>
-                ) : (
-                  <>
-                    <IconCloudOff />
-                    Continue offline
-                  </>
-                )}
-              </button>
             </>
           )}
         </div>
