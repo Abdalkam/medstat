@@ -224,6 +224,9 @@ export default function UploadMaterials() {
   const [syncWarning, setSyncWarning] = useState("");
   const [dragOver, setDragOver] = useState(false);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
+  // Per-material download permission chosen by the trainer. The trainee can
+  // only download materials the trainer has explicitly marked "Yes".
+  const [allowDownload, setAllowDownload] = useState(true);
   const [startingLive, setStartingLive] = useState(false);
   const [draggedItemId, setDraggedItemId] = useState<string | null>(null);
   const [dragOverItemId, setDragOverItemId] = useState<string | null>(null);
@@ -333,7 +336,9 @@ export default function UploadMaterials() {
       setSyncWarning("");
       const fileUrl = await uploadMaterialFile(file, courseId, (p) => setUploadProgress(p));
 
-      const material: CourseMaterial = { id: crypto.randomUUID(), courseId, title: title.trim(), description: "", fileUrl, fileName: file.name, fileType: storedFileType, allowDownload: true, uploadedBy: currentUser.id, uploadedAt: new Date().toISOString(), presentationOrder: materials.length };
+      // The trainer's explicit Yes/No choice is stored on the material; the
+      // trainee-side viewer must gate the Download button on this flag.
+      const material: CourseMaterial = { id: crypto.randomUUID(), courseId, title: title.trim(), description: "", fileUrl, fileName: file.name, fileType: storedFileType, allowDownload, uploadedBy: currentUser.id, uploadedAt: new Date().toISOString(), presentationOrder: materials.length };
 
       // ONE awaited sync path: addMaterial = local write + single cloud push
       // (supabaseCourseSync v3 writes the doc-store course_materials shape,
@@ -346,7 +351,7 @@ export default function UploadMaterials() {
           : `Saved on this device only — cloud sync failed: ${errText}. It will retry automatically on your next visit to this page.`);
       }
 
-      setTitle(""); setFile(null); setImagePreview(null); setUploadProgress(0);
+      setTitle(""); setFile(null); setImagePreview(null); setAllowDownload(true); setUploadProgress(0);
       setMaterials(prev => [...prev, material].sort((a, b) => (a.presentationOrder ?? 0) - (b.presentationOrder ?? 0)));
     } catch (err) { console.error("Upload error:", err); setError(err instanceof Error ? err.message : "Upload failed."); } finally { setUploading(false); }
   }
@@ -397,6 +402,26 @@ export default function UploadMaterials() {
   }
 
   function resetDragState() { setDraggedItemId(null); setDragOverItemId(null); }
+
+  // ====================================================================
+  // Toggle "Allow to download" for an existing material. The trainer picks
+  // Yes/No per file; trainees can only download materials marked Yes. Uses
+  // the same updateMaterials() path as the reorder, so it lands in Dexie and
+  // the cloud doc-store row in one batched write.
+  // ====================================================================
+  async function setMaterialAllowDownload(id: string, next: boolean) {
+    const updated = materials.map(m => (m.id === id ? { ...m, allowDownload: next } : m));
+    setMaterials(updated);
+    const res = await updateMaterials(updated);
+    if (!res.ok) {
+      const errText = String(res.error ?? "unknown error");
+      setSyncWarning(isRlsError(errText)
+        ? 'Download setting saved on this device only — Supabase RLS is blocking the update. course_materials needs an UPDATE policy for the "authenticated" role.'
+        : `Download setting saved on this device only — cloud sync failed: ${errText}`);
+    } else {
+      setSyncWarning("");
+    }
+  }
 
   async function startLesson() {
     if (materials.length === 0) return alert("Please add at least one file to start the lesson.");
@@ -462,6 +487,52 @@ export default function UploadMaterials() {
 
   const canUpload = !uploading && file !== null && title.trim() !== "";
 
+  /* Yes/No segmented control for "Allow to download". Reused in the upload
+     form (for the file being added) and on every row of the existing
+     materials list (so the trainer can change it after upload too).
+     drag-safe so it never starts a row reorder. */
+  const renderDownloadToggle = (
+    value: boolean,
+    onPick: (v: boolean) => void,
+    label?: string,
+    disabled?: boolean,
+  ) => (
+    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, marginLeft: 10 }}>
+      {label ? <span style={{ ...TS.label, fontSize: 12, color: C.textTertiary }}>{label}</span> : null}
+      <div style={{ display: "inline-flex", borderRadius: 999, padding: 3, background: C.separatorLight, border: `1px solid ${C.separator}` }}>
+        {([
+          { val: true, label: "Yes" },
+          { val: false, label: "No" },
+        ] as const).map((opt) => {
+          const active = value === opt.val;
+          return (
+            <button
+              key={opt.label}
+              type="button"
+              disabled={disabled}
+              onDragStart={(e) => e.preventDefault()}
+              draggable={false}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); if (!disabled) onPick(opt.val); }}
+              title={opt.val ? "Trainees may download this file" : "Trainees can only view this file in the live session"}
+              style={{
+                padding: "5px 14px", borderRadius: 999, border: "none",
+                background: active ? (opt.val ? C.green : C.red) : "transparent",
+                color: active ? "#FFFFFF" : C.textTertiary,
+                fontFamily: FONT, fontSize: 12.5, fontWeight: 600,
+                cursor: disabled ? "not-allowed" : "pointer",
+                opacity: disabled ? 0.5 : 1,
+                transition: MOTION,
+              }}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   return (
     <div style={{ minHeight: "100vh", background: C.bg, fontFamily: FONT, WebkitFontSmoothing: "antialiased", MozOsxFontSmoothing: "grayscale" }}>
       {/* MD3 top app bar — surface, business identity, tonal actions */}
@@ -504,6 +575,15 @@ export default function UploadMaterials() {
               </div>
             )}
           </div>
+          {/* Allow-to-download selector — trainer picks Yes/No per file.
+              "No" means trainees may only view the file in the live session. */}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 20px", borderTop: `1px solid ${C.separatorLight}`, gap: 14 }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ ...TS.label, fontSize: 13, fontWeight: 600, color: C.textPrimary }}>Allow trainees to download</div>
+              <div style={{ ...TS.label, fontSize: 11.5, marginTop: 3, color: C.textTertiary }}>If "No", trainees can only view this file during the live session.</div>
+            </div>
+            {renderDownloadToggle(allowDownload, setAllowDownload, undefined, uploading)}
+          </div>
           {uploading && (<div style={{ padding: "0 20px 16px 20px" }}><div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6, ...TS.label, fontSize: 12, color: C.textTertiary }}><span>{file?.type.startsWith("image/") ? "Compressing image..." : "Uploading..."}</span><span>{uploadProgress}%</span></div><div style={{ height: 8, background: C.separatorLight, borderRadius: 999, overflow: "hidden" }}><div style={{ height: "100%", background: C.medBlue, borderRadius: 999, width: `${uploadProgress}%`, transition: "width 0.2s" }} /></div></div>)}
         </div>
 
@@ -524,6 +604,9 @@ export default function UploadMaterials() {
               const meta = getFileMeta(mat.fileType ?? "");
               const isDragging = draggedItemId === mat.id;
               const isDragOver = dragOverItemId === mat.id;
+              // Legacy rows without an explicit flag default to downloadable
+              // (the previous behaviour), so old materials don't flip to "No".
+              const isDownloadable = mat.allowDownload !== false;
               return (
                 <div key={mat.id} draggable onDragStart={(e) => handleItemDragStart(e, mat.id)} onDragOver={(e) => handleItemDragOver(e, mat.id)} onDrop={(e) => handleItemDrop(e, mat.id)} onDragEnd={resetDragState} style={{ display: "flex", alignItems: "center", padding: "16px 20px", borderBottom: index === materials.length - 1 ? "none" : `1px solid ${C.separatorLight}`, opacity: isDragging ? 0.4 : 1, background: isDragOver ? C.medBlueBg : "transparent", transition: "background 0.15s, opacity 0.15s" }}>
 
@@ -550,6 +633,14 @@ export default function UploadMaterials() {
                     <div style={{ width: 40, height: 40, borderRadius: 12, background: meta.bg, color: meta.color, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 20, flexShrink: 0 }}>{meta.icon}</div>
                     <div style={{ flex: 1, minWidth: 0 }}><div style={{ ...TS.input, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{mat.title}</div><div style={{ ...TS.label, fontSize: 12, marginTop: 2, color: C.textTertiary }}>{meta.label} • {mat.fileName}</div></div>
                   </div>
+
+                  {/* Allow-to-download Yes/No — trainer can change it any time.
+                      Trainees see a Download button only when this is "Yes". */}
+                  {renderDownloadToggle(
+                    isDownloadable,
+                    (v) => { if (v !== isDownloadable) setMaterialAllowDownload(mat.id, v); },
+                    "Download",
+                  )}
 
                   {/* Delete button: drag-safe, no blocking dialogs */}
                   <button

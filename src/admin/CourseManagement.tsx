@@ -22,7 +22,6 @@ import {
   reconcileAllEnrollments,
   pushUserAssignmentsMirror,
 } from "../database/enrollmentDB";
-import { syncNow, totalPending, useSyncStatus } from "../database/sync";
 
 /* ============================================================================
    MATERIAL DESIGN 3 (MD3) DESIGN SYSTEM — Material You, light scheme
@@ -225,6 +224,23 @@ function isoFromFormDate(date: string): string {
    SMALL UI COMPONENTS
 ============================================================================ */
 
+const ICON_PATHS = {
+  refresh: "M23 4v6h-6M20.49 15a9 9 0 1 1-2.12-9.33L23 10",
+  add: "M12 5v14M5 12h14",
+  edit: "M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z",
+  people: "M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM23 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75",
+  delete: "M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M10 11v6M14 11v6",
+  close: "M18 6L6 18M6 6l12 12",
+};
+
+function Icon({ path, size = 20 }: { path: string; size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={path} />
+    </svg>
+  );
+}
+
 function Chip({ label, bg, fg }: { label: string; bg: string; fg: string }) {
   return (
     <span
@@ -369,6 +385,46 @@ function FilledButton({
   );
 }
 
+/** MD3 icon button — 40dp circular, transparent, 8% state layer on hover. */
+function IconButton({
+  onClick, label, disabled, danger, children,
+}: {
+  onClick: () => void;
+  label: string;
+  disabled?: boolean;
+  danger?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      aria-label={label}
+      title={label}
+      style={{
+        border: "none",
+        background: "transparent",
+        color: disabled ? C.outlineVariant : danger ? C.red : C.onSurfaceVariant,
+        width: 40,
+        height: 40,
+        borderRadius: "50%",
+        cursor: disabled ? "default" : "pointer",
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        transition: motion,
+        fontFamily: font,
+      }}
+      onMouseEnter={(e) => { if (!disabled) e.currentTarget.style.background = danger ? "rgba(179,38,30,0.08)" : "rgba(11,87,208,0.08)"; }}
+      onMouseLeave={(e) => { e.currentTarget.style.background = "transparent"; }}
+    >
+      {children}
+    </button>
+  );
+}
+
 /** MD3 checkbox — 20dp, 4dp corners, primary fill + white check when ticked. */
 function CheckSquare({ checked }: { checked: boolean }) {
   return (
@@ -488,12 +544,10 @@ const rowBase: CSSProperties = {
 function PersonRow({
   user,
   checked,
-  pending,
   onToggle,
 }: {
   user: any;
   checked: boolean;
-  pending: boolean;
   onToggle: () => void;
 }) {
   return (
@@ -555,7 +609,6 @@ function PersonRow({
           {user.phone || user.email || "No contact information"}
         </div>
       </div>
-      {pending && <Chip label="Pending" bg={C.orangeBg} fg={C.orange} />}
     </div>
   );
 }
@@ -628,7 +681,6 @@ function CourseListRow({
           {` · ${memberCount} ${memberCount === 1 ? "member" : "members"}`}
         </div>
       </div>
-      {course.synced === false && <Chip label="Pending" bg={C.orangeBg} fg={C.orange} />}
     </div>
   );
 }
@@ -1219,6 +1271,8 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
 
   const [selectedCourseId, setSelectedCourseId] = useState<string | null>(initialCourseId ?? null);
   const [tab, setTab] = useState<"details" | "members">("details");
+  const [courseFilter, setCourseFilter] = useState<"all" | "paid" | "free">("all");
+  const [detailOpen, setDetailOpen] = useState<boolean>(!!initialCourseId);
 
   const [courseSearch, setCourseSearch] = useState("");
   const [memberSearch, setMemberSearch] = useState("");
@@ -1244,12 +1298,6 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
   const draftDirtyRef = useRef(false);
   const loadSeqRef = useRef(0);
 
-  // ✅ LIVE SYNC STATE — from the database/sync engine: phase, connectivity
-  //    and queued-change counts (users/courses/enrollments/deletes). When the
-  //    pending chip clears, the per-row "待同步" badges clear with it.
-  const sync = useSyncStatus();
-  const syncPendingTotal = totalPending(sync);
-
   /* ------------------------------------------------------------------------
      SNACKBAR
   -------------------------------------------------------------------------- */
@@ -1265,7 +1313,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
   }
 
   // ✅ OFFLINE-FIRST: connectivity is surfaced, never blocking — every write
-  //    lands in Dexie first and syncs automatically when the network returns.
+  //    lands in Dexie first and uploads automatically when the network returns.
   const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
   useEffect(() => {
     const up = () => {
@@ -1342,7 +1390,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
             //    (keeps the Dexie string-key overloads happy).
             if (!c.id || deadCourses.has(c.id)) continue; // tombstoned locally — stays deleted
             const local: any = await db.courses.get(c.id);
-            if (local && local.synced === false) continue; // pending local edits win
+            if (local && local.synced === false) continue; // local edits win
             await db.courses.put({ ...c, synced: true });
           }
         }
@@ -1370,7 +1418,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         // enrollments (enrollmentDB only pushes via the Render API), so a
         // fresh device never saw assigned courses even when the cloud rows
         // existed. Runs BEFORE the reconcile dedupe and the final re-read
-        // below. Tombstone- and pending-removal-aware (see courseDB.ts).
+        // below. Tombstone-aware (see courseDB.ts).
         await pullEnrollmentsFromCloud(tenantId);
 
         await reconcileAllEnrollments(tenantId);
@@ -1421,16 +1469,6 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
     return m;
   }, [enrollRows]);
 
-  /** Pending sync state for each (userId, courseId) pair. */
-  const pendingPairs = useMemo(() => {
-    const m = new Map<string, boolean>();
-    for (const r of enrollRows) {
-      const key = `${r.userId}:${r.courseId}`;
-      m.set(key, m.has(key) ? m.get(key)! || r.synced === false : r.synced === false);
-    }
-    return m;
-  }, [enrollRows]);
-
   const trainers = useMemo(() => users.filter((u) => u.role === "trainer"), [users]);
   const trainees = useMemo(() => users.filter((u) => u.role === "trainee"), [users]);
 
@@ -1444,6 +1482,14 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         (c.tuitionType || "").toLowerCase().includes(q)
     );
   }, [courses, courseSearch]);
+
+  /** Search + filter-chip view used by the single course list. */
+  const visibleCourses = useMemo(() => {
+    if (courseFilter === "all") return filteredCourseList;
+    if (courseFilter === "paid")
+      return filteredCourseList.filter((c: any) => c.tuitionType === "paid");
+    return filteredCourseList.filter((c: any) => c.tuitionType !== "paid");
+  }, [filteredCourseList, courseFilter]);
 
   const memberQuery = memberSearch.trim().toLowerCase();
 
@@ -1482,6 +1528,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
 
   function selectCourse(id: string) {
     setSelectedCourseId(id);
+    setDetailOpen(true);
     draftDirtyRef.current = false;
     setDetailTabFromCourse(id);
     setMemberSearch("");
@@ -1509,18 +1556,15 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCourseId, courses]);
 
-  // ✅ AUTO-OPEN: the first course in the list opens itself as soon as data
-  //    is available (local paint or cloud merge) — its Details form and the
-  //    Members tab (with its users) show without an extra click. Hands off
-  //    whenever the admin already has a valid selection, and falls back to
-  //    the first course after a delete or a stale deep-link.
+  // In the list-and-sheet layout the admin opens a course explicitly — no
+  // auto-select of the first row. A deep-linked initialCourseId still opens
+  // its sheet once the course resolves from the local paint or cloud merge.
   useEffect(() => {
+    if (!initialCourseId || detailOpen) return;
     if (isLoading || merging) return;
-    if (selectedCourseId && courses.some((c: any) => c.id === selectedCourseId)) return;
-    const first = filteredCourseList[0];
-    if (first?.id) selectCourse(first.id);
+    if (courses.some((c: any) => c.id === initialCourseId)) selectCourse(initialCourseId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isLoading, merging, selectedCourseId, filteredCourseList]);
+  }, [initialCourseId, isLoading, merging, courses, detailOpen]);
 
   // Draft follows the canonical enrollment rows while the admin has not
   // ticked anything — a background merge can freely correct it.
@@ -1611,6 +1655,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       await loadData();
       setSelectedCourseId(id);
       setTab("details");
+      setDetailOpen(true);
     } catch (e: any) {
       showSnack(e?.message || "Could not create the course.", C.red);
     } finally {
@@ -1687,12 +1732,12 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
 
       showSnack(
         res.cloudSynced
-          ? `Roster saved — ${res.added.length} added, ${res.removed.length} removed · Synced`
+          ? `Roster saved — ${res.added.length} added, ${res.removed.length} removed`
           : `Roster saved locally — ${res.added.length} added, ${res.removed.length} removed · Will retry when online`,
         res.cloudSynced ? C.green : C.orange
       );
       if (res.errors.length > 0) {
-        console.warn("CourseManagement: roster sync errors", res.errors);
+        console.warn("CourseManagement: roster save errors", res.errors);
       }
 
       await loadData();
@@ -1773,6 +1818,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
 
   return (
     <div
+      className="cm-root"
       style={{
         width: "100%",
         minHeight: "100%",
@@ -1784,442 +1830,263 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       }}
     >
       <style>{`
-        @keyframes cmShimmer {
-          0% { opacity: 1; }
-          50% { opacity: 0.35; }
-          100% { opacity: 1; }
-        }
-
-        @keyframes cmFadeUp {
-          from { opacity: 0; transform: translateY(6px); }
-          to { opacity: 1; transform: none; }
-        }
-
-        @keyframes cmSnackbar {
-          from { transform: translate(-50%, 100%); opacity: 0; }
-          to { transform: translate(-50%, 0); opacity: 1; }
-        }
-
-        @keyframes cmRipple {
-          from { transform: scale(0); opacity: 0.12; }
-          to { transform: scale(4); opacity: 0; }
-        }
-
-        .cmLayout {
-          display: grid;
-          grid-template-columns: minmax(280px, 370px) minmax(0, 1fr);
-          gap: 20px;
-          align-items: stretch;
-        }
-
-        .cmMaster, .cmDetail { min-width: 0; min-height: 520px; display: flex; flex-direction: column; }
-
-        .cmList {
-          max-height: min(620px, 70vh);
-          overflow-y: auto;
-          overscroll-behavior: contain;
-        }
-
-        .cmDetailBody {
-          flex: 1;
-          overflow-y: auto;
-          overscroll-behavior: contain;
-        }
-
-        .cmList::-webkit-scrollbar, .cmDetailBody::-webkit-scrollbar, .cmDialog::-webkit-scrollbar { width: 6px; }
-        .cmList::-webkit-scrollbar-thumb, .cmDetailBody::-webkit-scrollbar-thumb, .cmDialog::-webkit-scrollbar-thumb {
-          background: #C4C7C5;
-          border-radius: 10px;
-        }
-        .cmList::-webkit-scrollbar-track, .cmDetailBody::-webkit-scrollbar-track, .cmDialog::-webkit-scrollbar-track {
-          background: transparent;
-        }
-
+        @keyframes cmShimmer { 0% { opacity: 1; } 50% { opacity: 0.35; } 100% { opacity: 1; } }
+        @keyframes cmFadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+        @keyframes cmSnackbar { from { transform: translateY(24px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+        @keyframes cmRipple { from { transform: scale(0); opacity: 0.12; } to { transform: scale(4); opacity: 0; } }
         @keyframes cmSpin { to { transform: rotate(360deg); } }
 
-        .cmLayout button:focus-visible, .cmLayout input:focus-visible, .cmLayout [tabindex]:focus-visible {
-          outline: 2px solid ${C.primary};
-          outline-offset: 2px;
-        }
+        .cm-root button:focus-visible,
+        .cm-root input:focus-visible,
+        .cm-root [tabindex]:focus-visible { outline: 2px solid ${C.primary}; outline-offset: 2px; }
+
+        .cm-rowitem { transition: background 0.12s ease; }
+        .cm-rowitem:hover { background: ${C.surfaceVariant}; }
+
+        .cm-chip { border: 1px solid ${C.outlineVariant}; background: ${C.surface}; color: ${C.onSurfaceVariant}; border-radius: 999px; padding: 8px 14px; font-size: 13px; font-weight: 500; cursor: pointer; min-height: 36px; display: inline-flex; align-items: center; font-family: ${font}; transition: ${motion}; }
+        .cm-chip--on { border-color: ${C.primary}; background: ${C.primaryContainer}; color: ${C.onPrimaryContainer}; }
+
+        .cm-seg { padding: 8px 16px; font-size: 14px; font-weight: 500; border: 1px solid ${C.outlineVariant}; background: transparent; color: ${C.onSurfaceVariant}; cursor: pointer; border-radius: 999px; transition: ${motion}; font-family: ${font}; }
+        .cm-seg--on { background: ${C.primaryContainer}; color: ${C.onPrimaryContainer}; border-color: ${C.primary}; }
+
+        .cm-fab { position: fixed; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); z-index: 50; display: inline-flex; align-items: center; gap: 8px; background: ${C.primary}; color: ${C.onPrimary}; border: none; border-radius: 18px; padding: 14px 20px 14px 16px; font-size: 14px; font-weight: 500; font-family: ${font}; cursor: pointer; box-shadow: ${S.level2}; max-width: calc(100vw - 32px); transition: transform 0.06s ease, filter 0.08s ease; }
+        .cm-fab:active { transform: scale(0.97); filter: brightness(0.96); }
+
+        .cmDialog { overflow-y: auto; }
+        .cmDialog::-webkit-scrollbar { width: 6px; }
+        .cmDialog::-webkit-scrollbar-thumb { background: #C4C7C5; border-radius: 10px; }
+        .cmDialog::-webkit-scrollbar-track { background: transparent; }
 
         @media (min-width: 640px) {
           .cmDialogShell { align-items: center; padding: 24px; }
           .cmDialog { width: 620px; max-height: 88vh; border-radius: ${R.xl}px; }
         }
-
-        @media (max-width: 880px) {
-          .cmLayout { grid-template-columns: 1fr; gap: 16px; }
-          .cmMaster, .cmDetail { min-height: auto; }
-          .cmList { max-height: 380px; }
-          .cmDetailBody { max-height: 560px; }
-        }
       `}</style>
 
-      <div
-        style={{
-          width: "100%",
-          maxWidth: PAGE_MAX,
-          margin: "0 auto",
-          padding: `20px ${gutter} 36px`,
-          boxSizing: "border-box",
-        }}
-      >
-        {/* ================================================================
-            PAGE HEADER — MD3 top app bar (flat, no card)
-        ================================================================= */}
-
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            rowGap: 14,
-            columnGap: 16,
-            width: "100%",
-            animation: "cmFadeUp 0.35s cubic-bezier(0.2,0,0,1) both",
-          }}
-        >
-          <div style={{ flex: "1 1 230px", minWidth: 0 }}>
-            <h1
-              style={{
-                margin: 0,
-                color: C.onSurface,
-                fontSize: "clamp(23px, 3vw, 28px)",
-                fontWeight: 500,
-                letterSpacing: "-0.01em",
-                lineHeight: 1.25,
-              }}
-            >
-              Courses
-            </h1>
-            <p style={{ margin: "6px 0 0", color: C.onSurfaceVariant, fontSize: 14, fontWeight: 400, lineHeight: 1.5 }}>
-              Create courses, edit their details, and attach trainers and trainees
-              {merging ? " · syncing…" : !online ? " · offline mode" : ""}
-            </p>
-          </div>
-
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-            {(merging || sync.phase === "syncing") && <Chip label="Syncing…" bg={C.blueBg} fg={C.blue} />}
-            {!online && <Chip label="Offline" bg={C.orangeBg} fg={C.orange} />}
-            {online && sync.offlineLogin && <Chip label="Offline sign-in" bg={C.orangeBg} fg={C.orange} />}
-            {sync.phase === "error" && <Chip label="Sync problem" bg={C.redBg} fg={C.red} />}
-            {syncPendingTotal > 0 && sync.phase !== "syncing" && (
-              <Chip
-                label={`${syncPendingTotal} pending`}
-                bg={C.orangeBg}
-                fg={C.orange}
-              />
-            )}
-            <MiniTextButton
-              label={sync.phase === "syncing" ? "Syncing…" : "Sync now"}
-              disabled={!sync.online || sync.phase === "syncing" || sync.offlineLogin}
-              onClick={() => void syncNow()}
-            />
-            <MiniTextButton label="Refresh" onClick={() => void loadData()} />
-            <FilledButton
-              label="+ New course"
-              onClick={() => {
-                setNewForm(EMPTY_COURSE_FORM);
-                setCreating(true);
-              }}
-            />
+      {/* M3 top app bar */}
+      <div style={{ position: "sticky", top: 0, zIndex: 20, background: C.surface, borderBottom: `1px solid ${C.outlineVariant}`, padding: "8px 12px", display: "flex", alignItems: "center", gap: 4, minHeight: 56, paddingLeft: "max(12px, env(safe-area-inset-left, 0px))", paddingRight: "max(12px, env(safe-area-inset-right, 0px))" }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <h1 style={{ margin: 0, fontSize: 20, fontWeight: 500, lineHeight: 1.2, color: C.onSurface, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>Courses</h1>
+          <div style={{ fontSize: 12, color: C.onSurfaceVariant, marginTop: 2 }}>
+            {isLoading ? "Loading courses…" : `${visibleCourses.length} of ${courses.length} courses${!online ? " · offline mode" : ""}`}
           </div>
         </div>
+        {!online && <Chip label="Offline" bg={C.orangeBg} fg={C.orange} />}
+        <IconButton label="Refresh" disabled={isLoading} onClick={() => void loadData()}>
+          <Icon path={ICON_PATHS.refresh} />
+        </IconButton>
+      </div>
 
-        {/* ✅ OFFLINE-FIRST banner — informative only, nothing is disabled:
-            courses, edits and rosters all keep working offline. */}
+      {/* Shell — centered content */}
+      <div style={{ maxWidth: 860, margin: "0 auto", padding: "16px 16px 112px", boxSizing: "border-box" }}>
         {!online && (
-          <div
-            style={{
-              marginTop: 14,
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              padding: "10px 14px",
-              borderRadius: R.md,
-              background: C.orangeBg,
-            }}
-          >
+          <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: R.md, background: C.orangeBg, marginBottom: 12 }}>
             <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke={C.orange} strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0 }}>
               <path d="m10.29 3.86-8.4 14.14A2 2 0 0 0 3.6 21h16.8a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z" />
               <path d="M12 9v4" />
               <path d="M12 17h.01" />
             </svg>
             <span style={{ fontSize: 13, color: C.orange, lineHeight: 1.45, flex: 1, minWidth: 0 }}>
-              You're offline — courses, edits and rosters save on this device and sync automatically when the connection returns.
+              You're offline — courses, edits and rosters save on this device and update automatically when the connection returns.
             </span>
           </div>
         )}
 
-        {/* ================================================================
-            MASTER / DETAIL LAYOUT
-        ================================================================= */}
-
-        <div className="cmLayout" style={{ marginTop: 18 }}>
-          {/* MASTER — course list */}
-          <div className="cmMaster" style={cardBase}>
-            <div style={{ padding: "14px 16px 10px" }}>
-              <SearchBox value={courseSearch} onChange={setCourseSearch} placeholder="Search courses…" />
+        {/* Stat tiles */}
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(96px, 1fr))", gap: 8, marginBottom: 12 }}>
+          {([
+            [courses.length, "Courses"],
+            [courses.filter((c: any) => c.tuitionType === "paid").length, "Paid"],
+            [courses.filter((c: any) => c.tuitionType !== "paid").length, "Free"],
+            [enrollRows.length, "Enrollments"],
+          ] as [number, string][]).map(([value, label]) => (
+            <div key={label} style={{ background: C.surface, border: `1px solid ${C.outlineVariant}`, borderRadius: 16, padding: "10px 12px", minWidth: 0 }}>
+              <span style={{ display: "block", fontSize: 20, fontWeight: 600, lineHeight: 1.2, color: C.onSurface }}>{value}</span>
+              <span style={{ display: "block", fontSize: 11, color: C.onSurfaceVariant, marginTop: 2 }}>{label}</span>
             </div>
-            <div className="cmList" style={{ borderTop: `1px solid ${C.separatorLight}` }}>
-              {isLoading ? (
-                <>
-                  <SkeletonRow />
-                  <SkeletonRow />
-                  <SkeletonRow />
-                </>
-              ) : filteredCourseList.length === 0 ? (
-                <EmptyState
-                  title={courseSearch ? "No matching courses" : "No courses yet"}
-                  description={
-                    courseSearch
-                      ? "Try a different search term, or clear the search box."
-                      : "Create your first course with “+ New course” — then attach trainers and trainees on the Members tab."
-                  }
-                />
-              ) : (
-                filteredCourseList.map((c: any) => (
-                  <CourseListRow
-                    key={c.id}
-                    course={c}
-                    selected={c.id === selectedCourseId}
-                    memberCount={membersByCourse.get(c.id)?.size ?? 0}
-                    onSelect={() => selectCourse(c.id)}
-                  />
-                ))
-              )}
-            </div>
-          </div>
+          ))}
+        </div>
 
-          {/* DETAIL — selected course */}
-          <div className="cmDetail" style={cardBase}>
-            {!selectedCourse ? (
-              <EmptyState
-                title="Select a course"
-                description="Pick a course on the left to edit its details or attach members — or create a new one."
-              />
-            ) : (
-              <>
-                {/* DETAIL HEADER */}
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 14,
-                    padding: "16px 20px 12px",
-                    borderBottom: `1px solid ${C.separatorLight}`,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <CourseIcon logo={selectedCourse.logo} size={48} />
-                  <div style={{ flex: 1, minWidth: 200 }}>
-                    <div style={{ fontSize: 18, fontWeight: 500, color: C.onSurface, lineHeight: 1.3 }}>
-                      {selectedCourse.name || "Untitled course"}
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
-                      <Chip
-                        label={selectedCourse.tuitionType === "paid" ? `UGX ${formatCurrency(selectedCourse.amount)}` : "Free"}
-                        bg={selectedCourse.tuitionType === "paid" ? C.orangeBg : C.greenBg}
-                        fg={selectedCourse.tuitionType === "paid" ? C.orange : C.green}
-                      />
-                      {detailStartDate && (
-                        <Chip label={`Starts ${detailStartDate}`} bg={C.surfaceVariant} fg={C.onSurfaceVariant} />
-                      )}
-                      <Chip label={`${memberCount} member${memberCount === 1 ? "" : "s"}`} bg={C.blueBg} fg={C.blue} />
-                      {selectedCourse.synced === false ? (
-                        <Chip label="Pending sync" bg={C.orangeBg} fg={C.orange} />
-                      ) : (
-                        <Chip label="Synced" bg={C.greenBg} fg={C.green} />
-                      )}
-                    </div>
-                  </div>
-                </div>
+        {/* M3 search */}
+        <SearchBox value={courseSearch} onChange={setCourseSearch} placeholder="Search courses…" />
 
-                {/* TAB SWITCH */}
-                <div style={{ display: "flex", gap: 8, padding: "10px 20px 0" }}>
-                  {(
-                    [
-                      ["details", "Details"],
-                      ["members", `Members (${memberCount})`],
-                    ] as const
-                  ).map(([key, label]) => {
-                    const on = tab === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => setTab(key)}
-                        style={{
-                          border: "none",
-                          background: on ? C.primaryContainer : "transparent",
-                          color: on ? C.onPrimaryContainer : C.onSurfaceVariant,
-                          fontSize: 14,
-                          fontWeight: 500,
-                          fontFamily: font,
-                          cursor: "pointer",
-                          padding: "8px 18px",
-                          borderRadius: R.xl,
-                          transition: motion,
-                        }}
-                      >
-                        {label}
-                      </button>
-                    );
-                  })}
-                </div>
+        {/* Filter chips */}
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0 14px" }}>
+          {(["all", "paid", "free"] as const).map((key) => {
+            const labels: Record<string, string> = { all: "All", paid: "Paid", free: "Free" };
+            const on = courseFilter === key;
+            return (
+              <button key={key} type="button" className={"cm-chip" + (on ? " cm-chip--on" : "")} onClick={() => setCourseFilter(key)}>
+                {labels[key]}
+              </button>
+            );
+          })}
+        </div>
 
-                {/* DETAILS TAB — edit form + danger zone */}
-                {tab === "details" ? (
-                  <div className="cmDetailBody" style={{ padding: "14px 20px 20px" }}>
-                    {courseFormPane(form, patchForm)}
-
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        marginTop: 18,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span style={{ fontSize: 13, color: formDirty ? C.orange : C.onSurfaceVariant }}>
-                        {formDirty ? "Unsaved changes" : "Everything saved"}
-                      </span>
-                      <FilledButton
-                        label={savingCourse ? "Saving…" : "Save changes"}
-                        onClick={() => void saveCourseEdits()}
-                        disabled={!formDirty || savingCourse}
-                      />
-                    </div>
-
-                    <div
-                      style={{
-                        marginTop: 26,
-                        border: `1px solid ${C.outlineVariant}`,
-                        borderRadius: R.md,
-                        padding: "16px 18px",
-                        background: C.surface,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <div style={{ flex: 1, minWidth: 220 }}>
-                        <div style={{ fontSize: 14, fontWeight: 500, color: C.red }}>Delete this course</div>
-                        <div style={{ fontSize: 12.5, color: C.onSurfaceVariant, lineHeight: 1.5, marginTop: 4 }}>
-                          Removes the course, its materials, assignments, schedules and every member
-                          enrollment on this device, then soft-deletes it in the cloud so other devices
-                          drop it on their next pull.
-                        </div>
+        {/* Course list */}
+        <div style={cardBase}>
+          {isLoading ? (
+            <>
+              <SkeletonRow />
+              <SkeletonRow />
+              <SkeletonRow />
+            </>
+          ) : visibleCourses.length === 0 ? (
+            <EmptyState
+              title={courseSearch || courseFilter !== "all" ? "No matching courses" : "No courses yet"}
+              description={
+                courseSearch || courseFilter !== "all"
+                  ? "No courses match the current search or filter."
+                  : "Tap “Add course” to create your first course, then attach trainers and trainees from its Members tab."
+              }
+            />
+          ) : (
+            visibleCourses.map((c: any) => {
+              const mc = membersByCourse.get(c.id)?.size ?? 0;
+              return (
+                <div key={c.id} className="cm-rowitem" style={{ display: "flex", alignItems: "center", gap: 12, padding: "12px 16px", borderBottom: `1px solid ${C.separatorLight}`, position: "relative", overflow: "hidden" }}>
+                  <div
+                    style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0, cursor: "pointer" }}
+                    onClick={(e) => { spawnRipple(e); selectCourse(c.id); }}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); selectCourse(c.id); } }}
+                  >
+                    <CourseIcon logo={c.logo} size={40} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 15, fontWeight: 500, color: C.onSurface, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{c.name || "Untitled course"}</div>
+                      <div style={{ fontSize: 12, color: C.onSurfaceVariant, marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {c.tuitionType === "paid" ? `UGX ${formatCurrency(c.amount)}` : "Free course"} · {mc} {mc === 1 ? "member" : "members"}
                       </div>
-                      <FilledButton danger label="Delete course" onClick={() => setConfirmDelete(selectedCourse)} />
                     </div>
                   </div>
-                ) : (
-                  /* MEMBERS TAB — attach users to the course */
-                  <div className="cmDetailBody" style={{ display: "flex", flexDirection: "column" }}>
-                    <div style={{ padding: "12px 20px 6px" }}>
-                      <SearchBox
-                        value={memberSearch}
-                        onChange={setMemberSearch}
-                        placeholder="Search trainers or trainees…"
-                      />
-                    </div>
-
-                    <div style={{ flex: 1, borderTop: `1px solid ${C.separatorLight}` }}>
-                      <SectionHeader
-                        title={`Trainers (${filteredTrainers.length})`}
-                        right={
-                          filteredTrainers.length > 0 ? (
-                            <MiniTextButton
-                              label={trainersOn ? "Deselect all" : "Select all"}
-                              onClick={() => setSectionAll(filteredTrainers.map((u: any) => u.id), !trainersOn)}
-                            />
-                          ) : undefined
-                        }
-                      />
-                      {filteredTrainers.map((u: any) => (
-                        <PersonRow
-                          key={u.id}
-                          user={u}
-                          checked={draft.has(u.id)}
-                          pending={!!pendingPairs.get(`${u.id}:${selectedCourse.id}`)}
-                          onToggle={() => toggleDraft(u.id)}
-                        />
-                      ))}
-                      {filteredTrainers.length === 0 && (
-                        <div style={{ padding: "14px 20px", fontSize: 13, color: C.onSurfaceVariant }}>
-                          No trainers in this institution yet.
-                        </div>
-                      )}
-
-                      <SectionHeader
-                        title={`Trainees (${filteredTrainees.length})`}
-                        right={
-                          filteredTrainees.length > 0 ? (
-                            <MiniTextButton
-                              label={traineesOn ? "Deselect all" : "Select all"}
-                              onClick={() => setSectionAll(filteredTrainees.map((u: any) => u.id), !traineesOn)}
-                            />
-                          ) : undefined
-                        }
-                      />
-                      {filteredTrainees.map((u: any) => (
-                        <PersonRow
-                          key={u.id}
-                          user={u}
-                          checked={draft.has(u.id)}
-                          pending={!!pendingPairs.get(`${u.id}:${selectedCourse.id}`)}
-                          onToggle={() => toggleDraft(u.id)}
-                        />
-                      ))}
-                      {filteredTrainees.length === 0 && (
-                        <div style={{ padding: "14px 20px", fontSize: 13, color: C.onSurfaceVariant }}>
-                          No trainees in this institution yet.
-                        </div>
-                      )}
-                    </div>
-
-                    {/* SAVE BAR */}
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 12,
-                        padding: "12px 20px",
-                        borderTop: `1px solid ${C.separatorLight}`,
-                        background: C.inset,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <span style={{ fontSize: 13, color: C.onSurfaceVariant }}>
-                        {hasChanges
-                          ? `${addedCount} to add · ${removedCount} to remove`
-                          : `${draft.size} member${draft.size === 1 ? "" : "s"} selected`}
-                      </span>
-                      <FilledButton
-                        label={savingRoster ? "Saving…" : "Save roster"}
-                        onClick={() => void saveRoster()}
-                        disabled={!hasChanges || savingRoster}
-                      />
-                    </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                    <IconButton label="Members" onClick={() => { selectCourse(c.id); setTab("members"); }}>
+                      <Icon path={ICON_PATHS.people} />
+                    </IconButton>
+                    <IconButton label="Edit" onClick={() => { selectCourse(c.id); setTab("details"); }}>
+                      <Icon path={ICON_PATHS.edit} />
+                    </IconButton>
+                    <IconButton label="Delete" danger onClick={() => setConfirmDelete(c)}>
+                      <Icon path={ICON_PATHS.delete} />
+                    </IconButton>
                   </div>
-                )}
-              </>
-            )}
-          </div>
+                </div>
+              );
+            })
+          )}
         </div>
       </div>
 
-      {/* ==================================================================
-          NEW COURSE DIALOG
-      ================================================================== */}
+      {/* M3 extended FAB */}
+      <button type="button" className="cm-fab" onClick={() => { setNewForm(EMPTY_COURSE_FORM); setCreating(true); }}>
+        <Icon path={ICON_PATHS.add} size={22} />
+        Add course
+      </button>
 
+      {/* Detail + members bottom sheet (replaces the desktop detail panel) */}
+      {detailOpen && selectedCourse && (
+        <div className="cmDialogShell" onClick={() => setDetailOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 60, background: C.scrim, display: "flex", alignItems: "flex-end", justifyContent: "center", padding: 0, boxSizing: "border-box" }}>
+          <div className="cmDialog" onClick={(e) => e.stopPropagation()} style={{ background: C.surface, width: "100%", maxHeight: "92vh", borderRadius: `${R.xl}px ${R.xl}px 0 0`, overflowY: "auto", boxSizing: "border-box", animation: "cmFadeUp 0.22s cubic-bezier(0.2, 0, 0, 1)" }}>
+            <div style={{ width: 36, height: 4, borderRadius: 999, background: C.outlineVariant, margin: "10px auto 6px" }} />
+            <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "6px 16px 12px", borderBottom: `1px solid ${C.separatorLight}`, flexWrap: "wrap" }}>
+              <CourseIcon logo={selectedCourse.logo} size={40} />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 18, fontWeight: 500, color: C.onSurface, lineHeight: 1.3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{selectedCourse.name || "Untitled course"}</div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  <Chip label={selectedCourse.tuitionType === "paid" ? `UGX ${formatCurrency(selectedCourse.amount)}` : "Free"} bg={selectedCourse.tuitionType === "paid" ? C.orangeBg : C.greenBg} fg={selectedCourse.tuitionType === "paid" ? C.orange : C.green} />
+                  {detailStartDate && <Chip label={`Starts ${detailStartDate}`} bg={C.surfaceVariant} fg={C.onSurfaceVariant} />}
+                  <Chip label={`${memberCount} member${memberCount === 1 ? "" : "s"}`} bg={C.blueBg} fg={C.blue} />
+                </div>
+              </div>
+              <IconButton label="Close" onClick={() => setDetailOpen(false)}>
+                <Icon path={ICON_PATHS.close} />
+              </IconButton>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, padding: "10px 16px 0" }}>
+              {(
+                [
+                  ["details", "Details"],
+                  ["members", `Members (${memberCount})`],
+                ] as const
+              ).map(([key, label]) => {
+                const on = tab === key;
+                return (
+                  <button key={key} type="button" className={"cm-seg" + (on ? " cm-seg--on" : "")} onClick={() => setTab(key)}>
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {tab === "details" ? (
+              <div style={{ padding: "14px 16px 20px" }}>
+                {courseFormPane(form, patchForm)}
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginTop: 18, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 13, color: formDirty ? C.orange : C.onSurfaceVariant }}>
+                    {formDirty ? "Unsaved changes" : "Everything saved"}
+                  </span>
+                  <FilledButton label={savingCourse ? "Saving…" : "Save changes"} onClick={() => void saveCourseEdits()} disabled={!formDirty || savingCourse} />
+                </div>
+                <div style={{ marginTop: 24, border: `1px solid ${C.outlineVariant}`, borderRadius: R.md, padding: 16, background: C.surface, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                  <div style={{ flex: 1, minWidth: 200 }}>
+                    <div style={{ fontSize: 14, fontWeight: 500, color: C.red }}>Delete this course</div>
+                    <div style={{ fontSize: 12.5, color: C.onSurfaceVariant, lineHeight: 1.5, marginTop: 4 }}>
+                      Removes the course, its materials, assignments, schedules and every member enrollment on this device, then soft-deletes it in the cloud so other devices drop it on their next pull.
+                    </div>
+                  </div>
+                  <FilledButton danger label="Delete course" onClick={() => setConfirmDelete(selectedCourse)} />
+                </div>
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column" }}>
+                <div style={{ padding: "12px 16px 6px" }}>
+                  <SearchBox value={memberSearch} onChange={setMemberSearch} placeholder="Search trainers or trainees…" />
+                </div>
+                <div style={{ borderTop: `1px solid ${C.separatorLight}` }}>
+                  <SectionHeader
+                    title={`Trainers (${filteredTrainers.length})`}
+                    right={
+                      filteredTrainers.length > 0 ? (
+                        <MiniTextButton label={trainersOn ? "Deselect all" : "Select all"} onClick={() => setSectionAll(filteredTrainers.map((u: any) => u.id), !trainersOn)} />
+                      ) : undefined
+                    }
+                  />
+                  {filteredTrainers.map((u: any) => (
+                    <PersonRow key={u.id} user={u} checked={draft.has(u.id)} onToggle={() => toggleDraft(u.id)} />
+                  ))}
+                  {filteredTrainers.length === 0 && (
+                    <div style={{ padding: "14px 16px", fontSize: 13, color: C.onSurfaceVariant }}>No trainers in this institution yet.</div>
+                  )}
+                  <SectionHeader
+                    title={`Trainees (${filteredTrainees.length})`}
+                    right={
+                      filteredTrainees.length > 0 ? (
+                        <MiniTextButton label={traineesOn ? "Deselect all" : "Select all"} onClick={() => setSectionAll(filteredTrainees.map((u: any) => u.id), !traineesOn)} />
+                      ) : undefined
+                    }
+                  />
+                  {filteredTrainees.map((u: any) => (
+                    <PersonRow key={u.id} user={u} checked={draft.has(u.id)} onToggle={() => toggleDraft(u.id)} />
+                  ))}
+                  {filteredTrainees.length === 0 && (
+                    <div style={{ padding: "14px 16px", fontSize: 13, color: C.onSurfaceVariant }}>No trainees in this institution yet.</div>
+                  )}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 16px", borderTop: `1px solid ${C.separatorLight}`, background: C.inset, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 13, color: C.onSurfaceVariant }}>
+                    {hasChanges ? `${addedCount} to add · ${removedCount} to remove` : `${draft.size} member${draft.size === 1 ? "" : "s"} selected`}
+                  </span>
+                  <FilledButton label={savingRoster ? "Saving…" : "Save roster"} onClick={() => void saveRoster()} disabled={!hasChanges || savingRoster} />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* New course dialog */}
       {creating && (
         <DialogShell
           title="New course"
@@ -2227,11 +2094,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           footer={
             <>
               <MiniTextButton label="Cancel" onClick={() => setCreating(false)} />
-              <FilledButton
-                label={savingCourse ? "Creating…" : "Create course"}
-                onClick={() => void createCourse()}
-                disabled={savingCourse}
-              />
+              <FilledButton label={savingCourse ? "Creating…" : "Create course"} onClick={() => void createCourse()} disabled={savingCourse} />
             </>
           }
         >
@@ -2239,23 +2102,14 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         </DialogShell>
       )}
 
-      {/* ==================================================================
-          DELETE CONFIRMATION
-      ================================================================== */}
-
+      {/* Delete confirmation */}
       {confirmDelete && (
         <DialogShell
           title="Delete course?"
-          onClose={() => {
-            if (!deleting) setConfirmDelete(null);
-          }}
+          onClose={() => { if (!deleting) setConfirmDelete(null); }}
           footer={
             <>
-              <MiniTextButton
-                label="Cancel"
-                onClick={() => setConfirmDelete(null)}
-                disabled={deleting}
-              />
+              <MiniTextButton label="Cancel" onClick={() => setConfirmDelete(null)} disabled={deleting} />
               <FilledButton danger label={deleting ? "Deleting…" : "Delete"} onClick={() => void removeCourse()} />
             </>
           }
@@ -2268,31 +2122,13 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         </DialogShell>
       )}
 
-      {/* ==================================================================
-          SNACKBAR
-      ================================================================== */}
-
+      {/* Snackbar — seated above the FAB */}
       {snackbar && (
-        <div
-          style={{
-            position: "fixed",
-            left: "50%",
-            bottom: 24,
-            transform: "translateX(-50%)",
-            zIndex: 70,
-            background: C.inverseSurface,
-            color: C.inverseOnSurface,
-            borderRadius: R.sm,
-            padding: "12px 18px",
-            fontSize: 13.5,
-            lineHeight: 1.5,
-            maxWidth: "min(560px, calc(100vw - 32px))",
-            boxShadow: S.level2,
-            animation: "cmSnackbar 0.25s cubic-bezier(0.2,0,0,1)",
-            textAlign: "center",
-          }}
-        >
-          {snackbar.message}
+        <div role="status" style={{ position: "fixed", left: 16, right: 16, bottom: "calc(84px + env(safe-area-inset-bottom, 0px))", zIndex: 70, background: C.inverseSurface, color: C.inverseOnSurface, borderRadius: R.sm, padding: "12px 8px 12px 16px", fontSize: 13.5, lineHeight: 1.5, display: "flex", gap: 6, alignItems: "flex-start", maxWidth: "min(560px, calc(100vw - 32px))", margin: "0 auto", boxShadow: S.level2, animation: "cmSnackbar 0.25s cubic-bezier(0.2, 0, 0, 1)" }}>
+          <span style={{ flex: 1, wordBreak: "break-word" }}>{snackbar.message}</span>
+          <button type="button" onClick={() => setSnackbar(null)} aria-label="Dismiss" style={{ border: "none", background: "transparent", color: C.inverseOnSurface, width: 32, height: 32, borderRadius: "50%", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+            <Icon path={ICON_PATHS.close} size={16} />
+          </button>
         </div>
       )}
     </div>

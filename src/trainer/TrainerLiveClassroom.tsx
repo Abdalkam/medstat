@@ -17,23 +17,23 @@ import { getCourseMaterials } from "../database/materialDB";
 import { startLiveSession, endLiveSession, getLiveSession } from "../database/liveSessionDB";
 import { startPresentation, getLivePresentation, updatePresentation, clearPresentation } from "../database/livePresentationDB";
 
-const C = { textPrimary: "#1C1C1E", textTertiary: "#8E8E93", bg: "#F2F2F7", card: "#FFFFFF", separator: "#E5E5EA", medBlue: "#007AFF", medBlueBg: "#E8F2FF", red: "#FF3B30", redBg: "#FFEFEE", purple: "#AF52DE", purpleBg: "#F5F0FF", orange: "#FF9F0A", orangeBg: "#FFF6EB", green: "#34C759", greenBg: "#EAF9EE", iosBtnBg: "#E5E5EA", panelBg: "#F8F9FA" };
+const C = { textPrimary: "#1C1B1F", textTertiary: "#49454F", bg: "#FEF7FF", card: "#FFFBFE", separator: "#CAC4D0", medBlue: "#6750A4", medBlueBg: "#EADDFF", red: "#B3261E", redBg: "#F9DEDC", purple: "#6750A4", purpleBg: "#EADDFF", orange: "#E65100", orangeBg: "#FFF3E0", green: "#386A20", greenBg: "#C8E6A9", iosBtnBg: "#E7E0EC", panelBg: "#F3EDF7" };
 
 // Daily room URLs resolved from Supabase (see getDailyRoomUrl). Kept per
 // page load so a URL updated in the DB is picked up on the next reload.
 const dailyRoomCache = new Map<string, string>();
 
 function getFileMeta(fileType: string) {
-  if (fileType.includes("pdf")) return { icon: "ðŸ“„", color: C.red, bg: C.redBg, label: "PDF" };
-  if (fileType.includes("video")) return { icon: "ðŸŽ¬", color: C.purple, bg: C.purpleBg, label: "Video" };
-  if (fileType.includes("audio")) return { icon: "ðŸŽµ", color: C.purple, bg: C.purpleBg, label: "Audio" };
-  if (fileType.includes("image")) return { icon: "ðŸ–¼ï¸", color: C.green, bg: C.greenBg, label: "Image" };
-  return { icon: "ðŸ“", color: C.textTertiary, bg: C.bg, label: "File" };
+  if (fileType.includes("pdf")) return { icon: "📄", color: C.red, bg: C.redBg, label: "PDF" };
+  if (fileType.includes("video")) return { icon: "🎬", color: C.purple, bg: C.purpleBg, label: "Video" };
+  if (fileType.includes("audio")) return { icon: "🎵", color: C.purple, bg: C.purpleBg, label: "Audio" };
+  if (fileType.includes("image")) return { icon: "🖼️", color: C.green, bg: C.greenBg, label: "Image" };
+  return { icon: "📁", color: C.textTertiary, bg: C.bg, label: "File" };
 }
 
 /* Render only image sources that cannot 404: data URLs, absolute/protocol-
    relative/blob URLs, app-absolute paths. Bare filenames ("loadlogo.png")
-   resolve against the app origin and break â€” drop them so the fallback
+   resolve against the app origin and break — drop them so the fallback
    monogram renders instead. */
 function normalizeImageSrc(value?: string | null): string {
   const raw = (value ?? "").trim();
@@ -64,8 +64,8 @@ const FONT_OPTIONS: FontOptions = {
 };
 
 /* Quick pen palette for the blackboard, shown in the sidebar "Blackboard
-   Tools" card. White first â€” the board surface is dark. */
-const PEN_COLORS: string[] = ["#FFFFFF", "#FFD60A", "#FF3B30", "#FF9F0A", "#34C759", "#00A5F4", "#AF52DE", "#1C1C1E"];
+   Tools" card. White first — the board surface is dark. */
+const PEN_COLORS: string[] = ["#FFFFFF", "#FFD60A", "#FF3B30", "#FF9F0A", "#34C759", "#6750A4", "#AF52DE", "#1C1C1E"];
 
 /* ---- re-render guards ------------------------------------------------------ */
 /* fetchLiveData() runs every 5s and on every realtime event. These helpers let
@@ -112,7 +112,7 @@ function sameMaterials(a: CourseMaterial[], b: CourseMaterial[]): boolean {
 export default function TrainerLiveClassroom() {
   const { courseId } = useParams();
   const navigate = useNavigate();
-  /* Read once per mount and parse defensively â€” JSON.parse on every render
+  /* Read once per mount and parse defensively — JSON.parse on every render
      was wasteful, and a corrupted localStorage value could throw. */
   const currentUser = useMemo(() => {
     try {
@@ -153,8 +153,8 @@ export default function TrainerLiveClassroom() {
   const [isVoiceJoined, setIsVoiceJoined] = useState(false);
   const [videoTrack, setVideoTrack] = useState<MediaStreamTrack | null>(null);
 
-  /* â”€â”€ Screen share (Teams-style) â”€â”€ Files LiveClass can't render inline
-     (.psd, .fig, .dwg, .zip, â€¦) are shown to the class by broadcasting the
+  /* -- Screen share (Teams-style) -- Files LiveClass can't render inline
+     (.psd, .fig, .dwg, .zip, …) are shown to the class by broadcasting the
      trainer's screen through Daily, which mirrors them to every learner.
      `screenShareTrack` is the live MediaStreamTrack; `screenShareStream`
      is the MediaStream we hand to LiveClassView so it can bind a <video>.
@@ -166,7 +166,7 @@ export default function TrainerLiveClassroom() {
 
   const [mediaProblem, setMediaProblem] = useState<MediaProblem | null>(null);
 
-  /* Responsive layout: â‰¤760px is "phone" â€” the side panels become overlay
+  /* Responsive layout: ≤760px is "phone" — the side panels become overlay
      drawers so the classroom canvas keeps its full width on any device. */
   const [isMobile, setIsMobile] = useState<boolean>(
     () => typeof window !== "undefined" && window.matchMedia("(max-width: 760px)").matches
@@ -179,7 +179,7 @@ export default function TrainerLiveClassroom() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  /* Panel defaults per device class â€” drawers closed on phones. */
+  /* Panel defaults per device class — drawers closed on phones. */
   useEffect(() => {
     setIsLeftCollapsed(isMobile);
     setIsChatOpen(!isMobile);
@@ -188,32 +188,34 @@ export default function TrainerLiveClassroom() {
   useDailyEvent("track-started", (event) => {
     if (!event.participant?.local) return;
     /* Daily reports screen-share tracks with track.kind === "screen"
-       (separate from the camera "video" track). Capture it into a
-       MediaStream for LiveClassView and flip isSharing on. */
-    const kind = (event.track as any)?.kind;
-    if (kind === "video") {
-      setVideoTrack(event.track as unknown as MediaStreamTrack);
-    } else if (kind === "screen" || (event.track as any)?.screenTrack) {
-      const track = event.track as unknown as MediaStreamTrack;
+       (separate from the camera "video" track). Check screen FIRST: if a
+       screen track ever arrived labelled as "video" it would land in the
+       mirrored camera self-view and the shared screen would appear
+       inverted, so a screen track must never become the camera track. */
+    const t = event.track as any;
+    if (t?.kind === "screen" || t?.screenTrack) {
+      const track = t as MediaStreamTrack;
       screenShareTrackRef.current = track;
       setScreenShareStream(new MediaStream([track]));
       setIsSharing(true);
+    } else if (t?.kind === "video") {
+      setVideoTrack(t as MediaStreamTrack);
     }
   });
   useDailyEvent("track-stopped", (event) => {
     if (!event.participant?.local) return;
-    const kind = (event.track as any)?.kind;
-    if (kind === "video") {
-      setVideoTrack(null);
-    } else if (kind === "screen" || (event.track as any)?.screenTrack) {
+    const t = event.track as any;
+    if (t?.kind === "screen" || t?.screenTrack) {
       screenShareTrackRef.current = null;
       setScreenShareStream(null);
       setIsSharing(false);
+    } else if (t?.kind === "video") {
+      setVideoTrack(null);
     }
   });
 
   /* Self-view tile: attach the camera stream once per track. Do NOT build the
-     MediaStream inside an inline ref callback â€” inline refs re-run on every
+     MediaStream inside an inline ref callback — inline refs re-run on every
      re-render, and re-assigning srcObject restarts the video element. That is
      what made the tile blink on every poll / blackboard stroke. */
   const selfViewRef = useRef<HTMLVideoElement | null>(null);
@@ -343,7 +345,7 @@ export default function TrainerLiveClassroom() {
     if (!courseId) return;
     // disposed marks an intentional teardown (StrictMode double-mount in dev,
     // or leaving the classroom). The CLOSED status that fires right after our
-    // own removeChannel() is expected â€” not a network failure â€” so we don't
+    // own removeChannel() is expected — not a network failure — so we don't
     // log it as one.
     let disposed = false;
     const handleDebouncedFetch = () => { if (fetchTimerRef.current) clearTimeout(fetchTimerRef.current); fetchTimerRef.current = setTimeout(() => fetchLiveData(), 300); };
@@ -356,9 +358,9 @@ export default function TrainerLiveClassroom() {
       .on("postgres_changes", { event: "*", schema: "public", table: "allowed_speakers", filter: `course_id=eq.${courseId}` }, handleDebouncedFetch)
       .subscribe((status: string) => {
         if (status === "SUBSCRIBED") { console.log("[Trainer] Realtime connected"); fetchLiveData(); }
-        else if (!disposed && (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED")) console.warn(`[Trainer] Realtime ${status} â€” using polling fallback`);
+        else if (!disposed && (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED")) console.warn(`[Trainer] Realtime ${status} — using polling fallback`);
       });
-    // Polling fallback â€” raised hands, attendance and learner joins still
+    // Polling fallback — raised hands, attendance and learner joins still
     // arrive even if the realtime socket drops or the classroom tables are
     // not yet in the supabase_realtime publication. Mirrors the trainee side.
     const pollTimer = window.setInterval(() => { if (document.visibilityState === "visible") fetchLiveData(); }, 5000);
@@ -435,7 +437,7 @@ export default function TrainerLiveClassroom() {
       await daily.setLocalVideo(false);
       setIsVoiceJoined(true);
       return true;
-    } catch (e) { console.warn("[Trainer] Daily join failed â€” check the room exists in your Daily dashboard:", roomUrl, e); return false; }
+    } catch (e) { console.warn("[Trainer] Daily join failed — check the room exists in your Daily dashboard:", roomUrl, e); return false; }
     finally { setIsConnecting(false); }
   }
 
@@ -459,12 +461,12 @@ export default function TrainerLiveClassroom() {
     try { const n = !isCamOn; await daily!.setLocalVideo(n); setIsCamOn(n); } catch (e) {}
   }
 
-  /* â”€â”€ Screen share (Teams-style) â”€â”€ Uses Daily's native screen-share
+  /* -- Screen share (Teams-style) -- Uses Daily's native screen-share
      API: daily.startScreenShare() asks the browser for a screen/window/tab
      via getDisplayMedia and broadcasts the track to everyone in the room.
      The track-started/stopped Daily events keep our local state in sync,
      including when the trainer clicks the browser's own "Stop sharing"
-     bar â€” so isSharing / screenShareStream always reflect reality. â”€â”€ */
+     bar — so isSharing / screenShareStream always reflect reality. -- */
   async function startScreenShare() {
     if (!daily) return;
     const ok = await ensureJoined();
@@ -675,7 +677,7 @@ export default function TrainerLiveClassroom() {
     localStorage.removeItem("currentUser"); localStorage.removeItem("authToken"); localStorage.removeItem("adminDeviceId"); window.dispatchEvent(new Event("authStateChanged")); navigate("/login");
   }
 
-  /* â”€â”€ Panel toggles â”€â”€ On phones the chat drawer and the controls drawer
+  /* -- Panel toggles -- On phones the chat drawer and the controls drawer
      share the screen edges, so opening the control sidebar closes the chat
      first: the two drawers can never stack on top of each other. On desktop
      all panels are static flex columns and cannot overlap at all. */
@@ -695,14 +697,14 @@ export default function TrainerLiveClassroom() {
   );
 
   /* Sidebar card + section title styles, shared by every control group. */
-  const cardStyle: React.CSSProperties = { background: C.card, borderRadius: "14px", padding: "12px", boxShadow: "0 1px 3px rgba(0,0,0,0.05)", border: "1px solid rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", gap: "10px", flexShrink: 0 };
+  const cardStyle: React.CSSProperties = { background: C.card, borderRadius: "16px", padding: "12px", boxShadow: "0 1px 3px rgba(0,0,0,0.05)", border: "1px solid rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", gap: "10px", flexShrink: 0 };
   const sectionTitleStyle: React.CSSProperties = { fontSize: "12px", color: C.textTertiary, textTransform: "uppercase", fontWeight: "700", letterSpacing: "0.6px", margin: 0 };
 
-  const iosBtnStyle: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", padding: "10px", border: "none", borderRadius: "10px", flex: 1, cursor: "pointer", transition: "transform 0.1s ease, opacity 0.2s ease", boxShadow: "0 1px 2px rgba(0,0,0,0.05)", WebkitTapHighlightColor: "transparent" };
-  const toolBtnStyle = (isActive: boolean): React.CSSProperties => ({ width: "44px", height: "44px", borderRadius: "12px", border: "none", background: isActive ? "rgba(0, 165, 244, 0.2)" : "transparent", color: isActive ? "#00A5F4" : "#8E8E93", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.2s ease", flexShrink: 0 });
+  const iosBtnStyle: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", padding: "12px", border: "none", borderRadius: "20px", flex: 1, cursor: "pointer", transition: "transform 0.1s ease, opacity 0.2s ease", boxShadow: "0 1px 2px rgba(0,0,0,0.05)", WebkitTapHighlightColor: "transparent" };
+  const toolBtnStyle = (isActive: boolean): React.CSSProperties => ({ width: "44px", height: "44px", borderRadius: "16px", border: "none", background: isActive ? "rgba(103, 80, 164, 0.2)" : "transparent", color: isActive ? "#6750A4" : "#49454F", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.2s ease", flexShrink: 0 });
   const permBtnStyle = (): React.CSSProperties => ({ border: "none", padding: "4px 8px", borderRadius: "6px", fontSize: "11px", fontWeight: "600", cursor: "pointer" });
   const avBtnStyle: React.CSSProperties = { width: isMobile ? "44px" : "48px", height: isMobile ? "44px" : "48px", borderRadius: "50%", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "transform 0.1s ease", WebkitTapHighlightColor: "transparent", flexShrink: 0 };
-  /* FIX: drawingActiveTool removed â€” the canvas DrawingBlackboard receives
+  /* FIX: drawingActiveTool removed — the canvas DrawingBlackboard receives
      the REAL activeTool ("pen" | "eraser" | "text") and handles the text
      tool itself (place/edit/drag labels on the board, keyboard-friendly). */
 
@@ -720,12 +722,21 @@ export default function TrainerLiveClassroom() {
     <div className="tlc-root" style={{ display: "flex", flexDirection: "column", background: C.bg, overflow: "hidden" }}>
       <style>{`@keyframes avspin { to { transform: rotate(360deg); } }
 @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
-.tlc-root { height: 100vh; height: 100dvh; width: 100%; }`}</style>
+.tlc-root { height: 100vh; height: 100dvh; width: 100%; font-family: 'Roboto', 'Roboto Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+/* Screen-share must render upright. A mirrored shared screen (scaleX(-1))
+   inverts text and makes the content unreadable. Only the camera self-view
+   is mirrored (selfie convention). LiveClassView renders the shared screen
+   in a <video>; force it upright regardless of any mirror on generic tiles. */
+.tlc-root video[data-screen-share="true"],
+.tlc-root video[data-kind="screen"],
+.tlc-root .lcv-screen-share video,
+.tlc-root .screen-share-video,
+.tlc-root .screen-share-preview video { transform: none !important; -webkit-transform: none !important; }`}</style>
       <DailyAudio />
 
-      {/* App Bar â€” white, logo + business identity left, trainer + controls right.
+      {/* App Bar — white, logo + business identity left, trainer + controls right.
           Responsive: phones hide the phone number and trainer name; all
-          tap targets stay â‰¥32px and the row never overflows. */}
+          tap targets stay ≥32px and the row never overflows. */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: isMobile ? "8px 10px" : "10px 16px", background: C.card, borderBottom: `1px solid ${C.separator}`, flexShrink: 0, zIndex: 10 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
           {safeLogo ? (
@@ -778,7 +789,7 @@ export default function TrainerLiveClassroom() {
       </div>
 
       <div style={{ flex: 1, display: "flex", overflow: "hidden", position: "relative" }}>
-        {/* â•â•â• CONTROL SIDEBAR â€” a static rail on desktop (always part of the
+        {/* --- CONTROL SIDEBAR — a static rail on desktop (always part of the
             layout, never floating above the classroom) and a slide-in drawer
             on phones. ALL classroom controls live here: session, lesson
             pages, blackboard tools, raised hands, participants. */}
@@ -798,7 +809,7 @@ export default function TrainerLiveClassroom() {
           borderRight: `1px solid ${C.separator}`,
           transition: "flex 0.3s ease, padding 0.3s ease",
         }}>
-          {/* â”€â”€ Session card â”€â”€ */}
+          {/* -- Session card -- */}
           <div style={cardStyle}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <button onClick={() => navigate("/trainer")} style={{ background: "none", border: "none", color: C.medBlue, cursor: "pointer", display: "flex", alignItems: "center", padding: 0, gap: "4px", fontSize: "14px", fontWeight: "600" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>Exit</button>
@@ -810,11 +821,11 @@ export default function TrainerLiveClassroom() {
             {sessionActive ? (
               <button onClick={stopSession} style={{ width: "100%", padding: "10px", background: C.redBg, color: C.red, border: "none", borderRadius: "10px", fontWeight: "700", cursor: "pointer", fontSize: "13px" }}>End Class</button>
             ) : (
-              <button onClick={startSession} disabled={isConnecting} style={{ width: "100%", padding: "10px", background: C.medBlue, color: "#FFFFFF", border: "none", borderRadius: "10px", fontWeight: "700", cursor: "pointer", fontSize: "13px", opacity: isConnecting ? 0.6 : 1 }}>{isConnecting ? "Connectingâ€¦" : "Start Class"}</button>
+              <button onClick={startSession} disabled={isConnecting} style={{ width: "100%", padding: "10px", background: C.medBlue, color: "#FFFFFF", border: "none", borderRadius: "10px", fontWeight: "700", cursor: "pointer", fontSize: "13px", opacity: isConnecting ? 0.6 : 1 }}>{isConnecting ? "Connecting…" : "Start Class"}</button>
             )}
           </div>
 
-          {/* â”€â”€ Lesson card: current page, prev/next, blackboard toggle â”€â”€ */}
+          {/* -- Lesson card: current page, prev/next, blackboard toggle -- */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Lesson</p>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.bg, borderRadius: "10px", padding: "8px 10px" }}>
@@ -823,23 +834,23 @@ export default function TrainerLiveClassroom() {
               </span>
               {!isBlackboardMode && materials.length > 0 && (
                 <span style={{ fontSize: "11px", fontWeight: "700", color: C.medBlue, background: C.medBlueBg, padding: "3px 8px", borderRadius: "999px", flexShrink: 0 }}>
-                  {currentPageIndex >= 0 ? `${currentPageIndex + 1} / ${materials.length}` : `â€“ / ${materials.length}`}
+                  {currentPageIndex >= 0 ? `${currentPageIndex + 1} / ${materials.length}` : `– / ${materials.length}`}
                 </span>
               )}
             </div>
             {presentation && !isBlackboardMode && (
               <div style={{ display: "flex", background: C.bg, borderRadius: "10px", padding: "4px" }}>
-                <button onClick={() => changePage(-1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: "8px" }}>â€¹ Prev</button>
-                <button onClick={() => changePage(1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: "8px" }}>Next â€º</button>
+                <button onClick={() => changePage(-1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: "8px" }}>‹ Prev</button>
+                <button onClick={() => changePage(1)} style={{ flex: 1, padding: "8px", border: "none", background: "transparent", cursor: "pointer", color: C.medBlue, fontWeight: "600", borderRadius: "8px" }}>Next ›</button>
               </div>
             )}
-            {/* NEW: in-PDF page stepper (only for PDF materials) â€” pushes
+            {/* NEW: in-PDF page stepper (only for PDF materials) — pushes
                 current_page to every learner's viewer. */}
             {presentation && !isBlackboardMode && (presentation.fileType || "").toLowerCase().includes("pdf") && (
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.bg, borderRadius: "10px", padding: "4px 10px" }}>
                 <span style={{ fontSize: "12px", fontWeight: "600", color: C.textTertiary }}>PDF page</span>
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <button onClick={() => changePdfPage(-1)} style={{ width: 30, height: 30, borderRadius: "8px", border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }}>âˆ’</button>
+                  <button onClick={() => changePdfPage(-1)} style={{ width: 30, height: 30, borderRadius: "8px", border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }}>−</button>
                   <span style={{ fontSize: "13px", fontWeight: "700", color: C.textPrimary, minWidth: 22, textAlign: "center" }}>{liveState?.currentPage ?? 1}</span>
                   <button onClick={() => changePdfPage(1)} style={{ width: 30, height: 30, borderRadius: "8px", border: "none", background: C.card, color: C.medBlue, fontSize: "16px", fontWeight: "700", cursor: "pointer", boxShadow: "0 1px 2px rgba(0,0,0,0.06)" }}>+</button>
                 </div>
@@ -851,30 +862,30 @@ export default function TrainerLiveClassroom() {
             </button>
           </div>
 
-          {/* â”€â”€ Blackboard tools card â€” only while blackboard mode is on.
+          {/* -- Blackboard tools card — only while blackboard mode is on.
               The old tool strip under the canvas moved here so every
-              control lives in the sidebar. â”€â”€ */}
+              control lives in the sidebar. -- */}
           {isBlackboardMode && (
             <div style={cardStyle}>
               <p style={sectionTitleStyle}>Blackboard Tools</p>
               <div style={{ display: "flex", gap: "8px" }}>
-                <button onClick={() => selectTool("pen")} title="Pen" style={{ ...toolBtnStyle(activeTool === "pen"), background: activeTool === "pen" ? "rgba(0, 165, 244, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg></button>
-                <button onClick={() => selectTool("eraser")} title="Eraser" style={{ ...toolBtnStyle(activeTool === "eraser"), background: activeTool === "eraser" ? "rgba(0, 165, 244, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 20H7L3 16C2.5 15.5 2.5 14.5 3 14L13 4L20 11L11 20"/></svg></button>
-                <button onClick={() => selectTool("text")} title="Text â€” name parts of the drawing" style={{ ...toolBtnStyle(activeTool === "text"), background: activeTool === "text" ? "rgba(175, 82, 222, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg></button>
+                <button onClick={() => selectTool("pen")} title="Pen" style={{ ...toolBtnStyle(activeTool === "pen"), background: activeTool === "pen" ? "rgba(103, 80, 164, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg></button>
+                <button onClick={() => selectTool("eraser")} title="Eraser" style={{ ...toolBtnStyle(activeTool === "eraser"), background: activeTool === "eraser" ? "rgba(103, 80, 164, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 20H7L3 16C2.5 15.5 2.5 14.5 3 14L13 4L20 11L11 20"/></svg></button>
+                <button onClick={() => selectTool("text")} title="Text — name parts of the drawing" style={{ ...toolBtnStyle(activeTool === "text"), background: activeTool === "text" ? "rgba(175, 82, 222, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg></button>
               </div>
               {activeTool === "pen" && (
                 <>
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
                     {PEN_COLORS.map((col) => (
-                      <button key={col} onClick={() => setPenColor(col)} title={col} style={{ width: 22, height: 22, borderRadius: "50%", border: penColor === col ? "2px solid #00A5F4" : "2px solid rgba(0,0,0,0.08)", background: col, cursor: "pointer", padding: 0, flexShrink: 0 }} />
+                      <button key={col} onClick={() => setPenColor(col)} title={col} style={{ width: 22, height: 22, borderRadius: "50%", border: penColor === col ? "2px solid #6750A4" : "2px solid rgba(0,0,0,0.08)", background: col, cursor: "pointer", padding: 0, flexShrink: 0 }} />
                     ))}
-                    <label title="Custom colour" style={{ position: "relative", width: 22, height: 22, borderRadius: "50%", overflow: "hidden", border: "2px solid rgba(0,0,0,0.08)", cursor: "pointer", flexShrink: 0, background: "conic-gradient(#FF3B30, #FF9F0A, #34C759, #00A5F4, #AF52DE, #FF3B30)" }}>
+                    <label title="Custom colour" style={{ position: "relative", width: 22, height: 22, borderRadius: "50%", overflow: "hidden", border: "2px solid rgba(0,0,0,0.08)", cursor: "pointer", flexShrink: 0, background: "conic-gradient(#FF3B30, #FF9F0A, #34C759, #6750A4, #AF52DE, #FF3B30)" }}>
                       <input type="color" value={penColor} onChange={(e) => setPenColor(e.target.value)} style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer", width: "100%", height: "100%" }} />
                     </label>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                     <span style={{ fontSize: "11px", color: C.textTertiary, fontWeight: "600", width: 44 }}>Width</span>
-                    <input type="range" min="1" max="20" value={penWidth} onChange={(e) => setPenWidth(Number(e.target.value))} style={{ flex: 1, accentColor: "#00A5F4" }} />
+                    <input type="range" min="1" max="20" value={penWidth} onChange={(e) => setPenWidth(Number(e.target.value))} style={{ flex: 1, accentColor: "#6750A4" }} />
                     <span style={{ fontSize: "11px", fontWeight: "700", color: C.textPrimary, width: 20, textAlign: "right" }}>{penWidth}</span>
                   </div>
                 </>
@@ -882,14 +893,14 @@ export default function TrainerLiveClassroom() {
               {activeTool === "eraser" && (
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span style={{ fontSize: "11px", color: C.textTertiary, fontWeight: "600", width: 44 }}>Size</span>
-                  <input type="range" min="10" max="100" value={eraserSize} onChange={(e) => setEraserSize(Number(e.target.value))} style={{ flex: 1, accentColor: "#00A5F4" }} />
+                  <input type="range" min="10" max="100" value={eraserSize} onChange={(e) => setEraserSize(Number(e.target.value))} style={{ flex: 1, accentColor: "#6750A4" }} />
                   <span style={{ fontSize: "11px", fontWeight: "700", color: C.textPrimary, width: 20, textAlign: "right" }}>{eraserSize}</span>
                 </div>
               )}
               <div style={{ display: "flex", gap: "6px", alignItems: "center", background: C.bg, borderRadius: "10px", padding: "4px 4px 4px 10px" }}>
                 <input
                   type="text"
-                  placeholder="Type to send to boardâ€¦"
+                  placeholder="Type to send to board…"
                   value={bbInput}
                   onChange={(e) => setBbInput(e.target.value)}
                   onKeyDown={(e) => { if (e.key === "Enter" && activeTool !== "text") sendBlackboardLine(); }}
@@ -908,7 +919,7 @@ export default function TrainerLiveClassroom() {
             </div>
           )}
 
-          {/* â”€â”€ Raised hands card â”€â”€ */}
+          {/* -- Raised hands card -- */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Raised Hands ({raisedHands.length})</p>
             {raisedHands.length === 0 ? (
@@ -919,8 +930,8 @@ export default function TrainerLiveClassroom() {
                   <div key={hand.user_id as string} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "6px", padding: "8px", background: C.orangeBg, borderRadius: "8px" }}>
                     <span style={{ fontSize: "13px", fontWeight: "600", color: C.textPrimary, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", minWidth: 0 }}>{hand.username || "Unknown"}</span>
                     <div style={{ display: "flex", gap: "6px", flexShrink: 0 }}>
-                      <button onClick={() => grantPermission(hand.user_id as string, "audio")} style={{ background: C.green, color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>ðŸŽ¤ Mic</button>
-                      <button onClick={() => grantPermission(hand.user_id as string, "video")} style={{ background: C.medBlue, color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>ðŸ“¹ Cam</button>
+                      <button onClick={() => grantPermission(hand.user_id as string, "audio")} style={{ background: C.green, color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>🎤 Mic</button>
+                      <button onClick={() => grantPermission(hand.user_id as string, "video")} style={{ background: C.medBlue, color: "#fff", border: "none", padding: "6px 10px", borderRadius: "6px", fontSize: "12px", fontWeight: "600", cursor: "pointer" }}>📹 Cam</button>
                     </div>
                   </div>
                 ))}
@@ -928,7 +939,7 @@ export default function TrainerLiveClassroom() {
             )}
           </div>
 
-          {/* â”€â”€ Participants card: per-learner mic / camera permissions â”€â”€ */}
+          {/* -- Participants card: per-learner mic / camera permissions -- */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Participants ({activeLearners.length})</p>
             {activeLearners.length === 0 ? (
@@ -942,12 +953,12 @@ export default function TrainerLiveClassroom() {
                       <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
                         <div style={{ width: "24px", height: "24px", borderRadius: "50%", background: C.greenBg, color: C.green, display: "flex", alignItems: "center", justifyContent: "center", fontSize: "11px", fontWeight: "600", flexShrink: 0 }}>{learner.username?.charAt(0).toUpperCase()}</div>
                         <span style={{ fontSize: "12px", fontWeight: "500", color: C.textPrimary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{learner.username}</span>
-                        {perms?.can_audio && <span title="Mic allowed" style={{ fontSize: 11 }}>ðŸŽ¤</span>}
-                        {perms?.can_video && <span title="Camera allowed" style={{ fontSize: 11 }}>ðŸ“¹</span>}
+                        {perms?.can_audio && <span title="Mic allowed" style={{ fontSize: 11 }}>🎤</span>}
+                        {perms?.can_video && <span title="Camera allowed" style={{ fontSize: 11 }}>📹</span>}
                       </div>
                       <div style={{ display: "flex", gap: "4px", flexShrink: 0 }}>
-                        {!perms?.can_audio && <button onClick={() => grantPermission(learner.id, "audio")} style={{ ...permBtnStyle(), background: C.greenBg, color: C.green }} title="Allow mic">ðŸŽ¤</button>}
-                        {!perms?.can_video && <button onClick={() => grantPermission(learner.id, "video")} style={{ ...permBtnStyle(), background: C.medBlueBg, color: C.medBlue }} title="Allow camera">ðŸ“¹</button>}
+                        {!perms?.can_audio && <button onClick={() => grantPermission(learner.id, "audio")} style={{ ...permBtnStyle(), background: C.greenBg, color: C.green }} title="Allow mic">🎤</button>}
+                        {!perms?.can_video && <button onClick={() => grantPermission(learner.id, "video")} style={{ ...permBtnStyle(), background: C.medBlueBg, color: C.medBlue }} title="Allow camera">📹</button>}
                         {perms?.can_audio && <button onClick={() => revokePermission(learner.id, "audio")} style={{ ...permBtnStyle(), background: C.redBg, color: C.red }}>Mute</button>}
                         {perms?.can_video && <button onClick={() => revokePermission(learner.id, "video")} style={{ ...permBtnStyle(), background: C.redBg, color: C.red }}>Cam off</button>}
                       </div>
@@ -958,12 +969,12 @@ export default function TrainerLiveClassroom() {
             )}
           </div>
 
-          {/* â”€â”€ Lesson pages card â”€â”€ */}
+          {/* -- Lesson pages card -- */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Lesson Pages ({materials.length})</p>
             <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: 230, overflowY: "auto" }}>
               {materials.length === 0 && <p style={{ fontSize: "12px", color: C.textTertiary, margin: 0 }}>No pages uploaded for this course yet.</p>}
-              {/* mat.fileType can be undefined â€” use ?? "" for safe fallback */}
+              {/* mat.fileType can be undefined — use ?? "" for safe fallback */}
               {materials.map((mat) => {
                 const meta = getFileMeta(mat.fileType ?? "");
                 const isActive = liveState?.materialId === mat.id && !isBlackboardMode;
@@ -1042,17 +1053,17 @@ export default function TrainerLiveClassroom() {
             {/* Share-screen button (Teams-style). Starts Daily's native
                 screen share; while live it turns red and tapping again
                 stops it. Use it to show files LiveClass can't open inline
-                (.psd, .fig, .dwg, .zip, â€¦) from their native app. */}
+                (.psd, .fig, .dwg, .zip, …) from their native app. */}
             <button
               onClick={isSharing ? stopScreenShare : startScreenShare}
               disabled={isShareStarting}
               style={{ ...avBtnStyle, background: isSharing ? C.red : "#E5E5EA", color: isSharing ? "#fff" : "#1C1C1E", opacity: isShareStarting ? 0.6 : 1 }}
-              title={isSharing ? "Stop screen share" : "Share screen â€” show a file from its native app"}
+              title={isSharing ? "Stop screen share" : "Share screen — show a file from its native app"}
             >
               {isShareStarting ? (
                 <span style={{ width: 18, height: 18, border: "2.5px solid rgba(0,0,0,0.2)", borderTopColor: "#1C1C1E", borderRadius: "50%", display: "inline-block", animation: "avspin 0.8s linear infinite" }} />
               ) : isSharing ? (
-                /* "Stop" square â€” matches the stop icon used elsewhere */
+                /* "Stop" square — matches the stop icon used elsewhere */
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>
               ) : (
                 <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="4" width="20" height="13" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
@@ -1071,11 +1082,11 @@ export default function TrainerLiveClassroom() {
           )}
         </div>
 
-        {/* â”€â”€ Chat panel â€” desktop: a normal flex column AFTER the canvas, so
+        {/* -- Chat panel — desktop: a normal flex column AFTER the canvas, so
               it can never overlap the control sidebar (three static columns:
               sidebar | canvas | chat). Phones: a drawer over the canvas only
               (z 50, below the control drawer's z 70), and opening the control
-              sidebar closes the chat first. â”€â”€ */}
+              sidebar closes the chat first. -- */}
         {isMobile && isChatOpen && (
           <div onClick={() => setIsChatOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 45 }} />
         )}
@@ -1100,7 +1111,7 @@ export default function TrainerLiveClassroom() {
           />
         </div>
 
-        {/* â”€â”€ Floating "Open Chat" FAB when chat is collapsed â”€â”€ */}
+        {/* -- Floating "Open Chat" FAB when chat is collapsed -- */}
         {!isChatOpen && (
           <button
             onClick={() => setIsChatOpen(true)}

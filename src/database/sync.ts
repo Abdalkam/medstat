@@ -20,7 +20,6 @@ import {
   getPendingRemovals,
   syncPendingEnrollments,
 } from "./enrollmentDB";
-import { shapeRemunerationLocal, shapeTuition } from "./supabaseUserSync";
 import { fetchCoursesFromSupabase } from "./supabaseCourseSync";
 import { retryPendingCoursePushes } from "./courseDB";
 
@@ -417,7 +416,16 @@ export async function pullAllTenantData(tenantId: string) {
           // Pending local changes always win.
           if (local && local.synced === false) continue;
 
-          await db.users.put(mapUser(u));
+          const mapped = mapUser(u);
+
+          // Cloud rows no longer ship the password column (column-level
+          // SELECT grant on the users table). Keep the locally stored one —
+          // offline sign-in reads it from Dexie.
+          if (local && local.password && !u.password) {
+            mapped.password = local.password;
+          }
+
+          await db.users.put(mapped);
         }
       }
     } catch (e) {
@@ -1007,6 +1015,25 @@ export async function syncUp(
 // ==========================================
 // 10. MAPPER HELPERS
 // ==========================================
+
+/** Normalise a tuition JSONB (cloud or local) to { expected, paid } numbers. */
+function shapeTuition(tuition: any) {
+  const t = tuition || {};
+  return {
+    expected: toNum(t.expected),
+    paid: toNum(t.paid),
+  };
+}
+
+/** Normalise a remuneration JSONB to the LOCAL camelCase shape
+ *  { perDiem, netSalary }, tolerant of snake_case cloud rows. */
+function shapeRemunerationLocal(remuneration: any) {
+  const r = remuneration || {};
+  return {
+    perDiem: toNum(r.perDiem ?? r.per_diem),
+    netSalary: toNum(r.netSalary ?? r.net_salary),
+  };
+}
 
 function mapTuitionLocal(tuition: any) {
   return shapeTuition(tuition);

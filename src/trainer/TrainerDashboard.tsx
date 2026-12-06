@@ -68,27 +68,27 @@ const COURSES_CACHE = "td_courses_cache_v1";
 const STATS_CACHE = "td_stats_cache_v1";
 const FORMS_CACHE = "td_pending_forms_v1";
 
-/* Microsoft Teams / Fluent 2 palette */
-const BRAND = "#5B5FC7";          // Teams purple
-const BRAND_HOVER = "#4F52B2";
-const BRAND_PRESSED = "#444791";
-const BRAND_TINT = "#EBEDF9";     // tinted surfaces / active rail pill
-const CANVAS = "#F5F5F5";         // app canvas
-const RAIL_BG = "#EBEBEB";        // left app rail
-const HOVER_BG = "#F0F0F0";       // neutral control hover
-const PRESSED_BG = "#E0E0E0";     // neutral control pressed
-const STROKE = "#E0E0E0";         // hairline borders
-const STROKE_2 = "#D1D1D1";       // input borders
-const TEXT = "#242424";
-const TEXT_2 = "#424242";
-const TEXT_3 = "#616161";
-const PLACEHOLDER = "#707070";
-const PRESENCE_GREEN = "#6BB700";
-const DANGER = "#C50F1F";
-const DANGER_TINT = "#FDF3F4";
+/* Material 3 (Material You) palette - Android look */
+const BRAND = "#6750A4";          // M3 primary
+const BRAND_HOVER = "#7965A8";    // primary hover
+const BRAND_PRESSED = "#4F4587";
+const BRAND_TINT = "#EADDFF";     // primaryContainer - tinted surfaces / active rail pill
+const CANVAS = "#FEF7FF";         // M3 background
+const RAIL_BG = "#F3EDF7";        // surfaceContainer - nav rail
+const HOVER_BG = "#EDE7F0";       // surfaceContainerHigh hover
+const PRESSED_BG = "#E7E0EC";     // surfaceVariant pressed
+const STROKE = "#CAC4D0";         // outlineVariant - hairline borders
+const STROKE_2 = "#79747E";       // outline - input borders
+const TEXT = "#1C1B1F";           // onSurface
+const TEXT_2 = "#49454F";         // onSurfaceVariant
+const TEXT_3 = "#49454F";
+const PLACEHOLDER = "#79747E";
+const PRESENCE_GREEN = "#386A20"; // M3 green
+const DANGER = "#B3261E";         // M3 error
+const DANGER_TINT = "#F9DEDC";    // errorContainer
 
 const FONT_STACK =
-  "'Segoe UI', 'Segoe UI Web (West European)', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif";
+  "'Roboto', 'Roboto Flex', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif";
 
 const TD_CSS = `
 .td-root { min-height:100vh; min-height:100dvh; width:100%; background:${CANVAS}; color:${TEXT};
@@ -96,13 +96,13 @@ const TD_CSS = `
 .td-root *, .td-root *::before, .td-root *::after { box-sizing:border-box; }
 
 /* ---------------- left app rail (Teams navigation) ---------------- */
-.td-rail { position:fixed; top:0; left:0; bottom:0; width:68px; background:${RAIL_BG};
+.td-rail { position:fixed; top:0; left:0; bottom:0; width:80px; background:${RAIL_BG};
   display:flex; flex-direction:column; align-items:center; gap:4px; padding:10px 0 12px; z-index:40; }
 /* Single brand anchor: the business logo + name live in the top app bar
    only. The left rail used to repeat the logo (double-logo report) — the
    rail is now pure navigation, matching Microsoft Teams. */
 .td-railnav { display:flex; flex-direction:column; gap:4px; margin-top:10px; }
-.td-railbtn { position:relative; width:48px; height:44px; border:none; border-radius:8px;
+.td-railbtn { position:relative; width:56px; height:56px; border:none; border-radius:999px;
   background:transparent; color:${TEXT_2}; display:flex; align-items:center; justify-content:center;
   cursor:pointer; transition:background .12s ease, color .12s ease; }
 .td-railbtn:hover { background:${PRESSED_BG}; color:${TEXT}; }
@@ -116,7 +116,7 @@ const TD_CSS = `
 .td-railspacer { flex:1; }
 
 /* ---------------- top bar ---------------- */
-.td-main { margin-left:68px; display:flex; flex-direction:column; min-width:0; min-height:100dvh; }
+.td-main { margin-left:80px; display:flex; flex-direction:column; min-width:0; min-height:100dvh; }
 .td-bar { position:sticky; top:0; z-index:30; background:#fff; border-bottom:1px solid ${STROKE};
   box-shadow:0 1px 3px rgba(0,0,0,.04); }
 .td-bar-grid { display:grid; grid-template-columns:1fr auto; align-items:center;
@@ -169,7 +169,7 @@ const TD_CSS = `
   padding:clamp(16px,3vw,28px) clamp(14px,3vw,28px) 56px; }
 .td-heading { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:2px 2px 18px; }
 .td-heading h2 { margin:0; font-size:clamp(19px,2.2vw,23px); font-weight:600; color:${TEXT}; }
-.td-count { background:#fff; border:1px solid ${STROKE}; border-radius:4px; padding:2px 9px;
+.td-count { background:#fff; border:1px solid ${STROKE}; border-radius:8px; padding:3px 10px;
   font-size:12px; font-weight:600; color:${TEXT_3}; white-space:nowrap; }
 .td-refresh { margin-left:auto; width:32px; height:32px; border-radius:6px; border:none;
   background:transparent; color:${TEXT_3}; display:flex; align-items:center; justify-content:center;
@@ -181,7 +181,7 @@ const TD_CSS = `
   gap:clamp(14px,1.8vw,20px); }
 
 /* Cards: soft radius, gentle hover lift — Fluent 2 depth, no layout shift. */
-.td-card { background:#fff; border:1px solid ${STROKE}; border-radius:10px; overflow:hidden;
+.td-card { background:#fff; border:1px solid ${STROKE}; border-radius:16px; overflow:hidden;
   display:flex; flex-direction:column; min-width:0;
   box-shadow:0 1px 2px rgba(0,0,0,.06); transition:box-shadow .18s ease, transform .18s ease; }
 .td-card:hover { transform:translateY(-2px);
@@ -200,11 +200,11 @@ const TD_CSS = `
 .td-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
 /* Pills wrap as whole units (container flex-wrap) — labels never break mid-word. */
 .td-metapill { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600;
-  color:${TEXT_2}; background:${CANVAS}; border:1px solid ${STROKE}; border-radius:4px; padding:3px 9px;
+  color:${TEXT_2}; background:${CANVAS}; border:1px solid ${STROKE}; border-radius:8px; padding:4px 10px;
   white-space:nowrap; }
 /* Fluent accent-tint CTA — the one prominent action inside each card. */
 .td-schedbtn { align-self:flex-start; margin-top:14px; display:inline-flex; align-items:center; gap:7px;
-  padding:8px 14px; border-radius:5px; border:none; background:${BRAND_TINT}; color:${BRAND};
+  padding:10px 16px; border-radius:999px; border:none; background:${BRAND_TINT}; color:${BRAND};
   font-size:13px; font-weight:600; cursor:pointer; font-family:inherit; transition:background .12s;
   white-space:nowrap; }
 .td-schedbtn:hover { background:#DCDCFA; }
@@ -213,7 +213,7 @@ const TD_CSS = `
 .td-actions { display:flex; gap:8px; padding:12px 14px 14px; border-top:1px solid ${CANVAS}; }
 /* Fluent 2 secondary buttons: white surface, hairline border, grey hover. */
 .td-act { flex:1; display:flex; align-items:center; justify-content:center; gap:7px;
-  padding:8px 8px; border-radius:5px; border:1px solid ${STROKE_2}; background:#fff; color:${TEXT};
+  padding:10px 8px; border-radius:999px; border:1px solid ${STROKE_2}; background:#fff; color:${TEXT};
   font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit; min-width:0;
   transition:background .12s, border-color .12s; }
 .td-act svg { color:${BRAND}; flex-shrink:0; }
@@ -229,7 +229,7 @@ const TD_CSS = `
 .td-overlay { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex;
   align-items:center; justify-content:center; z-index:1000; padding:20px;
   backdrop-filter:blur(2px); }
-.td-dialog { background:#fff; border-radius:10px; width:100%; max-width:580px;
+.td-dialog { background:#fff; border-radius:28px; width:100%; max-width:580px;
   max-height:88vh; max-height:88dvh; display:flex; flex-direction:column; overflow:hidden;
   box-shadow:0 32px 64px rgba(0,0,0,.24), 0 2px 21px rgba(0,0,0,.18); }
 .td-sheet-handle { display:none; }
@@ -249,13 +249,13 @@ const TD_CSS = `
   flex-shrink:0; transition:background .12s; }
 .td-close:hover { background:${PRESSED_BG}; }
 
-.td-field { width:100%; padding:8px 12px; border:1px solid ${STROKE_2}; border-bottom-color:${TEXT_3};
-  border-radius:5px; font-size:14px; font-family:inherit; color:${TEXT}; outline:none; background:#fff;
+.td-field { width:100%; padding:10px 14px; border:1px solid ${STROKE_2}; border-bottom-color:${TEXT_3};
+  border-radius:8px; font-size:14px; font-family:inherit; color:${TEXT}; outline:none; background:#fff;
   margin-bottom:12px; transition:border-color .12s; }
 .td-field:focus { border-color:${BRAND}; border-bottom-width:2px; padding-bottom:7px; }
 .td-field::placeholder { color:${PLACEHOLDER}; }
 .td-label { font-size:13px; font-weight:600; color:${TEXT_2}; margin:2px 0 6px; display:block; }
-.td-btn-primary { width:100%; padding:10px 18px; border:none; border-radius:5px; background:${BRAND};
+.td-btn-primary { width:100%; padding:12px 18px; border:none; border-radius:999px; background:${BRAND};
   color:#fff; font-size:14px; font-weight:600; font-family:inherit; cursor:pointer;
   margin-top:4px; transition:background .12s; }
 .td-btn-primary:hover { background:${BRAND_HOVER}; }

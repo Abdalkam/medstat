@@ -110,13 +110,6 @@ function roleBadge(role: unknown): { label: string; bg: string; fg: string } {
   return { label: s(role) || "Unknown", bg: "#e2e2e9", fg: "#2b2b33" };
 }
 
-const SYNCED_BADGE = { label: "Synced", bg: "#cdf3e4", fg: "#003a26" };
-const PENDING_BADGE = { label: "Pending sync", bg: "#ffdcbe", fg: "#2a1700" };
-
-function syncBadge(synced: unknown): { label: string; bg: string; fg: string } {
-  return synced === false ? PENDING_BADGE : SYNCED_BADGE;
-}
-
 function initials(username: unknown): string {
   const text = s(username).trim();
   return text ? text.slice(0, 2).toUpperCase() : "?";
@@ -158,12 +151,9 @@ interface FormState {
   tuitionPaid: string;
   netSalary: string;
   perDiem: string;
-  /** Picker selections — used whenever the local table has data. */
+  /** Picker selections — the only assignment path (paste-UUID fallback removed). */
   courseIds: string[];
   departmentIds: string[];
-  /** Paste fallback — used only while the local table is still empty. */
-  coursePaste: string;
-  departmentPaste: string;
 }
 
 const EMPTY_FORM: FormState = {
@@ -179,8 +169,6 @@ const EMPTY_FORM: FormState = {
   perDiem: "",
   courseIds: [],
   departmentIds: [],
-  coursePaste: "",
-  departmentPaste: "",
 };
 
 function moneyText(value: unknown): string {
@@ -209,15 +197,24 @@ function formFromRow(row: UserRow): FormState {
     tuitionPaid: moneyText(tuition?.paid),
     netSalary: moneyText(remuneration?.netSalary),
     perDiem: moneyText(remuneration?.perDiem),
-    courseIds: courses.map((c) => s(c)).filter(Boolean),
-    departmentIds: departments.map((d) => s(d)).filter(Boolean),
-    coursePaste: courses.map((c) => s(c)).filter(Boolean).join(", "),
-    departmentPaste: departments.map((d) => s(d)).filter(Boolean).join(", "),
+    courseIds: dedupeIds(courses.map((c) => s(c)).filter(Boolean)),
+    departmentIds: dedupeIds(departments.map((d) => s(d)).filter(Boolean)),
   };
 }
 
-function parseIdList(raw: string): string[] {
-  return raw.split(",").map((part) => part.trim()).filter(Boolean);
+/** Deduplicate an id list — keeps the first occurrence, drops empties.
+ *  Guards against stale or repeated ids carried over from older rows. */
+function dedupeIds(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    const v = s(id);
+    if (v && !seen.has(v)) {
+      seen.add(v);
+      out.push(v);
+    }
+  }
+  return out;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -227,8 +224,8 @@ function parseIdList(raw: string): string[] {
 const UMS_CSS = `
 .ums-root{
   font-family:Roboto,'Segoe UI',system-ui,-apple-system,sans-serif;
-  --m3-primary:#2563eb; --m3-on-primary:#ffffff;
-  --m3-primary-container:#dbeafe; --m3-on-primary-container:#001a41;
+  --m3-primary:#0B57D0; --m3-on-primary:#ffffff;
+  --m3-primary-container:#D3E3FD; --m3-on-primary-container:#041E49;
   --m3-secondary:#5b5bd6;
   --m3-surface:#ffffff; --m3-surface-dim:#f3f3f7;
   --m3-surface-container:#eeeeef; --m3-surface-container-high:#f8f8f9;
@@ -694,6 +691,49 @@ const S: Record<string, CSSProperties> = {
   },
   pickLabel: { fontSize: 14, color: "var(--m3-on-surface)", wordBreak: "break-word" },
   pickerEmpty: { padding: 16, fontSize: 13, color: "var(--m3-on-surface-variant)" },
+  // Small M3 text button used inside the picker header (Select all / Clear).
+  miniLink: {
+    border: "none",
+    background: "transparent",
+    color: "var(--m3-primary)",
+    fontSize: 12,
+    fontWeight: 600,
+    cursor: "pointer",
+    padding: "4px 8px",
+    borderRadius: 999,
+    minHeight: 32,
+    fontFamily: "inherit",
+  },
+  // Clean empty state for a picker whose source table has not loaded yet
+  // (replaces the old comma-separated-UUIDs paste box).
+  pickerEmptyState: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    textAlign: "center",
+    padding: "20px 16px",
+    marginTop: 8,
+    border: "1px solid var(--m3-outline-variant)",
+    borderRadius: 12,
+    background: "var(--m3-surface-container)",
+  },
+  pickerEmptyIcon: {
+    width: 40,
+    height: 40,
+    borderRadius: 999,
+    background: "var(--m3-surface)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    marginBottom: 8,
+    flexShrink: 0,
+  },
+  pickerEmptyTitle: {
+    fontSize: 13,
+    color: "var(--m3-on-surface-variant)",
+    lineHeight: 1.5,
+    maxWidth: 320,
+  },
   pinnedRow: { display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 },
   pinnedChip: {
     display: "inline-flex",
@@ -847,7 +887,7 @@ function Badge({ label, bg, fg }: { label: string; bg: string; fg: string }) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Assignment picker — searchable multi-select with paste fallback            */
+/* Assignment picker — searchable multi-select (paste fallback removed)            */
 /* -------------------------------------------------------------------------- */
 
 interface IdPickerProps {
@@ -858,8 +898,6 @@ interface IdPickerProps {
   onRemovePinned: (id: string) => void;
   search: string;
   onSearch: (text: string) => void;
-  fallbackText: string;
-  onFallbackText: (text: string) => void;
   emptyHint: string;
 }
 
@@ -871,11 +909,9 @@ function IdPicker({
   onRemovePinned,
   search,
   onSearch,
-  fallbackText,
-  onFallbackText,
   emptyHint,
 }: IdPickerProps) {
-  const pinned = selected.filter((id) => !options.some((option) => option.id === id));
+  const selectedSet = new Set(selected);
   const needle = search.trim().toLowerCase();
   const filtered = needle
     ? options.filter(
@@ -884,12 +920,37 @@ function IdPicker({
           option.id.toLowerCase().includes(needle),
       )
     : options;
+  const pinned = selected.filter((id) => !options.some((option) => option.id === id));
+  const allFilteredOn =
+    filtered.length > 0 && filtered.every((o) => selectedSet.has(o.id));
+
+  // Bulk toggle reuses the existing onToggle (each call chains through the
+  // functional state updater) — no extra props needed. Select all fills the
+  // visible filter; Clear drops every selection (including pinned ids).
+  const selectAll = () => {
+    for (const o of filtered) if (!selectedSet.has(o.id)) onToggle(o.id);
+  };
+  const clearAll = () => {
+    for (const id of selected) onToggle(id);
+  };
 
   return (
     <div style={S.field}>
       <div style={S.pickerHead}>
         <label style={S.label}>{title}</label>
-        <span style={S.countChip}>{selected.length} selected</span>
+        {options.length > 0 ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="ums-btn"
+              style={S.miniLink}
+              onClick={allFilteredOn ? clearAll : selectAll}
+            >
+              {allFilteredOn ? "Clear" : "Select all"}
+            </button>
+            <span style={S.countChip}>{selected.length} selected</span>
+          </div>
+        ) : null}
       </div>
 
       {options.length > 0 ? (
@@ -903,25 +964,64 @@ function IdPicker({
               placeholder={`Search ${title.toLowerCase()}…`}
               autoComplete="off"
             />
+            {search && (
+              <button
+                type="button"
+                className="ums-iconbtn"
+                onClick={() => onSearch("")}
+                title="Clear search"
+                aria-label="Clear search"
+                style={{ width: 32, height: 32 }}
+              >
+                <Icon path={ICON_PATHS.close} size={16} />
+              </button>
+            )}
           </div>
           <div style={S.pickerList} className="ums-scroll">
-            {filtered.map((option) => (
-              <label key={option.id} style={S.pickRow} className="ums-rowitem">
-                <input
-                  type="checkbox"
-                  className="ums-cb"
-                  checked={selected.includes(option.id)}
-                  onChange={() => onToggle(option.id)}
-                />
-                <span style={S.pickLabel}>{option.label}</span>
-              </label>
-            ))}
+            {filtered.map((option) => {
+              const on = selectedSet.has(option.id);
+              return (
+                <label
+                  key={option.id}
+                  style={{
+                    ...S.pickRow,
+                    background: on ? "var(--m3-primary-container)" : "transparent",
+                  }}
+                  className="ums-rowitem"
+                >
+                  <input
+                    type="checkbox"
+                    className="ums-cb"
+                    checked={on}
+                    onChange={() => onToggle(option.id)}
+                  />
+                  <span
+                    style={{
+                      ...S.pickLabel,
+                      color: on ? "var(--m3-on-primary-container)" : "var(--m3-on-surface)",
+                    }}
+                  >
+                    {option.label}
+                  </span>
+                </label>
+              );
+            })}
             {filtered.length === 0 && (
               <div style={S.pickerEmpty}>No matches for “{search}”.</div>
             )}
           </div>
           {pinned.length > 0 && (
             <div style={S.pinnedRow}>
+              <span
+                style={{
+                  fontSize: 11,
+                  color: "var(--m3-on-surface-variant)",
+                  marginRight: 2,
+                  alignSelf: "center",
+                }}
+              >
+                Assigned but not in the list:
+              </span>
               {pinned.map((id) => (
                 <span key={id} style={S.pinnedChip} title={id}>
                   {`${id.slice(0, 8)}…`}
@@ -939,18 +1039,12 @@ function IdPicker({
           )}
         </>
       ) : (
-        <>
-          <div className="ums-field" style={{ ...S.textField, marginTop: 4 }}>
-            <input
-              style={S.textInput}
-              value={fallbackText}
-              onChange={(event) => onFallbackText(event.target.value)}
-              placeholder="Comma-separated UUIDs (optional)"
-              autoComplete="off"
-            />
+        <div style={S.pickerEmptyState}>
+          <div style={S.pickerEmptyIcon}>
+            <Icon path={ICON_PATHS.search} size={22} style={{ color: "var(--m3-on-surface-variant)" }} />
           </div>
-          <span style={S.hint}>{emptyHint}</span>
-        </>
+          <div style={S.pickerEmptyTitle}>{emptyHint}</div>
+        </div>
       )}
     </div>
   );
@@ -1084,20 +1178,17 @@ export default function UserManagement() {
     admins: number;
     trainers: number;
     trainees: number;
-    pending: number;
   }>(() => {
     let admins = 0;
     let trainers = 0;
     let trainees = 0;
-    let pending = 0;
     for (const row of rows) {
       const role = s(row?.role).trim().toLowerCase();
       if (role === "admin") admins++;
       else if (role === "trainer") trainers++;
       else if (role === "trainee") trainees++;
-      if (row?.synced === false) pending++;
     }
-    return { total: rows.length, admins, trainers, trainees, pending };
+    return { total: rows.length, admins, trainers, trainees };
   }, [rows]);
 
   const ledger = (row: UserRow): string => {
@@ -1174,7 +1265,7 @@ export default function UserManagement() {
   const pushToCloud = async (row: any): Promise<void> => {
     if (!tenantId) {
       setNotice(
-        "Saved on this device only — no institution is linked to your session, so nothing was synced.",
+        "Saved on this device only — no institution is linked to your session, so it stays local.",
       );
       return;
     }
@@ -1184,7 +1275,7 @@ export default function UserManagement() {
       noteUserPushed(s(row.id));
     } catch (error: any) {
       setNotice(
-        "Saved on this device, but the cloud sync failed — it will be retried automatically. " +
+        "Saved on this device, but the cloud update failed — it will be retried automatically. " +
           s(error?.message ?? error),
       );
     }
@@ -1212,12 +1303,8 @@ export default function UserManagement() {
       );
     }
 
-    const useCoursePicker = courseOptions.length > 0;
-    const useDepartmentPicker = departmentOptions.length > 0;
-    const courseIds = useCoursePicker ? [...form.courseIds] : parseIdList(form.coursePaste);
-    const departmentIds = useDepartmentPicker
-      ? [...form.departmentIds]
-      : parseIdList(form.departmentPaste);
+    const courseIds = dedupeIds(form.courseIds);
+    const departmentIds = dedupeIds(form.departmentIds);
 
     for (const courseId of courseIds) {
       if (!UUID_RE.test(courseId)) {
@@ -1416,7 +1503,7 @@ export default function UserManagement() {
           const message = s(error?.message ?? error) || "unknown error";
           await markDeleted("user", id, tenantId, "failed", message);
           throw new Error(
-            `Deleted on this device, but the cloud delete failed: ${message}. The sync job will retry it automatically.`,
+            `Deleted on this device, but the cloud delete failed: ${message}. It will be retried automatically.`,
           );
         }
       } else {
@@ -1456,7 +1543,7 @@ export default function UserManagement() {
       "Per diem",
       "Assigned courses",
       "Assigned departments",
-      "Sync status",
+      "Status",
       "Created at",
     ];
 
@@ -1478,7 +1565,7 @@ export default function UserManagement() {
           remuneration?.perDiem,
           courses.map((course) => s(course)).join(" "),
           departments.map((department) => s(department)).join(" "),
-          row?.synced === false ? "pending" : "synced",
+          row?.synced === false ? "Local" : "Cloud",
           s(row?.created_at ?? row?.createdAt),
         ]
           .map(escape)
@@ -1550,14 +1637,14 @@ export default function UserManagement() {
         {offline && !loading && (
           <div style={S.bannerOffline}>
             You are offline — the list comes from this device and may be out of date. Changes are
-            queued and sync automatically once the connection returns.
+            queued and applied automatically once the connection returns.
           </div>
         )}
         {loadError && <div style={S.bannerError}>{loadError}</div>}
         {!tenantId && !loading && (
           <div style={S.bannerError}>
             No institution is linked to your session — the list is not tenant-scoped and new users
-            cannot sync. Sign in again to fix this.
+            can't be saved to the cloud. Sign in again to fix this.
           </div>
         )}
 
@@ -1578,10 +1665,6 @@ export default function UserManagement() {
           <div style={S.pill}>
             <span style={S.pillValue}>{counts.trainees}</span>
             <span style={S.pillLabel}>Trainees</span>
-          </div>
-          <div style={S.pill}>
-            <span style={S.pillValue}>{counts.pending}</span>
-            <span style={S.pillLabel}>Pending sync</span>
           </div>
         </div>
 
@@ -1639,14 +1722,13 @@ export default function UserManagement() {
               </p>
               <p style={S.emptyBody}>
                 {rows.length === 0
-                  ? "Tap “Add user” to create the first trainer or trainee. If you just signed in on a new device, give the first sync a moment and press refresh."
+                  ? "Tap “Add user” to create the first trainer or trainee. If you just signed in on a new device, give it a moment and press refresh."
                   : "No users match the current search or role filter."}
               </p>
             </div>
           )}
           {filtered.map((row) => {
             const badge = roleBadge(row?.role);
-            const sync = syncBadge(row?.synced);
             const joinedAt = s(row?.created_at ?? row?.createdAt);
             return (
               <div key={s(row?.id) || s(row?.username)} style={S.item} className="ums-rowitem">
@@ -1662,7 +1744,6 @@ export default function UserManagement() {
                     {s(row?.phone) || "No phone"} · {s(row?.email) || "No email"}
                   </div>
                   <div style={S.itemMeta}>
-                    <Badge label={sync.label} bg={sync.bg} fg={sync.fg} />
                     <span style={S.metaText}>
                       {joinedAt ? `Joined ${joinedAt.slice(0, 10)}` : "Join date unknown"}
                     </span>
@@ -1904,12 +1985,10 @@ export default function UserManagement() {
                 onRemovePinned={toggleCourseId}
                 search={courseSearch}
                 onSearch={(text) => setCourseSearch(text)}
-                fallbackText={form.coursePaste}
-                onFallbackText={(text) => patchForm({ coursePaste: text })}
                 emptyHint={
                   optionsLoading
                     ? "Loading courses…"
-                    : "Courses have not synced to this device yet — paste UUIDs here, or press refresh after the next sync."
+                    : "No courses on this device yet. Create courses first, or press refresh in a moment."
                 }
               />
               <IdPicker
@@ -1920,12 +1999,10 @@ export default function UserManagement() {
                 onRemovePinned={toggleDepartmentId}
                 search={departmentSearch}
                 onSearch={(text) => setDepartmentSearch(text)}
-                fallbackText={form.departmentPaste}
-                onFallbackText={(text) => patchForm({ departmentPaste: text })}
                 emptyHint={
                   optionsLoading
                     ? "Loading departments…"
-                    : "No departments table data on this device yet — paste UUIDs here."
+                    : "No departments on this device yet. They will appear here shortly."
                 }
               />
             </div>
