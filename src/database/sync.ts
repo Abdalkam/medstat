@@ -1,11 +1,14 @@
 
-// src/database/sync.ts — v12: ALWAYS-DRAINING OFFLINE-FIRST ENGINE
+// src/database/sync.ts — v12.2: ALWAYS-DRAINING OFFLINE-FIRST ENGINE
 // Fixes:
 // 1. Assignments use JSONB `data` — not flat columns.
 // 2. No deleted_at filter on assignments (column does not exist).
 // 3. Pending local assignment edits are never overwritten by cloud pulls.
 // 4. Assignment tombstones continue to prevent deleted records returning.
 // 5. Existing users, courses, enrollments, SMS, retry and status logic retained.
+// 6. v12.2: the users retry queue pushes through the upsert_tenant_user RPC —
+//    the old direct .from("users").upsert() fallback is RLS-blocked for the
+//    anon (MedStat token) client, so pending users never left the device.
 
 import { useEffect, useState } from "react";
 import { db } from "./db";
@@ -20,6 +23,9 @@ import {
   getPendingRemovals,
   syncPendingEnrollments,
 } from "./enrollmentDB";
+// v12.2 — the users retry queue routes through the tenant-scoped
+// SECURITY DEFINER RPC (same path UserManagement's pushToCloud uses).
+import { pushUserRowToSupabase } from "./supabaseUserSync";
 // v12.1 — fetchCoursesFromSupabase / retryPendingCoursePushes were imports
 // from ./supabaseCourseSync and ./courseDB. Both talked to public.courses
 // directly, which RLS blocks for the ANON client (MedStat tokens, not
@@ -958,76 +964,46 @@ function toNum(value: any): number {
   return Number.isNaN(number) ? 0 : number;
 }
 
-function mapUserToCloud(
-  user: any
-): Record<string, unknown> {
-  const courses = Array.isArray(user.assigned_courses)
-    ? user.assigned_courses
-    : Array.isArray(user.assignedCourses)
-      ? user.assignedCourses
-      : [];
-
-  const departments = Array.isArray(
-    user.assignedDepartments
-  )
-    ? user.assignedDepartments
-    : Array.isArray(user.assigned_departments)
-      ? user.assigned_departments
-      : [];
-
-  const remuneration = user.remuneration || {};
-
-  return {
-    id: user.id,
-    username: user.username,
-    email: user.email || "",
-    phone: user.phone || "",
-    password: user.password || "",
-    role: user.role || "trainee",
-    profile_pic:
-      user.profilePic || user.profile_pic || null,
-    assigned_courses: courses,
-    assignedDepartments: departments,
-    tuition: {
-      expected: toNum(user.tuition?.expected),
-      paid: toNum(user.tuition?.paid),
-    },
-    remuneration: {
-      per_diem: toNum(
-        remuneration.perDiem ??
-          remuneration.per_diem
-      ),
-      net_salary: toNum(
-        remuneration.netSalary ??
-          remuneration.net_salary
-      ),
-    },
-    tenant_id:
-      user.tenantId || user.tenant_id,
-  };
-}
-
 async function pushUsersViaSupabase(
   chunk: any[]
 ): Promise<boolean> {
-  const rows = chunk.map(mapUserToCloud);
+  // v12.2 — the previous body did a direct .from("users").upsert(), which
+  // RLS blocks for the anon (MedStat token) client, so this fallback NEVER
+  // succeeded and pending users stayed local-only forever. Every row now
+  // goes through the tenant-scoped SECURITY DEFINER RPC — the same path
+  // UserManagement's pushToCloud uses. Rows that succeed are marked synced
+  // here so one bad row cannot keep the whole chunk re-pushing.
+  let allOk = true;
 
-  const { error } = await supabase
-    .from("users")
-    .upsert(rows, {
-      onConflict: "id",
-    });
+  for (const user of chunk) {
+    const tenantId: string =
+      user?.tenantId || user?.tenant_id || currentTenantId();
 
-  if (error) {
-    console.warn(
-      "[sync] direct Supabase user upsert failed:",
-      error.message
-    );
+    if (!tenantId) {
+      allOk = false;
+      continue;
+    }
 
-    return false;
+    try {
+      await pushUserRowToSupabase(user, tenantId);
+
+      try {
+        await db.users.update(user.id, {
+          synced: true,
+        } as any);
+      } catch {
+        // Local flag update failed — the cloud row exists; retried later.
+      }
+    } catch (error: any) {
+      console.warn(
+        "[sync] user RPC push failed:",
+        error?.message ?? error
+      );
+      allOk = false;
+    }
   }
 
-  return true;
+  return allOk;
 }
 
 export async function syncUp(

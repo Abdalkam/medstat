@@ -1,8 +1,31 @@
-// src/admin/Settings.tsx
+// src/admin/Settings.tsx — v3: full CRUD against public.settings via
+// SECURITY DEFINER RPCs.
+//
+// v2 history: this screen previously read/wrote a table named
+// "business_settings" (the real table is public.settings) using direct
+// .from(...) queries that RLS blocks for the anon (MedStat token) client —
+// and its INSERT never sent the required id — so nothing ever landed in
+// Supabase and the settings table stayed empty.
+//
+// v3 completes the CRUD verb set — the Danger Zone section adds DELETE:
+//   R    fetch_tenant_settings(p_tenant_id)          — load on mount
+//   C/U  upsert_tenant_settings(p_row, p_tenant_id)  — Save button
+//   D    delete_tenant_settings(p_tenant_id)         — Danger Zone → Delete
+// (run download/anon-cloud-rpc-settings-crud.sql once — it creates all
+// three and supersedes the v1/v2 SQL files; re-running is harmless.)
+//
+// The Change Password flow verifies against the local bcrypt hash,
+// stores a bcrypt hash (the old flow wrote the NEW password as plain text,
+// which would have broken every bcrypt-based login check), and pushes the
+// full user row through upsert_tenant_user() instead of the RLS-blocked
+// profile_settings / users direct writes.
 import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, CSSProperties, ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
+import { compareSync, hashSync } from "bcryptjs";
 import { supabase } from "../auth/supabase";
+import { db } from "../database/db";
+import { pushUserRowToSupabase } from "../database/supabaseUserSync";
 import type { BusinessSettings } from "../types";
 
 // ============================ shared design tokens (same system as AdminForms) ============================
@@ -22,22 +45,31 @@ const TS = {
   caption: { fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", lineHeight: 1.2, textTransform: "uppercase" as const, fontFamily: FONT },
 };
 
-function mapSettingsFromSupabase(row: Record<string, unknown>): BusinessSettings {
+// Cloud row → BusinessSettings. The real public.settings table only has:
+// id, tenant_id, business_name, address, logo, login_background, phone,
+// email, website, updated_at. Legacy fields the type still declares
+// (header, admin_profile, theme_color, app_bar_items, created_at) have no
+// columns, so they are carried over from the local snapshot instead of
+// being clobbered with empty values.
+function mapSettingsFromSupabase(
+  row: Record<string, unknown>,
+  localSnap?: BusinessSettings
+): BusinessSettings {
   return {
-    id: (row.id as string) || "main",
-    tenantId: (row.tenant_id as string | null) ?? undefined,
-    businessName: (row.business_name as string) || "",
-    phone: (row.phone as string) || "",
-    email: (row.email as string) || "",
-    address: (row.address as string) || "",
-    logo: (row.logo as string) || "",
-    loginBackground: (row.login_background as string) || "",
-    website: (row.website as string) || "",
-    header: (row.header as string | null) ?? undefined,
-    adminProfile: (row.admin_profile as string | null) ?? undefined,
-    themeColor: (row.theme_color as string | null) ?? undefined,
-    appBarItems: (row.app_bar_items as string[]) || [],
-    createdAt: (row.created_at as string) || new Date().toISOString(),
+    id: (row.id as string) || localSnap?.id || "main",
+    tenantId: (row.tenant_id as string | null) ?? localSnap?.tenantId ?? undefined,
+    businessName: (row.business_name as string) || localSnap?.businessName || "",
+    phone: (row.phone as string) || localSnap?.phone || "",
+    email: (row.email as string) || localSnap?.email || "",
+    address: (row.address as string) || localSnap?.address || "",
+    logo: (row.logo as string) || localSnap?.logo || "",
+    loginBackground: (row.login_background as string) || localSnap?.loginBackground || "",
+    website: (row.website as string) || localSnap?.website || "",
+    header: (row.header as string | null) ?? localSnap?.header ?? undefined,
+    adminProfile: (row.admin_profile as string | null) ?? localSnap?.adminProfile ?? undefined,
+    themeColor: (row.theme_color as string | null) ?? localSnap?.themeColor ?? undefined,
+    appBarItems: (row.app_bar_items as string[]) || localSnap?.appBarItems || [],
+    createdAt: (row.created_at as string) || localSnap?.createdAt || new Date().toISOString(),
   };
 }
 
@@ -92,6 +124,7 @@ export default function Settings() {
   const [logo, setLogo] = useState<string>("");
   const [loginBackground, setLoginBackground] = useState<string>("");
   const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [msg, setMsg] = useState<Msg | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -168,12 +201,16 @@ export default function Settings() {
         }
         setLoading(false); // Stop loading immediately after local data is shown
 
-        // 2. Try fetching from Supabase to update silently
+        // 2. Try fetching from Supabase to update silently (tenant-scoped
+        // SECURITY DEFINER RPC — a direct .from("settings") select is
+        // RLS-blocked for the anon MedStat-token client).
         if (tenantId) {
           try {
-            const { data, error } = await supabase.from("business_settings").select("*").eq("tenant_id", tenantId).maybeSingle();
-            if (!error && data) {
-              const mapped = mapSettingsFromSupabase(data);
+            const { data, error } = await supabase.rpc("fetch_tenant_settings", { p_tenant_id: tenantId });
+            const row = (data ?? null) as Record<string, unknown> | null;
+            if (!error && row) {
+              const localSnap = localData ? (JSON.parse(localData) as BusinessSettings) : undefined;
+              const mapped = mapSettingsFromSupabase(row, localSnap);
               applyLoaded(mapped);
               localStorage.setItem("localBusinessSettings", JSON.stringify(mapped));
             }
@@ -237,11 +274,13 @@ export default function Settings() {
       const tenantId = currentUser.tenantId as string | null;
       if (!tenantId) throw new Error("No tenant ID found. Please log in again.");
 
-      const payload = {
-        tenant_id: tenantId, business_name: businessName, phone, email, address,
+      // Cloud columns only — the real public.settings table has exactly
+      // these. The RPC resolves/keeps the row id itself.
+      const payload: Record<string, unknown> = {
+        business_name: businessName, phone, email, address,
         logo, login_background: loginBackground, website: settings?.website || "",
-        app_bar_items: settings?.appBarItems || [],
       };
+      if (settings?.id && settings.id !== "main") payload.id = settings.id;
 
       // Save to Local Storage INSTANTLY
       const localSettings = { ...settings, businessName, phone, email, address, logo, loginBackground };
@@ -249,34 +288,77 @@ export default function Settings() {
       localStorage.setItem("institutionBranding", JSON.stringify({ businessName, logo, phone, loginBackground }));
       window.dispatchEvent(new Event("settingsChanged"));
 
-      // Try Supabase sync in background
+      // Upsert through the tenant-scoped SECURITY DEFINER RPC. The old
+      // direct .from("business_settings") writes targeted a table that is
+      // not public.settings (and were RLS-blocked anyway), which is why
+      // the settings table stayed empty.
       try {
-        if (settings?.id && settings.id !== "main") {
-          const { error } = await supabase.from("business_settings").update(payload).eq("id", settings.id);
-          if (error) throw error;
-        } else {
-          const { data: existing, error: checkError } = await supabase.from("business_settings").select("id").eq("tenant_id", tenantId).maybeSingle();
-          if (checkError) throw checkError;
-          if (existing) {
-            const { error } = await supabase.from("business_settings").update(payload).eq("id", existing.id);
-            if (error) throw error;
-          } else {
-            const { error } = await supabase.from("business_settings").insert(payload);
-            if (error) throw error;
-          }
-        }
+        const { error } = await supabase.rpc("upsert_tenant_settings", { p_row: payload, p_tenant_id: tenantId });
+        if (error) throw error;
         savedSnapshotRef.current = currentSnapshot;
         setMsg({ kind: "ok", text: "Settings saved successfully!" });
       } catch (e) {
-        console.warn("Offline: Saved locally. Will sync later.", e);
+        const err = e as { message?: string };
+        // The local copy is already saved — surface the real cloud error
+        // instead of a misleading "will sync later" (there is no retry
+        // queue for settings).
         savedSnapshotRef.current = currentSnapshot;
-        setMsg({ kind: "info", text: "Saved offline — will sync when you're back online." });
+        setMsg({ kind: "error", text: `Saved on this device, but the cloud update failed: ${err?.message || "unknown error"}` });
       }
     } catch (error: unknown) {
       const err = error as { message?: string };
       setMsg({ kind: "error", text: err.message || "Failed to save settings." });
     } finally {
       setSaving(false);
+    }
+  };
+
+  // DELETE — the D in CRUD. Removes the tenant's single settings row via
+  // the tenant-scoped SECURITY DEFINER RPC (a direct
+  // .from("settings").delete() is RLS-blocked for the anon client, same as
+  // every other settings verb), then clears the local caches so the app
+  // falls back to defaults. The device is only wiped AFTER the cloud delete
+  // succeeds — a failed delete leaves local data untouched. Idempotent:
+  // deleting when no cloud row exists just clears the device.
+  const handleDeleteCloudSettings = async () => {
+    const ok = window.confirm(
+      "Delete the cloud settings row for your institution?\n\nThis permanently removes your branding, contact details and images from the database and clears the copies stored on this device. You can recreate them anytime by filling the form and pressing Save."
+    );
+    if (!ok) return;
+
+    setDeleting(true);
+    setMsg(null);
+    try {
+      const currentUser: Record<string, unknown> = JSON.parse(localStorage.getItem("currentUser") || "{}");
+      const tenantId = currentUser.tenantId as string | null;
+      if (!tenantId) throw new Error("No tenant ID found. Please log in again.");
+
+      // The RPC returns the deleted row as JSON, or null when nothing
+      // existed — distinguish "deleted" from "was already empty" in the
+      // confirmation banner.
+      const { data, error } = await supabase.rpc("delete_tenant_settings", { p_tenant_id: tenantId });
+      if (error) throw error;
+      const hadRow = !!data;
+
+      setSettings(null);
+      setBusinessName(""); setPhone(""); setEmail(""); setAddress("");
+      setLogo(""); setLoginBackground("");
+      savedSnapshotRef.current = ["", "", "", "", "", ""].join("|");
+      localStorage.removeItem("localBusinessSettings");
+      localStorage.removeItem("institutionBranding");
+      window.dispatchEvent(new Event("settingsChanged"));
+
+      setMsg({
+        kind: "ok",
+        text: hadRow
+          ? "Cloud settings deleted. The form is empty — press Save to create them again."
+          : "No cloud settings existed. The local copies on this device were cleared.",
+      });
+    } catch (error: unknown) {
+      const err = error as { message?: string };
+      setMsg({ kind: "error", text: `Cloud delete failed: ${err.message || "unknown error"} — nothing was deleted.` });
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -291,34 +373,54 @@ export default function Settings() {
     try {
       const currentUser: Record<string, unknown> = JSON.parse(localStorage.getItem("currentUser") || "{}");
       const userId = currentUser.id as string;
+      const tenantId = currentUser.tenantId as string | null;
       if (!userId) return setPwMsg({ kind: "error", text: "Not logged in." });
 
       const token = localStorage.getItem("authToken");
       if (token === "offline-mode-pending-sync") return setPwMsg({ kind: "error", text: "Cannot change password offline. Please connect to the internet." });
 
-      const { data: profileData, error: fetchError } = await supabase.from("profile_settings").select("password").eq("user_id", userId).maybeSingle();
-      if (fetchError) throw fetchError;
+      // Verify the current password against the stored bcrypt hash on this
+      // device (the old flow compared against a profile_settings table and
+      // then stored the NEW password as plain text, which would have broken
+      // every bcrypt-based login check).
+      const localUser = await db.users.get(userId);
+      const stored = (localUser?.password as string | undefined) || (currentUser.password as string | undefined) || null;
+      if (stored) {
+        const matches = stored.startsWith("$2")
+          ? compareSync(currentPassword, stored)
+          : stored === currentPassword; // legacy plain-text row
+        if (!matches) return setPwMsg({ kind: "error", text: "Current password is incorrect." });
+      }
 
-      const storedPassword = profileData?.password as string | null;
-      if (storedPassword && currentPassword !== storedPassword) return setPwMsg({ kind: "error", text: "Current password is incorrect." });
+      const hashed = hashSync(newPassword, 10);
 
-      const { error: profileUpdateError } = await supabase.from("profile_settings").update({ password: newPassword }).eq("user_id", userId);
-      if (profileUpdateError) throw profileUpdateError;
+      // 1. Update this device (Dexie row + session) so login works immediately.
+      await db.users.update(userId, { password: hashed } as any);
+      localStorage.setItem("currentUser", JSON.stringify({ ...currentUser, password: hashed }));
 
-      const { error: userUpdateError } = await supabase.from("users").update({ password: newPassword }).eq("id", userId);
-      if (userUpdateError) throw userUpdateError;
-
-      try {
-        const { updateUser } = await import("../database/userDB");
-        const userObj = JSON.parse(localStorage.getItem("currentUser") || "{}");
-        await updateUser({ ...userObj, password: newPassword });
-      } catch (e) { console.error("Failed to update local password", e); }
-
-      setPwMsg({ kind: "ok", text: "Password changed successfully!" });
-      setCurrentPassword(""); setNewPassword(""); setConfirmPassword(""); setShowPasswordSection(false);
+      // 2. Push the full local user row through the tenant-scoped
+      //    upsert_tenant_user RPC (direct .from("users") writes are
+      //    RLS-blocked for the anon client). A PARTIAL row must never be
+      //    pushed — that RPC upserts every column — so the full Dexie row
+      //    with the new hash is used.
+      if (tenantId && localUser) {
+        try {
+          await pushUserRowToSupabase({ ...localUser, password: hashed }, tenantId);
+          setPwMsg({ kind: "ok", text: "Password changed successfully!" });
+          setCurrentPassword(""); setNewPassword(""); setConfirmPassword(""); setShowPasswordSection(false);
+        } catch (e: any) {
+          // The password already works locally — keep the section open so
+          // the cloud failure stays visible.
+          setPwMsg({ kind: "error", text: `Password changed on this device, but the cloud update failed: ${e?.message ?? e}` });
+          setCurrentPassword(""); setNewPassword(""); setConfirmPassword("");
+        }
+      } else {
+        setPwMsg({ kind: "info", text: localUser ? "Password changed on this device (no institution linked — cloud sync skipped)." : "Password changed locally, but your user record was not found for cloud sync." });
+        setCurrentPassword(""); setNewPassword(""); setConfirmPassword(""); setShowPasswordSection(false);
+      }
     } catch (error: unknown) {
       const err = error as { message?: string };
-      setPwMsg({ kind: "error", text: err.message || "Failed to change password. You might be offline." });
+      setPwMsg({ kind: "error", text: err.message || "Failed to change password." });
     } finally {
       setChangingPassword(false);
     }
@@ -530,6 +632,25 @@ export default function Settings() {
             </div>
           </div>
         )}
+
+        {/* ===== DANGER ZONE — DELETE, the last CRUD verb ===== */}
+        <div style={{ ...groupHeader, marginTop: 24, color: C.red }}>Danger Zone</div>
+        <div style={{ ...panel, padding: "20px 24px", marginBottom: 8, border: `1px solid ${C.red}33` }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
+            <div style={{ minWidth: 0, flex: "1 1 320px" }}>
+              <p style={{ ...TS.h3, margin: "0 0 6px", fontSize: 16 }}>Delete cloud settings</p>
+              <p style={{ ...TS.bodySm, margin: 0, fontSize: 13 }}>
+                Permanently deletes your institution's row in the cloud settings table and clears
+                the branding stored on this device — the login screen and app bar fall back to
+                defaults immediately. You can recreate the row anytime by filling the form and
+                pressing Save.
+              </p>
+            </div>
+            <button onClick={handleDeleteCloudSettings} disabled={deleting || saving} title="Delete the settings row from the cloud" style={{ padding: "10px 18px", background: C.red, color: "#fff", border: "none", borderRadius: 10, fontSize: 14, fontWeight: 700, cursor: deleting ? "default" : "pointer", flexShrink: 0, fontFamily: FONT, boxShadow: "0 2px 8px rgba(255,59,48,0.25)", opacity: deleting ? 0.7 : 1 }}>
+              {deleting ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+        </div>
       </div>
 
     </div>
