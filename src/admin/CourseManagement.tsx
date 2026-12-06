@@ -6,12 +6,12 @@ import type { CSSProperties, ReactNode } from "react";
 
 import { db } from "../database/db";
 import { getDeletedIds } from "../database/deletedIdsTracker";
+import { supabase } from "../auth/supabase";
 import type { Course } from "../types";
 import {
   addCourse,
   updateCourse,
   deleteCourse,
-  fetchCoursesFromSupabase,
   fetchTenantUsers,
   pullEnrollmentsFromCloud,
 } from "../database/courseDB";
@@ -140,6 +140,120 @@ function makeId(): string {
     const v = c === "x" ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
+}
+
+/* ------------------------------------------------------------------------
+   CLOUD COURSE RPC BRIDGE (v1.2)
+   The browser Supabase client runs as the ANON role (MedStat tokens, not
+   Supabase Auth), so the direct .from("courses") writes/reads behind the
+   courseDB push/pull are blocked by RLS. These helpers go through the
+   SECURITY DEFINER RPCs instead (upsert_tenant_course /
+   delete_tenant_course / fetch_tenant_courses — see
+   download/anon-cloud-rpc-users.sql) — the same fix that already worked
+   for users (fetchTenantUsers). All writes are best-effort: on failure
+   the row stays synced:false and the sync queue retries the same RPC.
+-------------------------------------------------------------------------- */
+
+/** Envelope / local-only keys — never part of the cloud `data` document. */
+const COURSE_ENVELOPE_KEYS = new Set([
+  "id",
+  "tenantId",
+  "tenant_id",
+  "courseId",
+  "course_id",
+  "assignmentId",
+  "assignment_id",
+  "data",
+  "synced",
+  "syncedAt",
+  "created_at",
+  "createdAt",
+  "updated_at",
+  "updatedAt",
+]);
+
+function cloudTenantId(): string {
+  try {
+    const cu = JSON.parse(localStorage.getItem("currentUser") || "{}");
+    return cu?.tenantId || cu?.tenant_id || "";
+  } catch {
+    return "";
+  }
+}
+
+/** Flat local course row -> doc-model payload {id, course_id, data, ...}.
+ *  The cloud table stores the whole course inside `data` jsonb (name is a
+ *  GENERATED column), so nothing else may be sent as a column. */
+function toCourseCloudPayload(row: any): Record<string, any> {
+  const data: Record<string, any> = {};
+  for (const [k, v] of Object.entries(row || {})) {
+    if (COURSE_ENVELOPE_KEYS.has(k)) continue;
+    data[k] = v;
+  }
+  return {
+    id: row?.id,
+    course_id: row?.course_id ?? row?.courseId ?? null,
+    assignment_id: row?.assignment_id ?? row?.assignmentId ?? null,
+    data,
+    created_at: row?.created_at ?? row?.createdAt ?? null,
+    updated_at: row?.updated_at ?? row?.updatedAt ?? null,
+  };
+}
+
+/** Create/update one course in the cloud. Throws on failure — the caller
+ *  decides whether to surface it (the local write already succeeded). */
+async function pushCourseRowToCloud(row: any, tenantId: string): Promise<void> {
+  if (!tenantId) throw new Error("tenant_id is required to sync a course");
+  if (!row?.id) throw new Error("course id is required to sync a course");
+
+  const { error } = await supabase.rpc("upsert_tenant_course", {
+    p_row: toCourseCloudPayload(row),
+    p_tenant_id: tenantId,
+  });
+
+  if (error) throw new Error(`upsert_tenant_course: ${error.message}`);
+}
+
+/** Cloud delete through the tenant RPC. Throws on failure — the local
+ *  tombstone (deletedIdsTracker) keeps retrying as the fallback. */
+async function deleteCourseRowFromCloud(courseId: string, tenantId: string): Promise<void> {
+  if (!tenantId) throw new Error("tenant_id is required to delete a course");
+  if (!courseId) throw new Error("course id is required to delete a course");
+
+  const { error } = await supabase.rpc("delete_tenant_course", {
+    p_course_id: courseId,
+    p_tenant_id: tenantId,
+  });
+
+  if (error) throw new Error(`delete_tenant_course: ${error.message}`);
+}
+
+/** All cloud courses in the tenant, mapped back to the local Course shape
+ *  this screen merges into Dexie. Returns null on failure (never throws) —
+ *  same contract fetchTenantUsers has. */
+async function fetchCourseRowsFromCloud(tenantId: string): Promise<any[] | null> {
+  if (!tenantId) return null;
+
+  const { data, error } = await supabase.rpc("fetch_tenant_courses", {
+    p_tenant_id: tenantId,
+  });
+
+  if (error) {
+    console.warn("fetch_tenant_courses RPC failed:", error.message);
+    return null;
+  }
+
+  const rows: any[] = Array.isArray(data) ? data : [];
+  return rows.map((r: any) => ({
+    ...(r?.data && typeof r.data === "object" ? r.data : {}),
+    id: r?.id,
+    tenantId: r?.tenant_id,
+    courseId: r?.course_id ?? undefined,
+    dailyRoomUrl: r?.daily_room_url ?? undefined,
+    createdAt: r?.created_at,
+    updatedAt: r?.updated_at,
+    synced: true,
+  }));
 }
 
 /** Tenant match tolerant of camelCase (local writes) and snake_case (rows
@@ -1382,7 +1496,10 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       try {
         await syncPendingEnrollments(tenantId);
 
-        const cloudCourses = await fetchCoursesFromSupabase(tenantId);
+        // v1.2 — courses pull via the fetch_tenant_courses RPC (the direct
+        // .from("courses") read is blocked for the anon client, same as
+        // users were before fetchTenantUsers).
+        const cloudCourses = await fetchCourseRowsFromCloud(tenantId);
         if (cloudCourses) {
           const deadCourses = new Set(await getDeletedIds("course"));
           for (const c of cloudCourses) {
@@ -1607,6 +1724,15 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         logo: form.logo.trim(),
       };
       await updateCourse(updated as Course);
+      // v1.2 — cloud write through the tenant RPC. Best-effort: on failure
+      // the row stays synced:false and the sync queue retries.
+      try {
+        await pushCourseRowToCloud(updated, cloudTenantId());
+        const patch: any = { synced: true };
+        await db.courses.update(updated.id, patch);
+      } catch (e: any) {
+        console.warn("CourseManagement: cloud push queued for retry:", e?.message || e);
+      }
       showSnack(`${updated.name} saved.`);
       await loadData();
     } catch (e: any) {
@@ -1650,6 +1776,17 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         synced: false,
       };
       const id = await addCourse(row as Course);
+      // v1.2 — cloud write through the tenant RPC. Best-effort: on failure
+      // the row stays synced:false and the sync queue retries.
+      try {
+        await pushCourseRowToCloud(row, tenantId);
+        // row.id is the key addCourse persisted under; `id` (addCourse's
+        // return value) is the fallback — keeps the Dexie key a real string.
+        const patch: any = { synced: true };
+        await db.courses.update(id || row.id, patch);
+      } catch (e: any) {
+        console.warn("CourseManagement: cloud push queued for retry:", e?.message || e);
+      }
       setCreating(false);
       showSnack(`${row.name} created.`);
       await loadData();
@@ -1671,6 +1808,14 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       // Cascades locally (materials, assignments, submissions, enrollments,
       // schedules, chat, live sessions) and soft-deletes in the cloud.
       await deleteCourse(target.id);
+      // v1.2 — cloud delete through the tenant RPC (RLS blocks the direct
+      // path for the anon client). The local tombstone + retry queue stays
+      // as the fallback when this cannot run.
+      try {
+        await deleteCourseRowFromCloud(target.id, cloudTenantId());
+      } catch (e: any) {
+        console.warn("CourseManagement: cloud delete queued for retry:", e?.message || e);
+      }
       setConfirmDelete(null);
       if (selectedCourseId === target.id) setSelectedCourseId(null);
       showSnack(

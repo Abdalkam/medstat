@@ -20,8 +20,12 @@ import {
   getPendingRemovals,
   syncPendingEnrollments,
 } from "./enrollmentDB";
-import { fetchCoursesFromSupabase } from "./supabaseCourseSync";
-import { retryPendingCoursePushes } from "./courseDB";
+// v12.1 — fetchCoursesFromSupabase / retryPendingCoursePushes were imports
+// from ./supabaseCourseSync and ./courseDB. Both talked to public.courses
+// directly, which RLS blocks for the ANON client (MedStat tokens, not
+// Supabase Auth). They are now local, RPC-based functions (section 3.5
+// below) with the same names and contracts, so every call site is
+// unchanged. The RPCs live in download/anon-cloud-rpc-users.sql.
 
 let periodicPullInterval: ReturnType<typeof setInterval> | null = null;
 let flushInFlight: Promise<void> | null = null;
@@ -143,6 +147,129 @@ function markQueueFailure(
 function resetAllBackoff(): void {
   for (const key of Object.keys(queueBackoff)) {
     delete queueBackoff[key];
+  }
+}
+
+// ==========================================
+// 3.5 COURSE RPC BRIDGE (v12.1)
+// Local replacements for the courseDB / supabaseCourseSync functions: the
+// direct .from("courses") reads/writes those used are blocked by RLS for
+// the ANON client. The SECURITY DEFINER RPCs in
+// download/anon-cloud-rpc-users.sql run as the table owner instead — the
+// same fix that already worked for users (fetch_tenant_users).
+// ==========================================
+
+/** Envelope / local-only keys — never part of the cloud `data` document
+ *  (the courses table stores the whole course inside `data` jsonb; `name`
+ *  is a GENERATED column and must never be written directly). */
+const COURSE_ENVELOPE_KEYS = new Set([
+  "id",
+  "tenantId",
+  "tenant_id",
+  "courseId",
+  "course_id",
+  "assignmentId",
+  "assignment_id",
+  "data",
+  "synced",
+  "syncedAt",
+  "created_at",
+  "createdAt",
+  "updated_at",
+  "updatedAt",
+]);
+
+/** Flat local course row -> doc-model payload {id, course_id, data, ...}. */
+function toCourseCloudPayload(row: any): Record<string, any> {
+  const data: Record<string, any> = {};
+  for (const [k, v] of Object.entries(row || {})) {
+    if (COURSE_ENVELOPE_KEYS.has(k)) continue;
+    data[k] = v;
+  }
+  return {
+    id: row?.id,
+    course_id: row?.course_id ?? row?.courseId ?? null,
+    assignment_id: row?.assignment_id ?? row?.assignmentId ?? null,
+    data,
+    created_at: row?.created_at ?? row?.createdAt ?? null,
+    updated_at: row?.updated_at ?? row?.updatedAt ?? null,
+  };
+}
+
+/** Pull all tenant courses via the fetch_tenant_courses RPC, mapped back to
+ *  the local Course shape the merge puts into Dexie. Returns null on
+ *  failure (never throws) — same contract the supabaseCourseSync version
+ *  had, so the call site in section 6 is unchanged. */
+async function fetchCoursesFromSupabase(
+  tenantId: string
+): Promise<any[] | null> {
+  if (!tenantId) return null;
+
+  const { data, error } = await supabase.rpc("fetch_tenant_courses", {
+    p_tenant_id: tenantId,
+  });
+
+  if (error) {
+    console.warn("[sync] fetch_tenant_courses RPC failed:", error.message);
+    return null;
+  }
+
+  const rows: any[] = Array.isArray(data) ? data : [];
+  return rows.map((r: any) => ({
+    ...(r?.data && typeof r.data === "object" ? r.data : {}),
+    id: r?.id,
+    tenantId: r?.tenant_id,
+    courseId: r?.course_id ?? undefined,
+    dailyRoomUrl: r?.daily_room_url ?? undefined,
+    createdAt: r?.created_at,
+    updatedAt: r?.updated_at,
+    synced: true,
+  }));
+}
+
+/** Push every synced:false course via the upsert_tenant_course RPC, then
+ *  mark it synced. Throws on the first failure so the flush records it and
+ *  backs off — same contract the courseDB version had. */
+async function retryPendingCoursePushes(): Promise<void> {
+  // Loosely typed on purpose: on the shared Course type `id` is optional and
+  // the tenant / sync envelope fields are not declared, so a typed row trips
+  // the compiler here (TS2345 on update()'s key, TS2339 on the envelope
+  // reads). The id guard below keeps the Dexie key a real string at runtime.
+  const pending: any[] = (await db.courses.toArray()).filter(
+    (c: any) => c && c.synced === false
+  );
+
+  if (pending.length === 0) return;
+
+  for (const row of pending) {
+    // An id-less row can neither be pushed nor keyed in Dexie — local
+    // writes always set one, so this is purely defensive.
+    if (!row?.id) continue;
+
+    const tenantId: string =
+      row?.tenantId || row?.tenant_id || currentTenantId();
+
+    if (!tenantId) {
+      throw new Error(
+        `course ${row?.id || "(no id)"} has no tenant_id — cannot push`
+      );
+    }
+
+    const { error } = await supabase.rpc("upsert_tenant_course", {
+      p_row: toCourseCloudPayload(row),
+      p_tenant_id: tenantId,
+    });
+
+    if (error) {
+      throw new Error(`upsert_tenant_course: ${error.message}`);
+    }
+
+    // Pre-typed patch (not a fresh literal): Course does not declare the
+    // sync envelope fields, so an object literal written directly in the
+    // call would trip excess-property checking against update()'s
+    // Partial<Course> changes.
+    const patch: any = { synced: true, syncedAt: new Date().toISOString() };
+    await db.courses.update(row.id, patch);
   }
 }
 
