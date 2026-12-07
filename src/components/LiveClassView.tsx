@@ -275,17 +275,18 @@ function OfficePane({ material }: { material: CourseMaterial }) {
       to a <video> here; trainees receive the same track over Daily and
       their own LiveClassView binds the remote track the same way.
 
-      CONTAINMENT: the <video> is position:absolute / inset:0 against this
-      pane (which is position:relative + overflow:hidden), so the live
-      track's intrinsic resolution — often 1920×1080 or bigger — can never
-      push the flex layout and spill over the classroom chrome. A flex
-      child <video> with the default min-width:auto / min-height:auto
-      refuses to shrink below its intrinsic size, which was what made the
-      shared screen cover the whole device (app bar, sidebar, chat, AV
-      bar). Pinning it absolutely + clipping the pane makes it stay inside
-      the LiveClassView content area exactly like the uploaded PDF / image
-      / video panes. data-screen-share and the lcv-screen-share class let
-      the classroom's no-mirror CSS apply (a mirrored share reverses text). ── */
+      CONTAINMENT: BOTH the pane AND the <video> are position:absolute /
+      inset:0 — the pane is pinned to the LiveClassView root (position:
+      relative), and the video is pinned to the pane. The pane is NOT
+      flex-sized: a flex:1 pane can, in some parent layouts, fail to
+      receive a definite box and then grow to the screen track's intrinsic
+      resolution (often 1920×1080+), which is how the shared screen was
+      spilling over the AV bar and chat. Pinning the pane absolutely makes
+      it EXACTLY the root's box; overflow:hidden on the pane then clips the
+      video so it can never paint outside the content area — it behaves
+      like the uploaded PDF / image / video panes. data-screen-share and
+      the lcv-screen-share class let the classroom's no-mirror CSS apply
+      (a mirrored share reverses text). ── */
 function ScreenSharePane({
   stream,
   isHost,
@@ -315,22 +316,29 @@ function ScreenSharePane({
 
   if (stream) {
     return (
+      /* The pane itself is pinned with position:absolute / inset:0 against
+         the LiveClassView root (which is position:relative). We do NOT use
+         flex:1 here: a flex-sized pane can, in some parent layouts, fail to
+         receive a definite cross-axis box and then grow to the video's
+         intrinsic resolution — which is exactly how the shared screen was
+         spilling over the AV bar and chat. Pinning the pane absolutely
+         makes it EXACTLY the root's box, full stop. overflow:hidden then
+         guarantees the live screen track can never paint outside the
+         content area — it behaves like the uploaded PDF / image panes. */
       <div
         className="lcv-screen-share"
         style={{
-          flex: 1,
-          minWidth: 0,
-          minHeight: 0,
+          position: "absolute",
+          inset: 0,
           background: "#000000",
-          position: "relative",
           overflow: "hidden",
         }}
       >
-        {/* Absolute + inset:0 takes the video OUT of the flex flow so its
-            intrinsic dimensions can never expand the pane; width/height
-            100% now resolve against this positioned pane (which is itself
-            flex-sized by the parent chain), and object-fit:contain
-            letterboxes the share inside it. */}
+        {/* inset:0 alone sizes the video to the pane (no width/height, which
+            would over-constrain against top/right/bottom/left). object-fit:
+            contain letterboxes the share inside it. data-screen-share +
+            the lcv-screen-share class let the classroom's no-mirror CSS
+            apply (a mirrored share reverses text). */}
         <video
           ref={videoRef}
           autoPlay
@@ -340,8 +348,6 @@ function ScreenSharePane({
           style={{
             position: "absolute",
             inset: 0,
-            width: "100%",
-            height: "100%",
             objectFit: "contain",
             background: "#000000",
           }}
@@ -500,7 +506,14 @@ export default function LiveClassView({
         overflow: "hidden",
       }}
     >
-      <style>{`@keyframes lcvSlide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } } @keyframes lcvPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }`}</style>
+      <style>{`@keyframes lcvSlide { 0% { margin-left: -40%; } 100% { margin-left: 100%; } } @keyframes lcvPulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+/* Safety net: force the screen-share pane + video to stay inside the
+   LiveClassView box regardless of how inline styles resolve in any
+   parent layout. The shared screen must never expand over the app bar,
+   sidebar, chat or AV bar — it lives in the content area only, exactly
+   like the uploaded materials. */
+.lcv-screen-share { position: absolute !important; inset: 0 !important; overflow: hidden !important; }
+.lcv-screen-share video, video[data-screen-share="true"] { position: absolute !important; inset: 0 !important; max-width: 100% !important; max-height: 100% !important; width: 100% !important; height: 100% !important; object-fit: contain !important; transform: none !important; -webkit-transform: none !important; }`}</style>
 
       {showScreenShare ? (
         <ScreenSharePane
