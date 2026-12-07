@@ -301,12 +301,25 @@ function ScreenSharePane({
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
   /* Bind the live MediaStream once per stream. Re-assigning srcObject on
-     every render restarts the element — guard with an effect. */
+     every render restarts the element — guard with an effect.
+
+     VIDEO-ONLY BINDING: a screen-share MediaStream can carry a system-audio
+     track when the host's getDisplayMedia() requested audio (Daily's
+     startScreenShare() does this by default, and Chrome's picker shows a
+     "Share tab/system audio" checkbox). We deliberately bind ONLY the
+     video tracks to this <video>: the element is also muted, so the host
+     never hears their own screen audio locally, and we avoid any chance of
+     double playback. This does NOT stop Daily from broadcasting a captured
+     audio track to participants — that must be suppressed at the source by
+     calling daily.startScreenShare({ audio: false }) in the parent
+     classroom (see onRequestShare). This is a local-display safeguard only. */
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
     if (stream) {
-      el.srcObject = stream;
+      /* Clone only video tracks so the display element holds no audio track. */
+      const videoOnly = new MediaStream(stream.getVideoTracks());
+      el.srcObject = videoOnly;
       el.play().catch(() => {});
     }
     return () => {
