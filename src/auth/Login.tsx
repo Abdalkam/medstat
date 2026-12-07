@@ -57,13 +57,17 @@ const LAST_USER_KEY = "medstat_last_user";
  *  broken router can never cause a reload loop. */
 const REDIRECT_GUARD_KEY = "sp_last_redirect";
 
-/** Institution name saved by this screen; legacy "MedStat" → treated as none. */
+/** Institution name saved by this screen; legacy "MedStat" → treated as none.
+ *  Reads BOTH the camelCase businessName (legacy) and the snake_case
+ *  business_name (the public.settings DB column name) — sync may cache the
+ *  raw DB row, so either casing must resolve. */
 export function brandFromSettings(): string | null {
   try {
     const parsed = JSON.parse(
       localStorage.getItem("localBusinessSettings") || "null"
     );
-    const name = parsed?.businessName ? String(parsed.businessName).trim() : "";
+    const rawName = parsed?.businessName ?? parsed?.business_name;
+    const name = rawName ? String(rawName).trim() : "";
     if (!name) return null;
     if (name.toLowerCase() === "medstat") return null; // legacy default
     return name;
@@ -597,13 +601,22 @@ export default function Login(props: LoginProps) {
       let bgFromSettings = "";
       if (settings) {
         const parsed = JSON.parse(settings);
-        if (parsed?.businessName) {
+        // business_name is the public.settings DB column (snake_case);
+        // businessName is the legacy camelCase mirror. Accept either so the
+        // institution prefill resolves regardless of which layer cached it.
+        const parsedName = parsed?.businessName ?? parsed?.business_name;
+        if (parsedName) {
           // Prefill the field with whatever was saved (even a legacy value,
           // so it can be corrected). Screen 1 still shows first — the login
           // page is reached BY entering the institution name.
-          setInstitution(String(parsed.businessName));
+          setInstitution(String(parsedName));
         }
-        if (parsed?.loginBackground) bgFromSettings = String(parsed.loginBackground);
+        // login_background is the public.settings DB column (snake_case) —
+        // this is the admin-uploaded login background. loginBackground is the
+        // legacy camelCase mirror. Accept either; the background image must
+        // surface whether sync cached the raw DB row or a transformed copy.
+        const parsedBg = parsed?.loginBackground ?? parsed?.login_background;
+        if (parsedBg) bgFromSettings = String(parsedBg);
       }
       // Admin-uploaded login background (Settings.tsx). localBusinessSettings is
       // the canonical key; fall back to the institutionBranding mirror.
@@ -612,7 +625,8 @@ export default function Login(props: LoginProps) {
       } else {
         try {
           const ib = JSON.parse(localStorage.getItem("institutionBranding") || "null");
-          if (ib?.loginBackground) setBgImage(String(ib.loginBackground));
+          const ibBg = ib?.loginBackground ?? ib?.login_background;
+          if (ibBg) setBgImage(String(ibBg));
         } catch { /* ignore */ }
       }
       const brand = brandFromSettings();

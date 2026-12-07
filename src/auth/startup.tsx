@@ -1,5 +1,6 @@
 /* ============================================================================
-   src/auth/startup.tsx — v7.1: institution gate enforcement + dialog
+   src/auth/startup.tsx — v7.2: institution gate enforcement + dialog
+     + startup_image splash background (settings.startup_image)
   ============================================================================ */
 
 import { useEffect, useRef, useState } from "react";
@@ -28,13 +29,32 @@ function log(msg: string): void {
   console.info(`[Startup ${BOOT_VERSION}] ${msg}`);
 }
 
+/** Read the admin-uploaded splash background (settings.startup_image) from
+ *  the local cache. Accepts BOTH the snake_case startup_image (the DB column
+ *  name — sync caches the raw row) and the camelCase startupImage (legacy
+ *  mirror). Returns null when nothing is cached so the CSS gradient shows. */
+function readStartupImage(): string | null {
+  try {
+    const s = JSON.parse(localStorage.getItem("localBusinessSettings") || "null");
+    const bg = s?.startup_image ?? s?.startupImage;
+    if (bg) return String(bg);
+  } catch { /* ignore */ }
+  try {
+    const ib = JSON.parse(localStorage.getItem("institutionBranding") || "null");
+    const ibg = ib?.startup_image ?? ib?.startupImage;
+    if (ibg) return String(ibg);
+  } catch { /* ignore */ }
+  return null;
+}
+
 /** Institution name saved by Login.tsx; legacy "MedStat" -> treated as none. */
 export function brandFromSettings(): string | null {
   try {
     const parsed = JSON.parse(
       localStorage.getItem("localBusinessSettings") || "null"
     );
-    const name = parsed?.businessName ? String(parsed.businessName).trim() : "";
+    const rawName = parsed?.businessName ?? parsed?.business_name;
+    const name = rawName ? String(rawName).trim() : "";
     if (!name) return null;
     if (name.toLowerCase() === "medstat") return null;
     return name;
@@ -109,6 +129,10 @@ const CSS = `
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
+/* When an admin-uploaded startup_image is applied inline, the inline
+   background-image replaces this gradient. The inline value layers a light
+   scrim over the photo so the dark splash text (title / status / footer)
+   stays legible over any image. */
 .st-main {
   flex: 1 1 auto;
   min-height: 0;
@@ -526,7 +550,8 @@ function persistInstitutionToLocal(info: InstitutionInfo): void {
       } catch {
         /* ignore corrupt cache */
       }
-      // Only overwrite the name; preserve logo, login_background, etc.
+      // Only overwrite the name; preserve logo, login_background,
+      // startup_image, etc. — anything Settings.tsx cached stays intact.
       settings.businessName = info.businessName;
       localStorage.setItem("localBusinessSettings", JSON.stringify(settings));
     }
@@ -600,6 +625,13 @@ function Startup(props: StartupProps) {
       return false;
     }
   });
+
+  // Admin-uploaded splash background (settings.startup_image). Read
+  // SYNCHRONOUSLY from the local cache via a lazy initializer so the photo
+  // is on the very first paint — there is no flash of the gradient before
+  // the image loads. The lazy init runs once, before the first render.
+  // Re-read after the institution merge in case the cache was refreshed.
+  const [bgImage, setBgImage] = useState<string | null>(() => readStartupImage());
 
   useEffect(() => {
     log(`boot ${BOOT_VERSION} — path=${window.location.pathname}`);
@@ -741,6 +773,12 @@ function Startup(props: StartupProps) {
       const found = await institutionExists();
       if (cancelled) return;
 
+      // Re-read the splash background: persistInstitutionToLocal may have
+      // refreshed localBusinessSettings on this boot (e.g. first run after
+      // the admin saved a startup_image on another device + synced).
+      const refreshed = readStartupImage();
+      if (refreshed) setBgImage(refreshed);
+
       if (!found) {
         log("No institution available — login is BLOCKED, showing 'not found' dialog");
         institutionCheckResult.current = "not-found";
@@ -855,7 +893,22 @@ function Startup(props: StartupProps) {
   }
 
   return (
-    <div className="st-root">
+    <div
+      className="st-root"
+      style={
+        bgImage
+          ? {
+              // Layer a light scrim over the photo so the dark splash text
+              // (title / status / footer) stays legible over any image.
+              // This inline background-image overrides the CSS radial gradient.
+              backgroundImage: `linear-gradient(rgba(255,255,255,0.42), rgba(248,250,253,0.58)), url("${bgImage}")`,
+              backgroundSize: "cover",
+              backgroundPosition: "center",
+              backgroundRepeat: "no-repeat",
+            }
+          : undefined
+      }
+    >
       <style>{CSS}</style>
       <div className="st-main">
         <div className="st-col">
