@@ -234,6 +234,76 @@ function formatBytes(n: number): string {
 function mediaUrl(path: string): string {
   return supabase.storage.from(MEDIA_BUCKET).getPublicUrl(path).data.publicUrl;
 }
+/* Rich-text document support. New text blocks store sanitized HTML in the
+   existing `text` field, so the Supabase JSONB schema stays unchanged. */
+const RICH_TAGS = new Set([
+  "P", "BR", "DIV", "SPAN", "STRONG", "B", "EM", "I", "U", "S",
+  "H1", "H2", "H3", "H4", "UL", "OL", "LI", "BLOCKQUOTE",
+  "TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "HR", "A", "FONT",
+]);
+const RICH_STYLES = new Set([
+  "text-align", "color", "font-size", "font-weight", "font-style",
+  "text-decoration", "margin-left",
+]);
+function sanitizeRichHtml(input: string): string {
+  if (!input) return "";
+  if (typeof DOMParser === "undefined") return input.replace(/<[^>]*>/g, "");
+  const parsed = new DOMParser().parseFromString(input, "text/html");
+  const clean = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return (node.textContent ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return "";
+    const el = node as HTMLElement;
+    const tag = el.tagName.toUpperCase();
+    const children = Array.from(el.childNodes).map(clean).join("");
+    if (!RICH_TAGS.has(tag)) return children;
+    let attrs = "";
+    // Chromium's execCommand("fontSize") emits legacy <font size="1..7">.
+    // Convert that representation to durable CSS so the size survives saving
+    // and is rendered consistently by the trainee reader.
+    if (tag === "FONT") {
+      const legacySize = Number(el.getAttribute("size") || 3);
+      const pxByLegacySize: Record<number, number> = { 1: 10, 2: 10, 3: 12, 4: 14, 5: 18, 6: 24, 7: 32 };
+      attrs += ` style="font-size:${pxByLegacySize[legacySize] ?? 12}px"`;
+    }
+    if (tag === "A") {
+      const href = el.getAttribute("href") ?? "";
+      if (/^(https?:|mailto:)/i.test(href)) attrs += ` href="${href.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}" target="_blank" rel="noopener noreferrer"`;
+    }
+    const styles: string[] = [];
+    for (const prop of RICH_STYLES) {
+      const value = el.style?.getPropertyValue(prop);
+      if (!value) continue;
+      if (prop === "color" && !/^(#[0-9a-f]{3,8}|rgb[a]?\([\d\s.,%]+\)|[a-z]+)$/i.test(value.trim())) continue;
+      if (prop === "font-size" && !/^\d+(\.\d+)?(px|pt|em|rem|%)$/.test(value.trim())) continue;
+      if (prop === "margin-left" && !/^\d+(\.\d+)?(px|pt|em|rem)$/.test(value.trim())) continue;
+      if (prop === "text-align" && !/^(left|right|center|justify)$/.test(value.trim())) continue;
+      if (prop === "font-weight" && !/^(normal|bold|[1-9]00)$/.test(value.trim())) continue;
+      if (prop === "font-style" && !/^(normal|italic|oblique)$/.test(value.trim())) continue;
+      if (prop === "text-decoration" && !/^(none|underline|line-through)$/.test(value.trim())) continue;
+      styles.push(`${prop}:${value.trim()}`);
+    }
+    if (styles.length) attrs += ` style="${styles.join(";")}"`;
+    if (tag === "BR" || tag === "HR") return `<${tag.toLowerCase()}${attrs}/>`;
+    const outputTag = tag === "FONT" ? "span" : tag.toLowerCase();
+    return `<${outputTag}${attrs}>${children}</${outputTag}>`;
+  };
+  return Array.from(parsed.body.childNodes).map(clean).join("");
+}
+function toEditorHtml(value: string): string {
+  if (!value) return "";
+  if (/<(p|div|br|span|strong|b|em|i|u|s|a|h[1-6]|ul|ol|li|table|blockquote|hr)\b/i.test(value)) {
+    return sanitizeRichHtml(value);
+  }
+  let escaped = value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  escaped = escaped
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/__([^_]+)__/g, "<u>$1</u>")
+    .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+  return escaped.split(/\n{2,}/).map((part) => `<p>${part.replace(/\n/g, "<br/>")}</p>`).join("");
+}
+
 
 /* Inline text formatting: **bold**  *italic*  __underline__.
    Rendered with React nodes (no innerHTML), so it is XSS-safe by construction. */
@@ -241,6 +311,9 @@ const MARKUP_RE = /(\*\*([^*]+)\*\*)|(__([^_]+)__)|(\*([^*]+)\*)/g;
 
 function renderFormatted(text: string): React.ReactNode[] {
   if (!text) return [];
+  if (/<(p|div|br|strong|b|em|i|u|h[1-6]|ul|ol|li|table|blockquote)\b/i.test(text)) {
+    return [<span key="rich" dangerouslySetInnerHTML={{ __html: sanitizeRichHtml(text) }} />];
+  }
   const nodes: React.ReactNode[] = [];
   let last = 0;
   let key = 0;
@@ -660,6 +733,56 @@ function FormatBar({ onFormat }: { onFormat: (format: "bold" | "italic" | "under
   );
 }
 
+/* ContentEditable field: real inline rich-text editing, with the document
+   ribbon above it controlling the browser's native editing commands. */
+function RichTextField({
+  value, onChange, style, placeholder, onFocus,
+}: {
+  value: string;
+  onChange: (html: string) => void;
+  style?: React.CSSProperties;
+  placeholder?: string;
+  onFocus?: (el: HTMLElement) => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const lastValue = useRef(value);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || document.activeElement === el) return;
+    const html = toEditorHtml(value);
+    if (el.innerHTML !== html) el.innerHTML = html;
+    lastValue.current = value;
+  }, [value]);
+  return (
+    <div
+      ref={ref}
+      contentEditable
+      suppressContentEditableWarning
+      data-rich-editor="true"
+      data-placeholder={placeholder || "Start typing your document…"}
+      onFocus={(e) => onFocus?.(e.currentTarget)}
+      onInput={(e) => {
+        const html = sanitizeRichHtml(e.currentTarget.innerHTML);
+        lastValue.current = html;
+        onChange(html);
+      }}
+      onBlur={(e) => {
+        const html = sanitizeRichHtml(e.currentTarget.innerHTML);
+        if (e.currentTarget.innerHTML !== html) e.currentTarget.innerHTML = html;
+        lastValue.current = html;
+        onChange(html);
+      }}
+      style={{
+        minHeight: 72,
+        outline: "none",
+        whiteSpace: "normal",
+        overflowWrap: "anywhere",
+        ...style,
+      }}
+    />
+  );
+}
+
 /* StyleBar — the design toolbar for a text block: heading level, text colour,
    font size, and whole-block bold/italic. These are block-level styles on top
    of the inline bold/italic markup the FormatBar already applies. */
@@ -753,76 +876,90 @@ function CalloutEditor({ block, onChange, onRemove }: { block: CalloutBlock; onC
    sees. */
 function TableEditor({ block, onChange, onRemove }: { block: TableBlock; onChange: (patch: Record<string, unknown>) => void; onRemove: () => void }) {
   const cols = Math.max(block.headers.length, ...block.rows.map((r) => r.length), 1);
+  const [selectedCell, setSelectedCell] = useState({ row: 0, col: 0 });
   const setHeader = (i: number, v: string) => {
-    const headers = block.headers.slice();
-    while (headers.length <= i) headers.push("");
+    const headers = Array.from({ length: cols }, (_, j) => block.headers[j] ?? "");
     headers[i] = v;
     onChange({ headers });
   };
   const setCell = (ri: number, ci: number, v: string) => {
     const rows = block.rows.map((r, j) => {
       if (j !== ri) return r;
-      const next = r.slice();
-      while (next.length <= ci) next.push("");
+      const next = Array.from({ length: cols }, (_, k) => r[k] ?? "");
       next[ci] = v;
       return next;
     });
     onChange({ rows });
   };
-  const addRow = () => onChange({ rows: [...block.rows, Array.from({ length: cols }, () => "")] });
-  const removeRow = (ri: number) => onChange({ rows: block.rows.filter((_, j) => j !== ri) });
-  const addCol = () => onChange({ headers: [...block.headers, ""], rows: block.rows.map((r) => [...r, ""]) });
-  const removeCol = (i: number) => {
-    if (cols <= 1) return;
-    onChange({ headers: block.headers.filter((_, j) => j !== i), rows: block.rows.map((r) => r.filter((_, j) => j !== i)) });
+  const addRowAt = (index: number) => {
+    const rows = block.rows.slice();
+    rows.splice(Math.max(0, Math.min(index, rows.length)), 0, Array.from({ length: cols }, () => ""));
+    onChange({ rows });
+    setSelectedCell({ row: Math.max(0, Math.min(index, rows.length - 1)), col: selectedCell.col });
   };
-  const btn: React.CSSProperties = { background: C.bg, color: C.text, border: `1px solid ${C.sep}`, borderRadius: 8, padding: "6px 11px", fontSize: 12.5, fontWeight: 600, fontFamily: FONT, cursor: "pointer" };
-  const cellInput: React.CSSProperties = { width: "100%", boxSizing: "border-box", border: `1px solid ${C.sep}`, borderRadius: 6, padding: "6px 8px", fontSize: 13, fontFamily: FONT, color: C.text };
+  const removeRow = (ri: number) => onChange({ rows: block.rows.filter((_, j) => j !== ri) });
+  const addColAt = (index: number) => {
+    const at = Math.max(0, Math.min(index, cols));
+    const headers = Array.from({ length: cols }, (_, j) => block.headers[j] ?? "");
+    headers.splice(at, 0, "");
+    const rows = block.rows.map((r) => {
+      const next = Array.from({ length: cols }, (_, j) => r[j] ?? "");
+      next.splice(at, 0, "");
+      return next;
+    });
+    onChange({ headers, rows });
+    setSelectedCell({ row: selectedCell.row, col: at });
+  };
+  const removeCol = (ci: number) => {
+    if (cols <= 1) return;
+    onChange({ headers: block.headers.filter((_, j) => j !== ci), rows: block.rows.map((r) => r.filter((_, j) => j !== ci)) });
+    setSelectedCell({ row: selectedCell.row, col: Math.max(0, ci - 1) });
+  };
+  const btn: React.CSSProperties = { background: "#fff", color: "#3c4043", border: "1px solid #dadce0", borderRadius: 5, padding: "7px 10px", fontSize: 12, fontWeight: 600, fontFamily: FONT, cursor: "pointer" };
+  const cellInput: React.CSSProperties = { width: "100%", minWidth: 76, minHeight: 34, boxSizing: "border-box", border: "1px solid transparent", borderRadius: 2, padding: "7px 8px", fontSize: 13, fontFamily: 'Aptos, Calibri, Arial, sans-serif', color: C.text, outline: "none", background: "transparent" };
   return (
-    <div style={BLOCK_BOX}>
-      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
+    <div style={{ ...BLOCK_BOX, background: "#fff", borderRadius: 6, borderColor: "#dadce0", padding: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 9, marginBottom: 10, flexWrap: "wrap" }}>
         <BlockTag tone="blue">Table</BlockTag>
+        <span style={{ fontSize: 12, color: C.sub }}>{block.rows.length} rows × {cols} columns</span>
         <div style={{ flex: 1 }} />
         <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: C.sub, fontWeight: 600, cursor: "pointer" }}>
-          <input type="checkbox" checked={block.striped} onChange={(e) => onChange({ striped: e.target.checked })} /> Striped
+          <input type="checkbox" checked={block.striped} onChange={(e) => onChange({ striped: e.target.checked })} /> Banded rows
         </label>
         <AlignPicker value={block.align} onChange={(al) => onChange({ align: al })} />
-        <MiniIconBtn title="Remove table" danger onClick={onRemove}>
-          <IconTrash />
-        </MiniIconBtn>
+        <MiniIconBtn title="Remove table" danger onClick={onRemove}><IconTrash /></MiniIconBtn>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", padding: "8px 0", borderTop: "1px solid #e8eaed", borderBottom: "1px solid #e8eaed", marginBottom: 10 }}>
+        <span style={{ fontSize: 11, color: C.sub, fontWeight: 700, marginRight: 3 }}>INSERT</span>
+        <button type="button" onClick={() => addRowAt(selectedCell.row)} style={btn}>↑ Row above</button>
+        <button type="button" onClick={() => addRowAt(selectedCell.row + 1)} style={btn}>↓ Row below</button>
+        <button type="button" onClick={() => addColAt(selectedCell.col)} style={btn}>← Column left</button>
+        <button type="button" onClick={() => addColAt(selectedCell.col + 1)} style={btn}>→ Column right</button>
+        <span style={{ width: 1, height: 22, background: C.sep, margin: "0 3px" }} />
+        <button type="button" onClick={() => removeRow(selectedCell.row)} disabled={!block.rows.length} style={{ ...btn, color: C.red, opacity: block.rows.length ? 1 : .45 }}>Delete row</button>
+        <button type="button" onClick={() => removeCol(selectedCell.col)} disabled={cols <= 1} style={{ ...btn, color: C.red, opacity: cols > 1 ? 1 : .45 }}>Delete column</button>
       </div>
       <div style={{ overflowX: "auto" }}>
-        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13 }}>
-          <thead>
-            <tr>
-              {Array.from({ length: cols }).map((_, i) => (
-                <th key={i} style={{ padding: 4, border: `1px solid ${C.sep}`, background: C.bg }}>
-                  <input value={block.headers[i] ?? ""} onChange={(e) => setHeader(i, e.target.value)} placeholder={`Column ${i + 1}`} style={{ ...cellInput, fontWeight: 600 }} />
-                </th>
-              ))}
-              <th style={{ width: 34, padding: 4 }} />
-            </tr>
-          </thead>
-          <tbody>
-            {block.rows.map((row, ri) => (
-              <tr key={ri}>
-                {Array.from({ length: cols }).map((_, ci) => (
-                  <td key={ci} style={{ padding: 4, border: `1px solid ${C.sep}`, background: block.striped && ri % 2 === 1 ? "#fafbfc" : "#fff" }}>
-                    <input value={row[ci] ?? ""} onChange={(e) => setCell(ri, ci, e.target.value)} placeholder="…" style={cellInput} />
-                  </td>
-                ))}
-                <td style={{ padding: 4, verticalAlign: "middle", textAlign: "center" }}>
-                  <button type="button" onClick={() => removeRow(ri)} title="Remove row" style={{ border: "none", background: "transparent", color: C.red, cursor: "pointer", fontSize: 16, padding: 4, lineHeight: 1 }}>×</button>
-                </td>
-              </tr>
-            ))}
-          </tbody>
+        <table style={{ width: "100%", minWidth: Math.max(340, cols * 120), borderCollapse: "collapse", tableLayout: "auto", fontSize: 13 }}>
+          <thead><tr>{Array.from({ length: cols }).map((_, i) => (
+            <th key={i} style={{ padding: 2, border: "1px solid #c9cdd3", background: "#f1f3f4" }}>
+              <input value={block.headers[i] ?? ""} onFocus={() => setSelectedCell({ row: 0, col: i })} onChange={(e) => setHeader(i, e.target.value)} placeholder={`Column ${i + 1}`} aria-label={`Table column ${i + 1} heading`} style={{ ...cellInput, fontWeight: 700, background: "#f1f3f4" }} />
+            </th>
+          ))}</tr></thead>
+          <tbody>{block.rows.map((row, ri) => (
+            <tr key={ri}>{Array.from({ length: cols }).map((_, ci) => {
+              const active = selectedCell.row === ri && selectedCell.col === ci;
+              return <td key={ci} style={{ padding: 2, border: `1px solid ${active ? C.blue : "#d6d9de"}`, background: active ? "#eef5ff" : block.striped && ri % 2 === 1 ? "#f8f9fa" : "#fff" }}>
+                <input value={row[ci] ?? ""} onFocus={() => setSelectedCell({ row: ri, col: ci })} onChange={(e) => setCell(ri, ci, e.target.value)} placeholder="Type here" aria-label={`Row ${ri + 1}, column ${ci + 1}`} style={{ ...cellInput, borderColor: active ? "#9bbce8" : "transparent", background: "transparent" }} />
+              </td>;
+            })}</tr>
+          ))}</tbody>
         </table>
       </div>
-      <div style={{ display: "flex", gap: 8, marginTop: 8, flexWrap: "wrap" }}>
-        <button type="button" onClick={addCol} style={btn}>+ Column</button>
-        <button type="button" onClick={() => removeCol(cols - 1)} style={btn}>- Column</button>
-        <button type="button" onClick={addRow} style={btn}>+ Row</button>
+      <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+        <button type="button" onClick={() => addColAt(cols)} style={btn}>＋ Add column</button>
+        <button type="button" onClick={() => addRowAt(block.rows.length)} style={btn}>＋ Add row</button>
+        <span style={{ fontSize: 11, color: C.sub, alignSelf: "center" }}>Select a cell, then use the insert/delete controls to edit around it.</span>
       </div>
     </div>
   );
@@ -971,6 +1108,11 @@ function CorrectGlyph({
   );
 }
 
+const ribbonButton: React.CSSProperties = {
+  height: 36, padding: "0 12px", border: "1px solid #dadce0", borderRadius: 5,
+  background: "#fff", color: "#3c4043", font: "600 12px Arial, sans-serif", cursor: "pointer",
+};
+
 /* ================================== page =================================== */
 
 export default function AssignmentBuilder() {
@@ -1001,6 +1143,7 @@ export default function AssignmentBuilder() {
   const [loading, setLoading] = useState(Boolean(assignmentId));
   const [loadErr, setLoadErr] = useState<string | null>(null);
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [business, setBusiness] = useState<BusinessInfo>(
@@ -1010,6 +1153,33 @@ export default function AssignmentBuilder() {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const targetSlideRef = useRef<number>(0);
   const taRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
+  const [ribbonTab, setRibbonTab] = useState<"Home" | "Insert" | "Layout" | "Review" | "View">("Home");
+  const [dividerDragOver, setDividerDragOver] = useState<number | null>(null);
+  const lastRichEditorRef = useRef<HTMLElement | null>(null);
+  const savedEditorRangeRef = useRef<Range | null>(null);
+  const rememberEditorSelection = () => {
+    const editor = lastRichEditorRef.current;
+    const selection = window.getSelection();
+    if (!editor || !selection || selection.rangeCount === 0) return;
+    const range = selection.getRangeAt(0);
+    if (editor.contains(range.commonAncestorContainer)) savedEditorRangeRef.current = range.cloneRange();
+  };
+  const runEditorCommand = (command: string, value?: string) => {
+    const active = document.activeElement as HTMLElement | null;
+    const editor = (active?.closest?.('[data-rich-editor="true"]') as HTMLElement | null) || lastRichEditorRef.current;
+    if (editor) {
+      editor.focus();
+      const selection = window.getSelection();
+      const savedRange = savedEditorRangeRef.current;
+      if (selection && savedRange && editor.contains(savedRange.commonAncestorContainer)) {
+        selection.removeAllRanges();
+        selection.addRange(savedRange);
+      }
+    }
+    document.execCommand("styleWithCSS", false, "true");
+    document.execCommand(command, false, value);
+    if (editor) editor.dispatchEvent(new Event("input", { bubbles: true }));
+  };
   // Raw `data` doc of the module being edited — spread back on save so keys
   // this page does not edit (e.g. createdAt) survive an update.
   const loadedDocRef = useRef<any>(null);
@@ -1098,8 +1268,10 @@ export default function AssignmentBuilder() {
 
   /* ------------------------------ slide helpers ----------------------------- */
 
-  const setSlide = (idx: number, fn: (s: Slide) => Slide) =>
+  const setSlide = (idx: number, fn: (s: Slide) => Slide) => {
+    setSaveSuccess(null);
     setSlides((prev) => prev.map((s, i) => (i === idx ? fn(s) : s)));
+  };
 
   const addSlide = () => {
     const nextIndex = slides.length;
@@ -1122,7 +1294,7 @@ export default function AssignmentBuilder() {
       text: { type: "text", id: uid(), text: "", align: "left" },
       heading: { type: "text", id: uid(), text: "", align: "left", level: "h2" },
       callout: { type: "callout", id: uid(), variant: "info", title: "", body: "", align: "left" },
-      table: { type: "table", id: uid(), headers: ["", ""], rows: [["", ""]], striped: true, align: "left" },
+      table: { type: "table", id: uid(), headers: ["", "", ""], rows: [["", "", ""], ["", "", ""], ["", "", ""]], striped: true, align: "left" },
       divider: { type: "divider", id: uid() },
       question: { type: "question", id: uid(), prompt: "", kind: "long", options: [], required: true, autoMark: false, marks: 1 },
       media: null,
@@ -1138,19 +1310,27 @@ export default function AssignmentBuilder() {
     document.getElementById(`assignment-slide-${slideIndex}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
-  const moveSlide = (idx: number, dir: -1 | 1) =>
+  const moveSlide = (idx: number, dir: -1 | 1) => {
+    const nextIndex = idx + dir;
+    if (nextIndex < 0 || nextIndex >= slides.length) return;
     setSlides((prev) => {
       const next = [...prev];
-      const j = idx + dir;
-      if (j < 0 || j >= next.length) return prev;
       const tmp = next[idx];
-      next[idx] = next[j];
-      next[j] = tmp;
+      next[idx] = next[nextIndex];
+      next[nextIndex] = tmp;
       return next;
     });
+    setActiveSlideIndex(nextIndex);
+  };
 
   const addBlock = (slideIdx: number, block: Block) =>
     setSlide(slideIdx, (s) => ({ ...s, blocks: [...s.blocks, block] }));
+
+  const insertDividerAtEnd = (slideIdx: number) => {
+    if (slideIdx < 0 || slideIdx >= slides.length) return;
+    setSlide(slideIdx, (s) => ({ ...s, blocks: [...s.blocks, { type: "divider", id: uid() }] }));
+    setActiveSlideIndex(slideIdx);
+  };
 
   const updateBlock = (slideIdx: number, blockId: string, patch: Record<string, unknown>) =>
     setSlide(slideIdx, (s) => ({
@@ -1353,9 +1533,6 @@ export default function AssignmentBuilder() {
   const allQuestions = slides.flatMap((s) =>
     s.blocks.filter((b): b is QuestionBlock => b.type === "question")
   );
-  const questionCount = allQuestions.length;
-  const autoCount = allQuestions.filter((q) => q.autoMark).length;
-  const manualCount = questionCount - autoCount;
   const autoMissingKey = allQuestions.filter(
     (q) =>
       q.autoMark &&
@@ -1379,6 +1556,7 @@ export default function AssignmentBuilder() {
     }
     setSaving(true);
     setSaveErr(null);
+    setSaveSuccess(null);
     try {
       // The whole module is stored inside the `data` JSONB doc (same schema
       // the list & submissions pages read). Spread the loaded doc so keys we
@@ -1413,14 +1591,31 @@ export default function AssignmentBuilder() {
         error = r.error;
       }
       if (error) throw error;
-      navigate(`/trainer/assignments/${courseId}`);
+      if (assignmentId) {
+        setSaveSuccess(`Saved at ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+      } else {
+        navigate(`/trainer/assignments/${courseId}`);
+      }
     } catch (e: any) {
       const msg = String(e?.message ?? "Could not save the module.");
       setSaveErr(msg);
+      setSaveSuccess(null);
     } finally {
       setSaving(false);
     }
   };
+
+  // Match the familiar Word shortcut. Prevent the browser's Save Page dialog.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+        event.preventDefault();
+        if (!saving && !uploading && !loading) void handleSave();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSave, saving, uploading, loading]);
 
   /* --------------------------------- render --------------------------------- */
 
@@ -1490,26 +1685,24 @@ export default function AssignmentBuilder() {
           {uploading && (
             <span style={{ ...TS.caption, color: C.orange, fontWeight: 700 }}>Uploading media…</span>
           )}
+          {saveSuccess && <span role="status" style={{ ...TS.caption, color: C.green, fontWeight: 700 }}>{saveSuccess}</span>}
           <button
-            onClick={handleSave}
-            disabled={saving || uploading}
+            type="button"
+            onClick={() => void handleSave()}
+            disabled={saving || uploading || loading}
+            title="Save module (Ctrl+S)"
             style={{
-              background: C.blue,
-              color: "#fff",
-              border: "none",
-              borderRadius: 12,
-              padding: "10px 20px",
-              fontSize: 14,
-              fontWeight: 700,
-              fontFamily: FONT,
-              cursor: saving || uploading ? "default" : "pointer",
-              opacity: saving || uploading ? 0.6 : 1,
-              boxShadow: "0 4px 14px rgba(0,122,255,0.28)",
-              whiteSpace: "nowrap",
+              display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 8,
+              minWidth: 112, height: 40, padding: "0 16px", border: "none", borderRadius: 9,
+              background: saving || uploading || loading ? "#9bbce8" : "#185abd", color: "#fff",
+              font: `700 13px ${FONT}`, cursor: saving || uploading || loading ? "default" : "pointer",
+              boxShadow: "0 2px 6px rgba(24,90,189,.22)",
             }}
           >
-            {saving ? "Saving…" : assignmentId ? "Save changes" : "Create module"}
+            <span aria-hidden="true" style={{ fontSize: 16 }}>▣</span>
+            {saving ? "Saving…" : assignmentId ? "Save" : "Create & save"}
           </button>
+
         </div>
       </div>
 
@@ -1531,7 +1724,7 @@ export default function AssignmentBuilder() {
             borderRight: `1px solid ${C.sep}`,
           }}
         >
-          <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", marginBottom: 10 }}>Presentation</div>
+          <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", marginBottom: 10 }}>Document pages</div>
           <button
             type="button"
             onClick={addSlide}
@@ -1542,15 +1735,15 @@ export default function AssignmentBuilder() {
               boxShadow: "0 4px 12px rgba(0,122,255,.18)",
             }}
           >
-            <span style={{ fontSize: 18, lineHeight: 1 }}>＋</span> Create new slide
+            <span style={{ fontSize: 18, lineHeight: 1 }}>＋</span> Add page
           </button>
 
           <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", margin: "22px 0 9px" }}>
-            Slides · {slides.length}
+            Pages · {slides.length}
           </div>
           {slides.length === 0 ? (
             <div style={{ padding: "12px 9px", color: C.sub, fontSize: 12, lineHeight: 1.5 }}>
-              Your slide list will appear here. Create a slide to begin.
+              Your document pages will appear here. Add a page to begin.
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -1591,70 +1784,123 @@ export default function AssignmentBuilder() {
             </div>
           )}
 
-          <div style={{ borderTop: `1px solid ${C.sep}`, margin: "20px 2px 17px" }} />
-          <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", marginBottom: 5 }}>Add to selected slide</div>
-          <div style={{ padding: "0 8px", color: C.sub, fontSize: 11.5, lineHeight: 1.45, marginBottom: 11 }}>
-            {slides.length ? `Slide ${Math.min(activeSlideIndex + 1, slides.length)} is selected.` : "Create a slide first to add content."}
+          <div style={{ borderTop: `1px solid ${C.sep}`, margin: "18px 2px 14px" }} />
+          <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", marginBottom: 9 }}>Module settings</div>
+          <div style={{ padding: "0 4px", display: "flex", flexDirection: "column", gap: 9 }}>
+            <div>
+              <FieldLabel>Description</FieldLabel>
+              <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} placeholder="What will trainees learn?" style={{ ...inputStyle, fontSize: 12, padding: "9px 10px", resize: "vertical" }} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
+            </div>
+            <div>
+              <FieldLabel>Pass mark (%)</FieldLabel>
+              <input type="number" min={0} max={100} value={passmark} onChange={(e) => setPassmark(e.target.value)} style={{ ...inputStyle, fontSize: 12, padding: "9px 10px" }} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
+            </div>
+            <div>
+              <FieldLabel>Status</FieldLabel>
+              <select value={status} onChange={(e) => setStatus(e.target.value)} style={{ ...inputStyle, fontSize: 12, padding: "9px 10px", appearance: "none", cursor: "pointer" }}>
+                <option value="published">Published</option>
+                <option value="draft">Draft</option>
+              </select>
+            </div>
+            <div>
+              <FieldLabel>Next module unlocks</FieldLabel>
+              <select value={unlockNext} onChange={(e) => setUnlockNext(e.target.value as "completed" | "any")} style={{ ...inputStyle, fontSize: 12, padding: "9px 10px", appearance: "none", cursor: "pointer" }}>
+                <option value="completed">After all questions completed</option>
+                <option value="any">Immediately after submission</option>
+              </select>
+            </div>
           </div>
-          {([
-            ["text", "＋", "Text block"],
-            ["heading", "H", "Heading"],
-            ["callout", "▤", "Callout"],
-            ["table", "▦", "Table"],
-            ["divider", "—", "Divider"],
-            ["media", "↑", uploading ? "Uploading…" : "Image / media / PDF"],
-            ["question", "?", "Question"],
-          ] as const).map(([kind, glyph, label]) => (
-            <button
-              key={kind}
-              type="button"
-              disabled={!slides.length || (kind === "media" && uploading)}
-              onClick={() => addSidebarBlock(kind)}
-              style={{
-                display: "flex", alignItems: "center", gap: 10, width: "100%", textAlign: "left",
-                border: `1px solid ${C.sep}`, borderRadius: 9, padding: "9px 10px", marginBottom: 7,
-                background: C.card, color: !slides.length ? C.sub : C.text, font: `600 12.5px ${FONT}`,
-                cursor: !slides.length ? "not-allowed" : "pointer", opacity: !slides.length ? .5 : 1,
-              }}
-            >
-              <span style={{ width: 23, height: 23, display: "grid", placeItems: "center", borderRadius: 7, background: "rgba(0,122,255,.09)", color: C.blue, fontWeight: 800 }}>
-                {glyph}
-              </span>
-              {label}
-            </button>
-          ))}
-          <div style={{ margin: "18px 8px 0", color: C.sub, fontSize: 11, lineHeight: 1.5 }}>
-            Tip: Select a slide above, then use these controls to build its learning content.
-          </div>
+
+          <div style={{ borderTop: `1px solid ${C.sep}`, margin: "18px 2px 14px" }} />
+          <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", marginBottom: 8 }}>Selected slide controls</div>
+          {slides.length > 0 ? (
+            <div style={{ padding: "0 4px" }}>
+              <FieldLabel>Slide title</FieldLabel>
+              <input
+                value={slides[Math.min(activeSlideIndex, slides.length - 1)]?.title ?? ""}
+                onChange={(e) => setSlide(Math.min(activeSlideIndex, slides.length - 1), (slide) => ({ ...slide, title: e.target.value }))}
+                placeholder={`Slide ${Math.min(activeSlideIndex + 1, slides.length)} title`}
+                style={{ ...inputStyle, fontSize: 12, padding: "9px 10px" }}
+                onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)}
+              />
+              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <button type="button" title="Move slide up" disabled={activeSlideIndex <= 0} onClick={() => moveSlide(activeSlideIndex, -1)} style={{ ...{ background: C.bg, color: C.text, border: "none", borderRadius: 9, padding: "8px 10px", font: `600 11px ${FONT}`, cursor: "pointer" }, flex: 1, padding: "8px 4px", opacity: activeSlideIndex <= 0 ? .4 : 1 }}>↑ Move up</button>
+                <button type="button" title="Move slide down" disabled={activeSlideIndex >= slides.length - 1} onClick={() => moveSlide(activeSlideIndex, 1)} style={{ ...{ background: C.bg, color: C.text, border: "none", borderRadius: 9, padding: "8px 10px", font: `600 11px ${FONT}`, cursor: "pointer" }, flex: 1, padding: "8px 4px", opacity: activeSlideIndex >= slides.length - 1 ? .4 : 1 }}>↓ Move down</button>
+              </div>
+              <button type="button" onClick={() => removeSlide(Math.min(activeSlideIndex, slides.length - 1))} style={{ ...{ background: C.bg, color: C.text, border: "none", borderRadius: 9, padding: "8px 10px", font: `600 11px ${FONT}`, cursor: "pointer" }, width: "100%", marginTop: 7, color: C.red, background: "rgba(255,59,48,.08)" }}>Delete selected slide</button>
+            </div>
+          ) : (
+            <div style={{ padding: "0 8px", color: C.sub, fontSize: 11.5 }}>Create a slide to access its settings.</div>
+          )}
+
+          {/* Content insertion and saving are intentionally kept in the main
+              Word-style ribbon/header only. The sidebar is for page navigation
+              and document/module settings, avoiding duplicate controls. */}
         </aside>
 
-        <main style={{ flex: 1, minWidth: 0, padding: "28px clamp(18px, 3vw, 42px) 96px" }}>
-        <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>
-          {assignmentId ? "Editing module" : "New module"}
+        <main style={{ flex: 1, minWidth: 0, padding: "0 0 96px", background: "#f3f4f6" }}>
+        <style>{`[data-rich-editor="true"]:empty:before{content:attr(data-placeholder);color:#9aa0a6;pointer-events:none}[data-rich-editor="true"] p{margin:0 0 12px}[data-rich-editor="true"] ul,[data-rich-editor="true"] ol{padding-left:28px}[data-rich-editor="true"] blockquote{border-left:3px solid #c5d5f5;margin:12px 0;padding:4px 16px;color:#5f6368}[data-document-page]{print-color-adjust:exact}@media print{body{background:#fff!important}[data-document-page]{box-shadow:none!important;border:0!important;margin:0 auto!important;page-break-after:always}}`}</style>
+        <div style={{ position: "sticky", top: 60, zIndex: 30, background: "#fff", borderBottom: "1px solid #dfe3e8", boxShadow: "0 2px 8px rgba(0,0,0,.04)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 4, padding: "8px 20px 0", borderBottom: "1px solid #edf0f3" }}>
+            {(["Home", "Insert", "Layout", "Review", "View"] as const).map((tab) => (
+              <button key={tab} type="button" onClick={() => setRibbonTab(tab)} style={{ border: 0, borderBottom: ribbonTab === tab ? "3px solid #185abd" : "3px solid transparent", background: "transparent", color: ribbonTab === tab ? "#185abd" : "#3c4043", padding: "9px 14px 10px", font: `600 13px ${FONT}`, cursor: "pointer" }}>{tab}</button>
+            ))}
+            <span style={{ marginLeft: "auto", color: "#6b7280", fontSize: 12, paddingBottom: 8 }}>Document editor</span>
+          </div>
+          <div style={{ minHeight: 74, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", padding: "10px 20px" }}>
+            {ribbonTab === "Home" && <>
+              <select aria-label="Text style" onChange={(e) => runEditorCommand("formatBlock", e.target.value)} defaultValue="P" style={{ height: 34, border: "1px solid #dadce0", borderRadius: 5, padding: "0 8px", background: "#fff", minWidth: 116 }}>
+                <option value="P">Normal</option><option value="H1">Heading 1</option><option value="H2">Heading 2</option><option value="H3">Heading 3</option><option value="BLOCKQUOTE">Quote</option>
+              </select>
+              <select aria-label="Font family" onChange={(e) => runEditorCommand("fontName", e.target.value)} defaultValue="Aptos" style={{ height: 34, border: "1px solid #dadce0", borderRadius: 5, padding: "0 8px", background: "#fff", width: 130 }}>
+                <option>Aptos</option><option>Arial</option><option>Calibri</option><option>Georgia</option><option>Times New Roman</option><option>Verdana</option>
+              </select>
+              <select aria-label="Font size" onMouseDown={rememberEditorSelection} onKeyDown={rememberEditorSelection} onChange={(e) => { runEditorCommand("fontSize", e.target.value); e.currentTarget.blur(); }} defaultValue="3" style={{ height: 34, border: "1px solid #dadce0", borderRadius: 5, padding: "0 8px", background: "#fff", width: 66 }}>
+                <option value="2">10</option><option value="3">12</option><option value="4">14</option><option value="5">18</option><option value="6">24</option><option value="7">32</option>
+              </select>
+              <span style={{ width: 1, height: 34, background: "#e5e7eb", margin: "0 4px" }} />
+              {[
+                ["bold", "B", "Bold"], ["italic", "I", "Italic"], ["underline", "U", "Underline"], ["strikeThrough", "S", "Strikethrough"],
+              ].map(([cmd, glyph, label]) => <button key={cmd} type="button" title={label} onMouseDown={(e) => e.preventDefault()} onClick={() => runEditorCommand(cmd)} style={{ width: 34, height: 34, border: "1px solid #dadce0", borderRadius: 5, background: "#fff", font: `${cmd === "italic" ? "italic " : ""}${cmd === "bold" ? "700 " : ""}15px Georgia`, textDecoration: cmd === "underline" ? "underline" : cmd === "strikeThrough" ? "line-through" : "none", cursor: "pointer" }}>{glyph}</button>)}
+              <input aria-label="Text color" title="Text color" type="color" defaultValue="#202124" onChange={(e) => runEditorCommand("foreColor", e.target.value)} style={{ width: 36, height: 34, padding: 2, border: "1px solid #dadce0", borderRadius: 5, background: "#fff" }} />
+              <span style={{ width: 1, height: 34, background: "#e5e7eb", margin: "0 4px" }} />
+              {[
+                ["justifyLeft", "≡", "Align left"], ["justifyCenter", "☰", "Center"], ["justifyRight", "≡", "Align right"], ["justifyFull", "☷", "Justify"],
+                ["insertUnorderedList", "•", "Bullets"], ["insertOrderedList", "1.", "Numbering"],
+              ].map(([cmd, glyph, label]) => <button key={cmd} type="button" title={label} onMouseDown={(e) => e.preventDefault()} onClick={() => runEditorCommand(cmd)} style={{ minWidth: 34, height: 34, border: "1px solid #dadce0", borderRadius: 5, background: "#fff", font: "600 14px Arial", cursor: "pointer" }}>{glyph}</button>)}
+              <button type="button" title="Undo" onMouseDown={(e) => e.preventDefault()} onClick={() => runEditorCommand("undo")} style={ribbonButton}>↶</button>
+              <button type="button" title="Redo" onMouseDown={(e) => e.preventDefault()} onClick={() => runEditorCommand("redo")} style={ribbonButton}>↷</button>
+            </>}
+            {ribbonTab === "Insert" && <>
+              <button type="button" onClick={() => addSidebarBlock("text")} style={ribbonButton}>＋ Text paragraph</button>
+              <button type="button" onClick={() => addSidebarBlock("heading")} style={ribbonButton}>Tt Heading</button>
+              <button type="button" onClick={() => addSidebarBlock("table")} title="Insert an editable table; add or remove rows and columns after insertion" style={ribbonButton}>▦ Table</button>
+              <button type="button" onClick={() => addSidebarBlock("callout")} style={ribbonButton}>▤ Callout</button>
+              <button type="button" draggable title="Drag the horizontal line onto a page, or click to insert it on the selected page" onDragStart={(e) => { e.dataTransfer.setData("application/x-medstat-block", "divider"); e.dataTransfer.effectAllowed = "copy"; }} onClick={() => addSidebarBlock("divider")} style={{ ...ribbonButton, display: "inline-flex", alignItems: "center", gap: 7, cursor: "grab", border: "1px dashed #9aa0a6", background: "#fff" }}><span aria-hidden="true" style={{ display: "inline-flex", width: 29, height: 22, alignItems: "center", justifyContent: "center", border: "1px solid #c9cdd3", borderRadius: 4, color: "#3c4043", fontSize: 18, lineHeight: 1 }}>━</span> Horizontal line <span style={{ fontSize: 10, color: C.sub }}>↕ drag</span></button>
+              <button type="button" onClick={() => addSlide()} title="Insert a new document page" style={ribbonButton}>▤ Page break</button>
+              <button type="button" onClick={() => addSidebarBlock("question")} style={ribbonButton}>? Question</button>
+              <button type="button" onClick={() => { targetSlideRef.current = activeSlideIndex; fileRef.current?.click(); }} style={ribbonButton}>▧ Picture / Media</button>
+              <button type="button" onClick={() => runEditorCommand("createLink", window.prompt("Enter link URL") || "")} style={ribbonButton}>↗ Link</button>
+            </>}
+            {ribbonTab === "Layout" && <>
+              <span style={{ fontSize: 12, color: "#5f6368" }}>Page size: A4</span><span style={{ fontSize: 12, color: "#5f6368" }}>Orientation: Portrait</span>
+              <button type="button" onClick={() => document.querySelectorAll<HTMLElement>("[data-document-page]").forEach((el) => { el.style.padding = "60px 54px"; })} style={ribbonButton}>Narrow margins</button>
+              <button type="button" onClick={() => document.querySelectorAll<HTMLElement>("[data-document-page]").forEach((el) => { el.style.padding = "76px 82px"; })} style={ribbonButton}>Normal margins</button>
+            </>}
+            {ribbonTab === "Review" && <>
+              <button type="button" onClick={() => window.print()} style={ribbonButton}>Print / Save PDF</button>
+              <span style={{ fontSize: 12, color: "#5f6368" }}>Review content before publishing. Questions and answer keys are managed below each page.</span>
+            </>}
+            {ribbonTab === "View" && <>
+              <button type="button" onClick={() => document.querySelector("[data-document-page]")?.scrollIntoView({ behavior: "smooth" })} style={ribbonButton}>First page</button>
+              <span style={{ fontSize: 12, color: "#5f6368" }}>A4 page view · {slides.length} page{slides.length === 1 ? "" : "s"}</span>
+            </>}
+          </div>
         </div>
-        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 22 }}>
-          <h1 style={{ ...TS.title, fontSize: 26, margin: 0 }}>Assignment Builder</h1>
-          <span style={{ ...TS.caption, color: C.sub }}>
-            {slides.length} slide{slides.length === 1 ? "" : "s"} · {questionCount} question{questionCount === 1 ? "" : "s"}
-            {questionCount > 0 && (
-              <>
-                {" · "}
-                <span style={{ color: C.green, fontWeight: 700 }}>{autoCount} auto</span>
-                {" / "}
-                <span style={{ color: C.blue, fontWeight: 700 }}>{manualCount} you mark</span>
-              </>
-            )}
-          </span>
-        </div>
-
+        <div style={{ padding: "24px clamp(18px, 3vw, 42px) 96px" }}>
         {loadErr && (
           <div style={{ background: "rgba(255,59,48,0.10)", border: "1px solid rgba(255,59,48,0.35)", color: C.red, borderRadius: 12, padding: "12px 16px", fontSize: 14, fontWeight: 600, marginBottom: 16 }}>
             {loadErr}
-          </div>
-        )}
-        {saveErr && (
-          <div style={{ background: "rgba(255,59,48,0.10)", border: "1px solid rgba(255,59,48,0.35)", color: C.red, borderRadius: 12, padding: "12px 16px", fontSize: 14, fontWeight: 600, marginBottom: 16 }}>
-            {saveErr}
           </div>
         )}
         {autoMissingKey > 0 && (
@@ -1668,107 +1914,8 @@ export default function AssignmentBuilder() {
           <div style={{ padding: "64px 0", textAlign: "center", ...TS.body, color: C.sub }}>Loading module…</div>
         ) : (
           <>
-            {/* ------------------------------ Basics ------------------------------ */}
-            <div style={{ ...TS.micro, color: C.sub, marginBottom: 8 }}>Details</div>
-            <div style={{ ...CARD, padding: "20px 22px", marginBottom: 28 }}>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-                <div style={{ gridColumn: "1 / -1" }}>
-                  <FieldLabel>Module title</FieldLabel>
-                  <input
-                    value={title}
-                    onChange={(e) => setTitle(e.target.value)}
-                    placeholder="e.g. Workplace Safety — Week 1"
-                    style={inputStyle}
-                    onFocus={(e) => focusBorder(true, e)}
-                    onBlur={(e) => focusBorder(false, e)}
-                  />
-                </div>
-                <div style={{ gridColumn: "1 / -1" }}>
-                  <FieldLabel>Description</FieldLabel>
-                  <textarea
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    rows={2}
-                    placeholder="What will trainees learn in this module?"
-                    style={{ ...inputStyle, resize: "vertical" }}
-                    onFocus={(e) => focusBorder(true, e)}
-                    onBlur={(e) => focusBorder(false, e)}
-                  />
-                </div>
-                <div>
-                  <FieldLabel>Pass mark (%)</FieldLabel>
-                  <input
-                    type="number"
-                    min={0}
-                    max={100}
-                    value={passmark}
-                    onChange={(e) => setPassmark(e.target.value)}
-                    style={inputStyle}
-                    onFocus={(e) => focusBorder(true, e)}
-                    onBlur={(e) => focusBorder(false, e)}
-                  />
-                </div>
-                <div>
-                  <FieldLabel>Status</FieldLabel>
-                  <select
-                    value={status}
-                    onChange={(e) => setStatus(e.target.value)}
-                    style={{ ...inputStyle, appearance: "none", cursor: "pointer" }}
-                  >
-                    <option value="published">Published</option>
-                    <option value="draft">Draft</option>
-                  </select>
-                </div>
-                <div style={{ gridColumn: "1 / -1" }}>
-                  <FieldLabel>Next module unlocks…</FieldLabel>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 10 }}>
-                    <button
-                      type="button"
-                      onClick={() => setUnlockNext("completed")}
-                      style={unlockOptionStyle(unlockNext === "completed")}
-                    >
-                      <div
-                        style={{
-                          ...TS.caption,
-                          fontWeight: 700,
-                          color: unlockNext === "completed" ? C.blue : C.text,
-                          marginBottom: 3,
-                        }}
-                      >
-                        After all questions are completed
-                      </div>
-                      <div style={{ ...TS.caption, fontWeight: 400, color: C.sub }}>
-                        Default — the next module opens once every question is graded. Auto-marked
-                        questions grade the moment the trainee submits; you mark the rest.
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setUnlockNext("any")}
-                      style={unlockOptionStyle(unlockNext === "any")}
-                    >
-                      <div
-                        style={{
-                          ...TS.caption,
-                          fontWeight: 700,
-                          color: unlockNext === "any" ? C.blue : C.text,
-                          marginBottom: 3,
-                        }}
-                      >
-                        Even without completing all questions
-                      </div>
-                      <div style={{ ...TS.caption, fontWeight: 400, color: C.sub }}>
-                        The next module opens as soon as the trainee submits — skipped questions are
-                        allowed and marking is not required first.
-                      </div>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
             {/* ------------------------------ Slides ------------------------------ */}
-            <div style={{ ...TS.micro, color: C.sub, marginBottom: 8 }}>Slides</div>
+            <div style={{ ...TS.micro, color: C.sub, marginBottom: 8 }}>Pages</div>
 
             {slides.length === 0 && (
               <div
@@ -1780,26 +1927,13 @@ export default function AssignmentBuilder() {
                   marginBottom: 20,
                 }}
               >
-                <div style={{ ...TS.headline, marginBottom: 6 }}>No slides yet</div>
+                <div style={{ ...TS.headline, marginBottom: 6 }}>No pages yet</div>
                 <div style={{ ...TS.body, color: C.sub, marginBottom: 18 }}>
-                  Slides are numbered 1, 2, 3… — add learning content, media and questions to each one.
+                  Pages are numbered automatically. Write learning material and insert media or questions.
                 </div>
-                <button
-                  onClick={addSlide}
-                  style={{
-                    background: C.blue,
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 12,
-                    padding: "11px 20px",
-                    fontSize: 14,
-                    fontWeight: 700,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                  }}
-                >
-                  Create the first slide
-                </button>
+                <div style={{ ...TS.caption, color: C.blue, fontWeight: 700 }}>
+                  Use “Add page” in the left sidebar to begin.
+                </div>
               </div>
             )}
 
@@ -1808,110 +1942,70 @@ export default function AssignmentBuilder() {
                 <div
                   key={slide.id}
                   id={`assignment-slide-${si}`}
+                  data-document-page="true"
                   onClick={() => setActiveSlideIndex(si)}
-                  style={{ ...CARD, padding: "18px 20px", scrollMarginTop: 82, borderColor: activeSlideIndex === si ? "rgba(0,122,255,.38)" : C.sep, boxShadow: activeSlideIndex === si ? "0 0 0 2px rgba(0,122,255,.06), 0 12px 32px rgba(0,0,0,.06)" : SHADOW }}
+                  onDragOver={(e) => { if (e.dataTransfer.types.includes("application/x-medstat-block")) { e.preventDefault(); e.dataTransfer.dropEffect = "copy"; setDividerDragOver(si); } }}
+                  onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDividerDragOver(null); }}
+                  onDrop={(e) => { const kind = e.dataTransfer.getData("application/x-medstat-block"); if (kind === "divider") { e.preventDefault(); insertDividerAtEnd(si); setDividerDragOver(null); } }}
+                  style={{ background: "#fff", outline: dividerDragOver === si ? "3px dashed #007AFF" : "none", outlineOffset: 4, border: `1px solid ${activeSlideIndex === si ? "#9bbce8" : "#d8dce3"}`, borderRadius: 4, boxShadow: activeSlideIndex === si ? "0 0 0 2px rgba(0,122,255,.10), 0 8px 28px rgba(0,0,0,.10)" : "0 4px 18px rgba(20,35,60,.08)", width: "min(100%, 794px)", minHeight: 1123, boxSizing: "border-box", padding: "76px clamp(28px, 7vw, 82px)", margin: "0 auto 28px", scrollMarginTop: 82 }}
                 >
-                  {/* Slide header — numbered 1, 2, 3… */}
-                  <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 14 }}>
-                    <div
-                      style={{
-                        width: 34,
-                        height: 34,
-                        borderRadius: 10,
-                        background: "rgba(0,122,255,0.10)",
-                        color: C.blue,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        fontWeight: 800,
-                        fontSize: 15,
-                        flexShrink: 0,
-                      }}
-                    >
-                      {si + 1}
-                    </div>
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ ...TS.headline, fontSize: 17 }}>Slide {si + 1}</div>
-                      <div style={{ ...TS.caption, color: C.sub }}>
-                        {slide.blocks.length} block{slide.blocks.length === 1 ? "" : "s"}
-                      </div>
-                    </div>
-                    <MiniIconBtn title="Move up" onClick={() => moveSlide(si, -1)} disabled={si === 0}>
-                      <IconArrowUp />
-                    </MiniIconBtn>
-                    <MiniIconBtn title="Move down" onClick={() => moveSlide(si, 1)} disabled={si === slides.length - 1}>
-                      <IconArrowDown />
-                    </MiniIconBtn>
-                    <MiniIconBtn title="Delete slide" danger onClick={() => removeSlide(si)}>
-                      <IconTrash />
-                    </MiniIconBtn>
+                  {/* Quiet page controls */}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 5, marginBottom: 22, opacity: 0.62 }}>
+                    {dividerDragOver === si && <span style={{ color: C.blue, fontSize: 11, fontWeight: 700, marginRight: "auto" }}>Drop to insert divider on this page</span>}
+                    <span style={{ ...TS.caption, color: C.sub, marginRight: "auto" }}>Page {si + 1}</span>
+                    <MiniIconBtn title="Move page up" onClick={() => moveSlide(si, -1)} disabled={si === 0}><IconArrowUp /></MiniIconBtn>
+                    <MiniIconBtn title="Move page down" onClick={() => moveSlide(si, 1)} disabled={si === slides.length - 1}><IconArrowDown /></MiniIconBtn>
+                    <MiniIconBtn title="Delete page" danger onClick={() => removeSlide(si)}><IconTrash /></MiniIconBtn>
                   </div>
 
-                  <FieldLabel>Slide title (optional)</FieldLabel>
+                  {si === 0 && (
+                    <input
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder="Document title"
+                      aria-label="Document title"
+                      style={{ ...inputStyle, display: "block", width: "100%", margin: "0 0 24px", border: "none", borderBottom: "1px solid #e6e8eb", borderRadius: 0, background: "transparent", boxShadow: "none", fontSize: 32, lineHeight: 1.2, fontWeight: 700, padding: "0 0 12px", color: "#202124", boxSizing: "border-box" }}
+                      onFocus={(e) => focusBorder(true, e)}
+                      onBlur={(e) => focusBorder(false, e)}
+                    />
+                  )}
+
                   <input
                     value={slide.title}
                     onChange={(e) => setSlide(si, (s) => ({ ...s, title: e.target.value }))}
-                    placeholder={`Slide ${si + 1} title`}
-                    style={{ ...inputStyle, marginBottom: 12 }}
+                    placeholder={`Page ${si + 1} heading`}
+                    aria-label={`Page ${si + 1} heading`}
+                    style={{ ...inputStyle, marginBottom: 22, border: "none", borderBottom: "1px solid #e6e8eb", borderRadius: 0, background: "transparent", boxShadow: "none", fontSize: 25, fontWeight: 650, padding: "8px 0", color: "#202124" }}
                     onFocus={(e) => focusBorder(true, e)}
                     onBlur={(e) => focusBorder(false, e)}
                   />
 
                   {/* Blocks */}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 18, minHeight: 820 }}>
                     {slide.blocks.map((block) => {
                       if (block.type === "text") {
                         const lvl = block.level ?? "body";
                         const preset = HEADING_PRESETS[lvl];
                         return (
-                          <div key={block.id} style={BLOCK_BOX}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
-                              <BlockTag tone="blue">Text</BlockTag>
-                              <div style={{ flex: 1 }} />
-                              <AlignPicker value={block.align} onChange={(al) => updateBlock(si, block.id, { align: al })} />
-                              <MiniIconBtn title="Remove text block" danger onClick={() => removeBlock(si, block.id)}>
-                                <IconTrash />
-                              </MiniIconBtn>
+                          <div key={block.id} style={{ position: "relative", margin: "0 0 18px", padding: "2px 0" }}>
+                            <div contentEditable={false} style={{ display: "flex", justifyContent: "flex-end", gap: 6, opacity: 0.45, marginBottom: 3 }}>
+                              <span style={{ ...TS.micro, color: C.sub, marginRight: "auto" }}>{lvl === "body" ? "Paragraph" : `Heading ${lvl.slice(1)}`}</span>
+                              <MiniIconBtn title="Remove text" danger onClick={() => removeBlock(si, block.id)}><IconTrash /></MiniIconBtn>
                             </div>
-                            <StyleBar block={block} onChange={(patch) => updateBlock(si, block.id, patch)} />
-                            <FormatBar onFormat={(f) => applyMarkup(si, block.id, f, "text")} />
-                            <textarea
-                              ref={(el) => { taRefs.current[block.id] = el; }}
+                            <RichTextField
                               value={block.text}
-                              onChange={(e) => updateBlock(si, block.id, { text: e.target.value })}
-                              onKeyDown={(e) => handleFormatShortcut(e, si, block.id, "text")}
-                              rows={3}
-                              placeholder={lvl === "body" ? "Write the learning content…" : "Heading text…"}
-                              style={{ ...inputStyle, background: C.card, resize: "vertical", textAlign: block.align, ...(block.bold ? { fontWeight: 700 } : {}), ...(block.italic ? { fontStyle: "italic" } : {}) }}
-                              onFocus={(e) => focusBorder(true, e)}
-                              onBlur={(e) => focusBorder(false, e)}
+                              onChange={(html) => updateBlock(si, block.id, { text: html })}
+                              onFocus={(el) => { lastRichEditorRef.current = el; }}
+                              placeholder={lvl === "body" ? "Start writing your learning material…" : "Enter heading…"}
+                              style={{
+                                ...preset, margin: 0, padding: "8px 0", color: block.color || "#202124",
+                                fontSize: block.fontSize || (lvl === "body" ? 16 : preset.fontSize),
+                                fontWeight: block.bold ? 700 : preset.fontWeight,
+                                fontStyle: block.italic ? "italic" : "normal", textAlign: block.align,
+                                lineHeight: lvl === "body" ? 1.65 : 1.25,
+                                fontFamily: '"Aptos", "Calibri", Arial, sans-serif',
+                              }}
                             />
-                            {block.text.trim().length > 0 && (
-                              <div
-                                style={{
-                                  marginTop: 8,
-                                  background: C.card,
-                                  border: `1px dashed ${C.sep}`,
-                                  borderRadius: 10,
-                                  padding: "9px 12px",
-                                }}
-                              >
-                                <span style={{ ...TS.micro, color: C.sub, display: "block", marginBottom: 4 }}>Preview</span>
-                                <div
-                                  style={{
-                                    ...(lvl === "body" ? { ...preset, margin: 0 } : preset),
-                                    ...(block.color ? { color: block.color } : {}),
-                                    ...(block.fontSize ? { fontSize: block.fontSize } : {}),
-                                    ...(block.bold ? { fontWeight: 700 } : {}),
-                                    ...(block.italic ? { fontStyle: "italic" } : {}),
-                                    textAlign: block.align,
-                                    whiteSpace: "pre-wrap",
-                                  }}
-                                >
-                                  {renderFormatted(block.text)}
-                                </div>
-                              </div>
-                            )}
                           </div>
                         );
                       }
@@ -1952,7 +2046,7 @@ export default function AssignmentBuilder() {
                       if (block.type === "media") {
                         const url = mediaUrl(block.path);
                         return (
-                          <div key={block.id} style={BLOCK_BOX}>
+                          <div key={block.id} style={{ background: "#fff", border: "1px solid #e8ebf0", borderRadius: 6, padding: 14, margin: "0 -14px" }}>
                             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
                               <BlockTag tone="purple">Media</BlockTag>
                               <span style={{ color: C.purple, display: "inline-flex", flexShrink: 0 }}>
@@ -2256,107 +2350,9 @@ export default function AssignmentBuilder() {
                     })}
                   </div>
 
-                  {/* Add-block row */}
-                  <div style={{ display: "flex", gap: 8, marginTop: 14, flexWrap: "wrap" }}>
-                    {[
-                      {
-                        label: "Text",
-                        icon: <span style={{ fontWeight: 800 }}>T</span>,
-                        onClick: () => addBlock(si, { type: "text", id: uid(), text: "", align: "left" }),
-                      },
-                      {
-                        label: "Heading",
-                        icon: <span style={{ fontWeight: 800 }}>H</span>,
-                        onClick: () => addBlock(si, { type: "text", id: uid(), text: "", align: "left", level: "h2" }),
-                      },
-                      {
-                        label: "Callout",
-                        icon: <span style={{ fontWeight: 800 }}>!</span>,
-                        onClick: () => addBlock(si, { type: "callout", id: uid(), variant: "info", title: "", body: "", align: "left" }),
-                      },
-                      {
-                        label: "Table",
-                        icon: <span style={{ fontWeight: 800 }}>▦</span>,
-                        onClick: () => addBlock(si, { type: "table", id: uid(), headers: ["", ""], rows: [["", ""]], striped: true, align: "left" }),
-                      },
-                      {
-                        label: "Divider",
-                        icon: <span style={{ fontWeight: 800 }}>—</span>,
-                        onClick: () => addBlock(si, { type: "divider", id: uid() }),
-                      },
-                      {
-                        label: uploading ? "Uploading…" : "Media / PDF",
-                        icon: <IconUpload />,
-                        onClick: () => {
-                          if (uploading) return;
-                          targetSlideRef.current = si;
-                          fileRef.current?.click();
-                        },
-                      },
-                      {
-                        label: "Question",
-                        icon: <span style={{ fontWeight: 800 }}>?</span>,
-                        onClick: () =>
-                          addBlock(si, {
-                            type: "question",
-                            id: uid(),
-                            prompt: "",
-                            kind: "long",
-                            options: [],
-                            required: true,
-                            autoMark: false,
-                            marks: 1,
-                          }),
-                      },
-                    ].map((b) => (
-                      <button
-                        key={b.label}
-                        type="button"
-                        onClick={b.onClick}
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 8,
-                          background: C.card,
-                          border: `1.5px dashed ${C.sep}`,
-                          color: C.text,
-                          borderRadius: 10,
-                          padding: "9px 16px",
-                          fontSize: 13,
-                          fontWeight: 600,
-                          fontFamily: FONT,
-                          cursor: "pointer",
-                        }}
-                      >
-                        <span style={{ color: C.blue, display: "inline-flex" }}>{b.icon}</span>
-                        {b.label}
-                      </button>
-                    ))}
-                  </div>
                 </div>
               ))}
             </div>
-
-            {/* Add slide */}
-            <button
-              type="button"
-              onClick={addSlide}
-              style={{
-                marginTop: 16,
-                width: "100%",
-                background: C.card,
-                border: `1.5px dashed ${C.blue}`,
-                color: C.blue,
-                borderRadius: 16,
-                padding: "16px",
-                fontSize: 15,
-                fontWeight: 700,
-                fontFamily: FONT,
-                cursor: "pointer",
-              }}
-            >
-              + Add slide {slides.length + 1}
-            </button>
 
             {/* Hidden media input */}
             <input
@@ -2372,8 +2368,10 @@ export default function AssignmentBuilder() {
             />
           </>
         )}
+        </div>
         </main>
       </div>
     </div>
   );
 }
+
