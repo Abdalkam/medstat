@@ -1,5 +1,8 @@
+
+# ==============================
 # Logs
-logs
+# ==============================
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -7,15 +10,38 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
+# ==============================
+# Dependencies
+# ==============================
+node_modules/
+server/node_modules/
 
-# Editor directories and files
+# ==============================
+# Build outputs
+# ==============================
+dist/
+dist-ssr/
+build/
+
+# ==============================
+# Environment variables (NEVER PUSH)
+# ==============================
+.env
+.env.*
+!.env.example
+
+# ==============================
+# Local configuration
+# ==============================
+*.local
+.vercel/
+
+# ==============================
+# IDE and editor files
+# ==============================
 .vscode/*
 !.vscode/extensions.json
-.idea
+.idea/
 .DS_Store
 *.suo
 *.ntvs*
@@ -23,21 +49,24 @@ dist-ssr
 *.sln
 *.sw?
 
-.vercel
-server/node_modules/ 
-".env"
-
-# Tauri build artifacts (CRITICAL: Prevents GitHub push failures)
-src-tauri/target
-src-tauri/gen
-src-tauri/Cargo.lock
+# ==============================
+# Tauri build artifacts
+# ==============================
+src-tauri/target/
+src-tauri/gen/
 *.lnk
 
-.env
-.env.*
-node_modules/
-dist/
-
-vercel.json.bak-*
-.env*
+# ==============================
+# TypeScript
+# ==============================
 *.tsbuildinfo
+
+# ==============================
+# Vercel backups
+# ==============================
+vercel.json.bak-*
+
+# ==============================
+# Update artifacts
+# ==============================
+update/

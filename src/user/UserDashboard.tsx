@@ -7,6 +7,13 @@ import {
   pullEnrollmentsFromCloud,
   getTraineeCourses,
 } from "../database/courseDB";
+// Course Books & Materials — shared section (books attached to your courses;
+// the admin's "Allow downloads" switch locks/unlocks downloads per book)
+import CourseBooks from "../library/CourseBooks";
+// Case Gallery — shared section (trainees upload clinical cases: one video +
+// clinical notes each; the trainer's gallery reveals cases from his own
+// trainees only)
+import CaseGallery from "../library/CaseGallery";
 
 interface CourseData {
   id: string;
@@ -32,33 +39,36 @@ interface BusinessData {
   logo: string | null;
 }
 
+/* Material Design 3 (Material You) palette — blue trainee theme, matching
+   the Case Gallery "blue" tokens so the whole page reads as one app. */
 const C = {
-  textPrimary: "#242424",
-  textTertiary: "#616161",
-  bg: "#F5F5F5",
+  textPrimary: "#1A1C1E",   // onSurface
+  textTertiary: "#5F6A72",  // onSurfaceVariant
+  bg: "#F5FAFD",            // surface tint
   card: "#FFFFFF",
-  separator: "#E1DFDD",
-  medBlue: "#0878B9",
-  medBlueBg: "#E8F4FB",
+  separator: "#DCE7EF",     // outlineVariant
+  medBlue: "#0878B9",       // primary
+  medBlueBg: "#E8F4FB",     // primaryContainer
   green: "#34C759",
   greenBg: "#EAF9EE",
-  purple: "#075985",
+  purple: "#075985",        // deep blue (on primary-container)
   purpleBg: "#EAF4FA",
-  red: "#FF3B30",
-  redBg: "#FFEFEE",
+  red: "#B3261E",           // M3 error
+  redBg: "#F9DEDC",         // errorContainer
 };
 
-const FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif";
+const FONT = "'Roboto', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif";
 
+/* M3 type scale (Android): normal-case section titles, 500-600 weights. */
 const TS = {
-  h1: { fontSize: 28, fontWeight: 800, letterSpacing: "-0.03em", lineHeight: 1.15, color: C.textPrimary, fontFamily: FONT },
-  h2: { fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em", lineHeight: 1.25, color: C.textPrimary, fontFamily: FONT },
-  h3: { fontSize: 17, fontWeight: 600, letterSpacing: "-0.015em", lineHeight: 1.3, color: C.textPrimary, fontFamily: FONT },
-  body: { fontSize: 16, fontWeight: 400, letterSpacing: "-0.005em", lineHeight: 1.75, color: C.textPrimary, fontFamily: FONT },
-  bodySm: { fontSize: 14, fontWeight: 400, letterSpacing: "-0.005em", lineHeight: 1.5, color: C.textTertiary, fontFamily: FONT },
-  label: { fontSize: 13, fontWeight: 500, letterSpacing: "-0.005em", lineHeight: 1.4, fontFamily: FONT },
-  caption: { fontSize: 11, fontWeight: 700, letterSpacing: "0.06em", lineHeight: 1.2, textTransform: "uppercase" as const, fontFamily: FONT },
-  input: { fontSize: 16, fontWeight: 400, letterSpacing: "-0.005em", lineHeight: 1.5, fontFamily: FONT, color: C.textPrimary },
+  h1: { fontSize: 28, fontWeight: 500, letterSpacing: 0, lineHeight: 1.2, color: C.textPrimary, fontFamily: FONT },
+  h2: { fontSize: 22, fontWeight: 500, letterSpacing: 0, lineHeight: 1.3, color: C.textPrimary, fontFamily: FONT },
+  h3: { fontSize: 16, fontWeight: 600, letterSpacing: 0, lineHeight: 1.4, color: C.textPrimary, fontFamily: FONT },
+  body: { fontSize: 16, fontWeight: 400, letterSpacing: 0, lineHeight: 1.75, color: C.textPrimary, fontFamily: FONT },
+  bodySm: { fontSize: 14, fontWeight: 400, letterSpacing: 0, lineHeight: 1.5, color: C.textTertiary, fontFamily: FONT },
+  label: { fontSize: 13, fontWeight: 500, letterSpacing: 0, lineHeight: 1.4, fontFamily: FONT },
+  caption: { fontSize: 16, fontWeight: 600, letterSpacing: 0, lineHeight: 1.5, fontFamily: FONT },
+  input: { fontSize: 16, fontWeight: 400, letterSpacing: 0, lineHeight: 1.5, fontFamily: FONT, color: C.textPrimary },
 };
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -191,23 +201,25 @@ async function cacheBusinessLogo(tenantId: string, url: string) {
 
 function SkeletonCourseCard() {
   const shimmerStyle: React.CSSProperties = {
-    background: "linear-gradient(90deg, #E5E5EA 25%, #F2F2F7 50%, #E5E5EA 75%)",
+    background: "linear-gradient(90deg, #EDE7F2 25%, #FAF7FD 50%, #EDE7F2 75%)",
     backgroundSize: "200% 100%",
     animation: "shimmer 1.5s infinite",
     borderRadius: "8px",
   };
 
   return (
-    <div className="ud-card" style={{ background: C.card, borderRadius: 12, overflow: "hidden", border: `1px solid ${C.separator}` }}>
-      <div className="ud-card-media" style={shimmerStyle} />
-      <div className="ud-card-body">
-        <div style={{ width: "70%", height: "18px", marginBottom: "10px", ...shimmerStyle }} />
-        <div style={{ width: "100%", height: "14px", ...shimmerStyle }} />
-        <div style={{ width: "85%", height: "14px", marginTop: "6px", ...shimmerStyle }} />
+    <div className="ud-course-card">
+      <div className="ud-course-media">
+        <div style={{ position: "absolute", inset: 0, ...shimmerStyle, borderRadius: "0" }} />
       </div>
-      <div className="ud-card-actions">
-        <div style={{ height: "72px", ...shimmerStyle }} />
-        <div style={{ height: "72px", ...shimmerStyle }} />
+      <div className="ud-course-body">
+        <div style={{ width: "62%", height: "18px", ...shimmerStyle }} />
+        <div style={{ width: "45%", height: "13px", marginTop: "10px", ...shimmerStyle }} />
+        <div style={{ width: "40%", height: "26px", marginTop: "16px", borderRadius: "999px", ...shimmerStyle }} />
+        <div style={{ display: "flex", gap: "8px", marginTop: "14px" }}>
+          <div style={{ flex: "1 1 0", height: "36px", borderRadius: "999px", ...shimmerStyle }} />
+          <div style={{ flex: "1 1 0", height: "36px", borderRadius: "999px", ...shimmerStyle }} />
+        </div>
       </div>
     </div>
   );
@@ -225,6 +237,11 @@ export default function UserDashboard() {
   const [business, setBusiness] = useState<BusinessData | null>(null);
   const [pendingForms, setPendingForms] = useState(0);
   const [schedules, setSchedules] = useState<ScheduleItem[]>([]);
+  const [query, setQuery] = useState("");
+  /* Rail views: the body shows ONE section at a time — "courses" (the
+     dashboard), "books" (Course Books & Materials), "cases" (Case Gallery).
+     The two shared sections open from the rail on click, never inline. */
+  const [view, setView] = useState<"courses" | "books" | "cases">("courses");
 
   const isTrainer = currentUser?.role === "trainer" || currentUser?.role === "admin";
 
@@ -647,30 +664,6 @@ export default function UserDashboard() {
     }
   }
 
-  const iosBtnStyle: React.CSSProperties = {
-    display: "flex",
-    flexDirection: "column",
-    alignItems: "center",
-    justifyContent: "center",
-    padding: "16px 4px",
-    borderRadius: "12px",
-    border: "none",
-    cursor: "pointer",
-    transition: "opacity 0.2s ease",
-    WebkitTapHighlightColor: "transparent",
-    gap: "6px",
-    minWidth: "0",
-    boxSizing: "border-box",
-  };
-
-  const courseCardStyle: React.CSSProperties = {
-    background: C.card,
-    borderRadius: 12,
-    overflow: "hidden",
-    border: `1px solid ${C.separator}`,
-    minWidth: 0,
-  };
-
   const enrolledIds = courses.map((c) => c.id);
   const upcoming = schedules
     .filter(
@@ -680,9 +673,60 @@ export default function UserDashboard() {
     )
     .sort((a, b) => new Date(a.scheduled_at).getTime() - new Date(b.scheduled_at).getTime());
 
+  /* Toolbar search: filters the course cards by name or description. */
+  const q = query.trim().toLowerCase();
+  const visibleCourses = q
+    ? courses.filter((c) => (c.name || "").toLowerCase().includes(q) || (c.description || "").toLowerCase().includes(q))
+    : courses;
+
   return (
     <div className="ud-teams-shell">
       <aside className="ud-teams-rail" aria-label="Main navigation">
+        <button
+          className={"ud-rail-item" + (view === "courses" ? " active" : "")}
+          onClick={() => setView("courses")}
+          title="My courses"
+          aria-label="My courses"
+          aria-current={view === "courses" ? "true" : undefined}
+        >
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+            <polyline points="9 22 9 12 15 12 15 22" />
+          </svg>
+          <span>Courses</span>
+        </button>
+        <button
+          className={"ud-rail-item" + (view === "books" ? " active" : "")}
+          onClick={() => setView("books")}
+          title="Course Books & Materials"
+          aria-label="Course Books and Materials"
+          aria-current={view === "books" ? "true" : undefined}
+        >
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+          </svg>
+          <span>Books</span>
+        </button>
+        <button
+          className={"ud-rail-item" + (view === "cases" ? " active" : "")}
+          onClick={() => setView("cases")}
+          title="Case Gallery"
+          aria-label="Case gallery"
+          aria-current={view === "cases" ? "true" : undefined}
+        >
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18" />
+            <line x1="7" y1="2" x2="7" y2="22" />
+            <line x1="17" y1="2" x2="17" y2="22" />
+            <line x1="2" y1="12" x2="22" y2="12" />
+            <line x1="2" y1="7" x2="7" y2="7" />
+            <line x1="2" y1="17" x2="7" y2="17" />
+            <line x1="17" y1="17" x2="22" y2="17" />
+            <line x1="17" y1="7" x2="22" y2="7" />
+          </svg>
+          <span>Cases</span>
+        </button>
         <button
           className="ud-rail-item"
           onClick={() => navigate("/forms")}
@@ -735,10 +779,10 @@ export default function UserDashboard() {
               <img
                 src={business.logo}
                 alt="Logo"
-                style={{ width: 34, height: 34, borderRadius: 6, objectFit: "contain", background: "#FFFFFF", flexShrink: 0 }}
+                style={{ width: 34, height: 34, borderRadius: 12, objectFit: "contain", background: "#FFFFFF", flexShrink: 0 }}
               />
             ) : (
-              <div style={{ width: 34, height: 34, borderRadius: 6, background: C.medBlue, color: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 15, fontWeight: 800, flexShrink: 0 }}>
+              <div style={{ width: 34, height: 34, borderRadius: 12, background: C.medBlue, color: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 15, fontWeight: 600, flexShrink: 0 }}>
                 {(business?.business_name || "M").charAt(0).toUpperCase()}
               </div>
             )}
@@ -757,7 +801,7 @@ export default function UserDashboard() {
             </div>
           </div>
 
-          <div title="User profile" style={{ display: "flex", alignItems: "center", gap: 8, background: C.purpleBg, padding: "4px 12px 4px 4px", borderRadius: 20, flexShrink: 0 }}>
+          <div title="User profile" style={{ display: "flex", alignItems: "center", gap: 8, background: C.purpleBg, padding: "4px 12px 4px 4px", borderRadius: 999, flexShrink: 0 }}>
             {profilePic && !profilePicError ? (
               <img
                 src={profilePic}
@@ -785,11 +829,12 @@ export default function UserDashboard() {
       </div>
 
       <div className="ud-body">
+        {view === "courses" && (<>
         {!loading && upcoming.length > 0 && (
-          <section style={{ marginBottom: 26 }}>
+          <section style={{ marginBottom: 18 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 12px" }}>
               <h2 style={{ ...TS.caption, margin: 0 }}>Upcoming Sessions</h2>
-              <span style={{ ...TS.caption, fontSize: 10, background: C.medBlueBg, color: C.medBlue, borderRadius: 999, padding: "3px 8px" }}>{upcoming.length}</span>
+              <span style={{ ...TS.caption, fontSize: 11, background: C.medBlueBg, color: C.medBlue, borderRadius: 999, padding: "3px 10px" }}>{upcoming.length}</span>
             </div>
             <div className="ud-sched-list">
               {upcoming.map((s) => {
@@ -798,7 +843,7 @@ export default function UserDashboard() {
                 return (
                   <div key={s.id} className="ud-sched-row">
                     <div className="ud-datesq">
-                      <span style={{ fontSize: 17, fontWeight: 800, color: C.medBlue, lineHeight: 1.1 }}>{p?.day ?? "--"}</span>
+                      <span style={{ fontSize: 17, fontWeight: 700, color: C.medBlue, lineHeight: 1.1 }}>{p?.day ?? "--"}</span>
                       <span style={{ fontSize: 9, fontWeight: 700, color: C.medBlue, opacity: 0.75, textTransform: "uppercase", letterSpacing: "0.08em" }}>{p?.mon ?? ""}</span>
                     </div>
                     <div style={{ flex: 1, minWidth: 0 }}>
@@ -817,15 +862,33 @@ export default function UserDashboard() {
           </section>
         )}
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "0 0 16px" }}>
-          <h2 style={{ ...TS.caption, margin: 0 }}>My Courses</h2>
+        <div className="ud-courses-bar">
+          <h2 className="ud-courses-title">My courses</h2>
           {!loading && courses.length > 0 && (
-            <span style={{ ...TS.caption, fontSize: 10, background: C.purpleBg, color: C.purple, borderRadius: 999, padding: "3px 8px" }}>{courses.length}</span>
+            <span className="ud-count-pill">{q ? `${visibleCourses.length} of ${courses.length}` : `${courses.length} assigned`}</span>
+          )}
+          {courses.length > 0 && (
+            <div className="ud-search">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <line x1="21" y1="21" x2="16.65" y2="16.65" />
+              </svg>
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search courses…"
+                aria-label="Search courses"
+              />
+            </div>
           )}
         </div>
+        {!loading && q && visibleCourses.length === 0 && (
+          <p style={{ ...TS.bodySm, margin: "0 0 14px" }}>No courses match &ldquo;{query.trim()}&rdquo;.</p>
+        )}
 
         {loading && (
-          <div className="ud-grid">
+          <div className="ud-course-grid">
             <SkeletonCourseCard />
             <SkeletonCourseCard />
             <SkeletonCourseCard />
@@ -837,42 +900,45 @@ export default function UserDashboard() {
             <div style={{ width: 72, height: 72, borderRadius: "50%", background: C.medBlueBg, margin: "0 auto 20px", display: "flex", alignItems: "center", justifyContent: "center" }}>
               <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke={C.medBlue} strokeWidth="1.5"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" /><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z" /></svg>
             </div>
-            <h3 style={{ ...TS.h3, fontSize: 20, fontWeight: 700, margin: "0 0 8px" }}>No Courses Assigned</h3>
+            <h3 style={{ ...TS.h3, fontSize: 20, fontWeight: 600, margin: "0 0 8px" }}>No Courses Assigned</h3>
             <p style={{ ...TS.bodySm, margin: "0 0 32px" }}>Your administrator has not assigned any courses to you yet.</p>
-            <button onClick={() => window.location.reload()} style={{ ...TS.input, padding: "14px 36px", background: C.medBlue, color: "#fff", border: "none", borderRadius: 12, fontWeight: 700, fontSize: 16, cursor: "pointer" }}>Check Again</button>
+            <button onClick={() => window.location.reload()} style={{ ...TS.input, height: 44, padding: "0 28px", background: C.medBlue, color: "#fff", border: "none", borderRadius: 999, fontWeight: 600, fontSize: 15, cursor: "pointer" }}>Check Again</button>
           </div>
         )}
 
         {!loading && courses.length > 0 && (
-          <div className="ud-grid">
-            {courses.map((course) => {
+          <div className="ud-course-grid">
+            {visibleCourses.map((course) => {
               const isLive = (liveCourseIds || []).includes(course.id);
               const isAttendingThis = activeAttendanceCourseId === course.id;
               const nextSession = upcoming.find((s) => s.course_id === course.id);
               const nextParts = nextSession ? fmtParts(nextSession.scheduled_at) : null;
 
-              let btnBackground = C.bg;
-              let btnColor = C.textTertiary;
-              let btnIcon = null;
-              let btnText = "Join Class";
+              /* Resting state matches the reference image: lavender pill,
+                 "Live class". Live / attending / trainer states keep their
+                 functional colors and labels. */
+              let btnBackground = "#EADDFF";
+              let btnColor = "#4B3585";
+              let btnIcon = (<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>);
+              let btnText = "Live class";
 
               if (isTrainer) {
                 if (isLive) {
                   btnBackground = C.redBg;
                   btnColor = C.red;
-                  btnIcon = (<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>);
+                  btnIcon = (<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>);
                   btnText = "End Class";
                 } else {
                   btnBackground = C.green;
                   btnColor = "#FFFFFF";
-                  btnIcon = (<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3" /></svg>);
+                  btnIcon = (<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3" /></svg>);
                   btnText = "Start Class";
                 }
               } else {
                 if (isAttendingThis) {
                   btnBackground = C.redBg;
                   btnColor = C.red;
-                  btnIcon = (<svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>);
+                  btnIcon = (<svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>);
                   btnText = "Leave Class";
                 } else if (isLive) {
                   btnBackground = C.green;
@@ -884,149 +950,217 @@ export default function UserDashboard() {
                     </span>
                   );
                   btnText = "Join Live";
-                } else {
-                  btnIcon = (<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M23 7l-7 5 7 5V7z" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>);
                 }
               }
 
               return (
-                <div key={course.id} className="ud-card" style={courseCardStyle}>
-                  {course.logo ? (
-                    <div className="ud-card-media">
-                      <img src={course.logo} alt={course.name} style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-                      <div style={{ position: "absolute", bottom: 0, left: 0, width: "100%", height: "50%", background: "linear-gradient(to top, rgba(0,0,0,0.5), transparent)" }} />
-                    </div>
-                  ) : (
-                    <div className="ud-card-media" style={{ display: "flex", alignItems: "center", justifyContent: "center", background: C.medBlueBg }}>
-                      <span style={{ fontSize: 42, fontWeight: 800, color: C.medBlue }}>{(course.name || "C").charAt(0).toUpperCase()}</span>
-                    </div>
-                  )}
+                <div key={course.id} className="ud-course-card">
+                  <div className="ud-course-media">
+                    {course.logo ? (
+                      <img src={course.logo} alt={course.name} />
+                    ) : (
+                      <div className="ud-course-ph">
+                        <span>{(course.name || "C").charAt(0).toUpperCase()}</span>
+                      </div>
+                    )}
+                  </div>
 
-                  <div className="ud-card-body">
-                    <h3 style={{ ...TS.h3, margin: "0 0 6px 0" }}>{course.name}</h3>
-                    <p style={{ ...TS.bodySm, margin: 0, flex: 1, display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical", overflow: "hidden" }}>
-                      {course.description || "No description provided."}
-                    </p>
+                  <div className="ud-course-body">
+                    <h3 className="ud-course-title">{course.name}</h3>
+                    <p className="ud-course-sub">{course.description || "No description provided."}</p>
                     {nextSession && (
-                      <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 6, background: C.medBlueBg, color: C.medBlue, borderRadius: 8, padding: "6px 10px", fontSize: 12, fontWeight: 600, overflow: "hidden" }}>
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ flexShrink: 0 }}>
+                      <div className="ud-course-pill">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                           <rect x="3" y="4" width="18" height="18" rx="2" />
                           <line x1="16" y1="2" x2="16" y2="6" />
                           <line x1="8" y1="2" x2="8" y2="6" />
                           <line x1="3" y1="10" x2="21" y2="10" />
                         </svg>
-                        <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                          {`Next: ${nextSession.title || "Session"}${nextParts ? ` · ${nextParts.day} ${nextParts.mon}, ${nextParts.time}` : ""}`}
-                        </span>
+                        <span>{`Next: ${nextSession.title || "Session"}${nextParts ? ` · ${nextParts.day} ${nextParts.mon}, ${nextParts.time}` : ""}`}</span>
                       </div>
                     )}
-                  </div>
 
-                  <div className="ud-card-actions">
-                    <button
-                      onClick={() => navigate(`/user/assignments/${course.id}`)}
-                      style={{ ...iosBtnStyle, background: C.purpleBg, color: C.purple }}
-                      onMouseEnter={(e) => { e.currentTarget.style.opacity = "0.8"; }}
-                      onMouseLeave={(e) => { e.currentTarget.style.opacity = "1"; }}
-                    >
-                      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                        <polyline points="14 2 14 8 20 8" />
-                        <line x1="16" y1="13" x2="8" y2="13" />
-                        <line x1="16" y1="17" x2="8" y2="17" />
-                        <polyline points="10 9 9 9 8 9" />
-                      </svg>
-                      <span style={{ ...TS.label, fontSize: 11, fontWeight: 600 }}>Assignments</span>
-                    </button>
-
-                    <button
-                      onClick={() => handleClassAction(course.id, isLive)}
-                      style={{
-                        ...iosBtnStyle,
-                        background: btnBackground,
-                        color: btnColor,
-                        boxShadow: (isTrainer ? isLive : (!isAttendingThis && isLive))
-                          ? "0 4px 12px rgba(52, 199, 89, 0.3)"
-                          : (!isTrainer && isAttendingThis) ? "0 4px 12px rgba(255, 59, 48, 0.25)" : "none",
-                      }}
-                      onMouseEnter={(e) => { e.currentTarget.style.opacity = "0.8"; }}
-                      onMouseLeave={(e) => { e.currentTarget.style.opacity = "1"; }}
-                    >
-                      {btnIcon}
-                      <span style={{ ...TS.label, fontSize: 11, fontWeight: 600 }}>{btnText}</span>
-                    </button>
+                    <div className="ud-course-actions">
+                      <button
+                        className="ud-course-btn"
+                        onClick={() => handleClassAction(course.id, isLive)}
+                        style={{
+                          background: btnBackground,
+                          color: btnColor,
+                          boxShadow: (isTrainer ? isLive : (!isAttendingThis && isLive))
+                            ? "0 4px 12px rgba(52, 199, 89, 0.3)"
+                            : (!isTrainer && isAttendingThis) ? "0 4px 12px rgba(255, 59, 48, 0.25)" : "none",
+                        }}
+                      >
+                        {btnIcon}
+                        <span>{btnText}</span>
+                      </button>
+                      <button
+                        className="ud-course-btn"
+                        onClick={() => navigate(`/user/assignments/${course.id}`)}
+                      >
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                          <polyline points="14 2 14 8 20 8" />
+                          <line x1="16" y1="13" x2="8" y2="13" />
+                          <line x1="16" y1="17" x2="8" y2="17" />
+                        </svg>
+                        <span>Assignment</span>
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
             })}
           </div>
         )}
+        </>)}
+
+        {/* Course Books & Materials — opened from the rail ("Books"), not
+            rendered inline: the section mounts on click, paints its cache
+            and background-syncs from the cloud. showRefresh={false} hides
+            the manual refresh icon (pages like TrainerDashboard keep it). */}
+        {view === "books" && (
+          <div className="ud-section">
+            <div className="ud-section-backbar">
+              <button className="ud-backbtn" onClick={() => setView("courses")} aria-label="Back to courses">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="15 18 9 12 15 6" />
+                </svg>
+                Back to courses
+              </button>
+            </div>
+            <CourseBooks
+              tenantId={currentUser?.tenantId}
+              username={currentUser?.username}
+              role={currentUser?.role}
+              courses={courses.map((c) => ({ id: c.id, name: c.name }))}
+              theme="blue"
+              showRefresh={false}
+            />
+          </div>
+        )}
+
+        {/* Case Gallery — opened from the rail ("Cases"). */}
+        {view === "cases" && (
+          <div className="ud-section">
+            <div className="ud-section-backbar">
+              <button className="ud-backbtn" onClick={() => setView("courses")} aria-label="Back to courses">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <polyline points="15 18 9 12 15 6" />
+                </svg>
+                Back to courses
+              </button>
+            </div>
+            <CaseGallery
+              mode="trainee"
+              tenantId={currentUser?.tenantId}
+              userId={currentUser?.id}
+              username={currentUser?.username}
+              courses={courses.map((c) => ({ id: c.id, name: c.name }))}
+              theme="blue"
+              showRefresh={false}
+            />
+          </div>
+        )}
       </div>
 
       <style>{`
         .ud-teams-shell { min-height: 100vh; display: flex; background: #F3F8FC; }
-        .ud-teams-rail { position: fixed; inset: 0 auto 0 0; z-index: 30; width: 76px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 18px 7px; background: #F5F5F5; color: #242424; border-right: 1px solid #E1DFDD; }
+        .ud-teams-rail { position: fixed; inset: 0 auto 0 0; z-index: 30; width: 76px; display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 18px 7px; background: #EDF3F8; color: #1A1C1E; border-right: 1px solid #DCE7EF; overflow-y: auto; }
         .ud-rail-brand { width: 44px; height: 44px; margin: 0 0 18px; display: grid; place-items: center; border-radius: 13px; background: #0878B9; color: #fff; font-size: 21px; font-weight: 800; box-shadow: 0 4px 12px rgba(0,0,0,.12); }
-        .ud-rail-item { position: relative; width: 62px; min-height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 0; border-radius: 9px; background: transparent; color: #616161; cursor: pointer; font: 600 10px/1.2 'Segoe UI', sans-serif; transition: background .18s ease, color .18s ease; }
-        .ud-rail-item:hover, .ud-rail-item.active { background: #E8F4FB; color: #0878B9; }
-        .ud-rail-item.active::before { content: ''; position: absolute; left: -7px; top: 11px; bottom: 11px; width: 3px; border-radius: 0 3px 3px 0; background: #0878B9; }
+        .ud-rail-item { position: relative; width: 62px; min-height: 56px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 0; border-radius: 16px; background: transparent; color: #5F6A72; cursor: pointer; font: 600 11px/1.2 'Roboto', 'Segoe UI', sans-serif; transition: background .18s ease, color .18s ease; }
+        .ud-rail-item:hover, .ud-rail-item.active { background: #DCEAF2; color: #075985; }
         .ud-rail-icon { font-size: 21px; line-height: 1; }
-        .ud-rail-badge { position: absolute; top: 3px; right: 7px; min-width: 16px; height: 16px; padding: 0 4px; display: grid; place-items: center; border-radius: 10px; background: #D92D45; color: #fff; font-size: 9px; font-style: normal; }
+        .ud-rail-badge { position: absolute; top: 3px; right: 7px; min-width: 16px; height: 16px; padding: 0 4px; display: grid; place-items: center; border-radius: 10px; background: #B3261E; color: #fff; font-size: 10px; font-style: normal; }
         .ud-rail-spacer { flex: 1; }
         .ud-rail-item:not(.ud-rail-logout) { min-height: 62px; width: 62px; }
         .ud-rail-item:not(.ud-rail-logout) svg { display: block; }
-        .ud-rail-logout { min-height: 46px; height: 46px; width: 46px; margin-bottom: 8px; border: 1px solid #E1DFDD; border-radius: 12px; color: #616161; background: #FFFFFF; }
-        .ud-rail-logout:hover { background: #E8F4FB; color: #0878B9; }
+        .ud-rail-logout { min-height: 46px; height: 46px; width: 46px; margin-bottom: 8px; border: none; border-radius: 999px; color: #5F6A72; background: transparent; }
+        .ud-rail-logout:hover { background: #DCEAF2; color: #0878B9; }
         .ud-root { margin-left: 76px; width: calc(100% - 76px); min-width: 0; }
         .ud-bar { background: #fff !important; box-shadow: 0 1px 4px rgba(15, 55, 80, .04); }
-        .ud-card, .ud-sched-row { border-radius: 12px !important; box-shadow: 0 2px 8px rgba(15, 55, 80, .06); }
+        .ud-sched-row { border-radius: 12px !important; box-shadow: 0 2px 8px rgba(15, 55, 80, .06); }
         .ud-root, .ud-root *, .ud-root *::before, .ud-root *::after { box-sizing: border-box; }
-        .ud-bar { position: sticky; top: 0; z-index: 10; width: 100%; background: ${C.card}; border-bottom: 1px solid #DCEAF2; padding: 14px clamp(18px, 3vw, 36px); }
-        .ud-bar-inner { display: flex; align-items: center; gap: 14px; width: 100%; max-width: 1600px; margin: 0 auto; }
-        .ud-body { flex: 1; width: 100%; max-width: 1600px; margin: 0 auto; padding: clamp(24px, 3vw, 38px) clamp(18px, 3vw, 40px) 52px; }
-        .ud-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 20px; width: 100%; align-items: stretch; }
-        .ud-card-media { position: relative; width: 100%; height: clamp(160px, 18vw, 210px); overflow: hidden; }
-        .ud-card-actions { padding: 14px 16px 16px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-        .ud-card { display: flex; flex-direction: column; min-width: 0; height: 100%; background: #fff; transition: box-shadow .18s ease, transform .18s ease; }
-        .ud-card:hover { transform: translateY(-2px); box-shadow: 0 8px 20px rgba(15, 55, 80, .12); }
-        .ud-card-body { padding: 20px 22px; border-bottom: 1px solid ${C.separator}; flex: 1; display: flex; flex-direction: column; min-width: 0; }
+        .ud-bar { position: sticky; top: 0; z-index: 10; width: 100%; background: ${C.card}; border-bottom: 1px solid #DCEAF2; padding: 8px clamp(12px, 2.5vw, 20px); }
+        .ud-bar-inner { display: flex; align-items: center; gap: 14px; width: 100%; max-width: 1640px; margin: 0 auto; }
+        .ud-body { flex: 1; width: 100%; max-width: 1640px; margin: 0 auto; padding: clamp(16px, 3vw, 28px) clamp(14px, 3vw, 28px) 56px; }
+        /* Course toolbar + cards — trainer page-spacing system (same values
+           as TrainerDashboard): heading row with count pill + inline search,
+           compact vertical cards that turn horizontal at ≥1150px, 36px tonal
+           pill buttons that share the row. Palette stays trainee lavender:
+           #EADDFF (buttons / count pill), #E7E0EC (search / border), #F3EBF8
+           (info pill), #4B3585 / #5B3E96 (purple text). */
+        .ud-courses-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 2px 2px 18px; }
+        .ud-courses-title { margin: 0; font: 500 clamp(20px, 2.3vw, 24px)/1.2 ${FONT}; color: #1F1F2E; }
+        .ud-count-pill { background: #EADDFF; color: #5B3E96; border: none; border-radius: 8px; padding: 4px 12px; font: 600 12.5px/1.2 ${FONT}; white-space: nowrap; }
+        .ud-search { display: flex; align-items: center; gap: 8px; width: min(320px, 100%); min-width: 0; background: #E7E0EC; border-radius: 999px; padding: 9px 16px; color: #8A8A99; }
+        .ud-search input { border: none; outline: none; background: transparent; width: 100%; min-width: 0; font: 400 15px/1.2 ${FONT}; color: #1F1F2E; }
+        .ud-search input::placeholder { color: #8A8A99; }
+        .ud-search:focus-within { outline: 2px solid #EADDFF; outline-offset: 1px; }
+        .ud-course-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: clamp(14px, 1.8vw, 20px); width: 100%; align-items: stretch; }
+        .ud-course-card { display: flex; flex-direction: column; min-width: 0; background: #fff; border: 1px solid #E7E0EC; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 2px rgba(31, 31, 46, .05); transition: box-shadow .18s ease, transform .18s ease; }
+        .ud-course-card:hover { transform: translateY(-1px); box-shadow: 0 2px 6px rgba(31, 31, 46, .1), 0 1px 2px rgba(31, 31, 46, .05); }
+        .ud-course-media { position: relative; width: 100%; height: clamp(140px, 20vw, 180px); flex-shrink: 0; overflow: hidden; background: #EADDFF; }
+        .ud-course-media img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
+        .ud-course-ph { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+        .ud-course-ph span { font-size: 44px; font-weight: 700; color: #4B3585; }
+        .ud-course-body { flex: 1 1 0; min-width: 0; padding: 14px 16px 12px; display: flex; flex-direction: column; }
+        .ud-course-title { margin: 0 0 5px; font: 600 16px/1.3 ${FONT}; color: #1F1F2E; overflow-wrap: break-word; }
+        .ud-course-sub { margin: 0; font: 400 13px/1.55 ${FONT}; color: #6E6E7E; overflow-wrap: break-word; }
+        .ud-course-pill { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; max-width: 100%; margin-top: 12px; background: #F3EBF8; color: #3A3A4A; border-radius: 999px; padding: 5px 12px; font: 500 12px/1.2 ${FONT}; }
+        .ud-course-pill span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .ud-course-pill svg { flex-shrink: 0; }
+        .ud-course-actions { display: flex; gap: 8px; margin-top: 14px; }
+        .ud-course-btn { flex: 1 1 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-width: 0; height: 36px; padding: 0 12px; box-sizing: border-box; border: none; border-radius: 999px; background: #EADDFF; color: #4B3585; font: 600 12.5px/1.2 ${FONT}; cursor: pointer; white-space: nowrap; transition: opacity .2s ease, box-shadow .15s ease; -webkit-tap-highlight-color: transparent; }
+        .ud-course-btn:hover { opacity: .85; }
+        .ud-course-btn svg, .ud-course-btn > span { flex-shrink: 0; }
+        .ud-rail-item:focus-visible, .ud-course-btn:focus-visible, .ud-backbtn:focus-visible { outline: 2px solid ${C.medBlue}; outline-offset: 2px; }
         .ud-sched-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr)); gap: 12px; }
         .ud-sched-row { display: flex; align-items: center; gap: 14px; min-width: 0; background: ${C.card}; border: 1px solid #DCEAF2; border-radius: 12px; padding: 14px 16px; }
         .ud-datesq { width: 48px; height: 48px; flex-shrink: 0; border-radius: 12px; background: ${C.medBlueBg}; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; }
         @media (max-width: 980px) {
-          .ud-grid { gap: 16px; }
-          .ud-card-body { padding: 18px; }
+          .ud-course-grid { gap: 14px; }
         }
         @media (max-width: 720px) {
           .ud-username { display: none; }
           .ud-teams-rail { width: 60px; padding-left: 4px; padding-right: 4px; }
           .ud-rail-item { width: 52px; }
           .ud-root { margin-left: 60px; width: calc(100% - 60px); }
-          .ud-body { padding: 20px 14px 36px; }
+          .ud-body { padding: 16px 14px 24px; }
+          .ud-search { flex: 1 1 100%; }
+        }
+        /* Short landscape (phone rotated): the sticky bar would eat ~30% of
+           a short viewport — let it scroll away and tighten page padding. */
+        @media (max-width: 720px) and (max-height: 520px) {
+          .ud-bar { position: static; }
+          .ud-body { padding: 12px 14px 20px; }
         }
         @media (max-width: 520px) {
           .ud-phone { display: none; }
           .ud-datesq { width: 40px; height: 40px; border-radius: 10px; }
           .ud-sched-row { padding: 10px 12px; gap: 10px; }
-          .ud-card-media { height: 150px; }
+          .ud-course-ph span { font-size: 34px; }
         }
-        /* Wide screens — horizontal cards (same pattern as TrainerDashboard):
-           media band left, centered body, fixed action rail right. The 660px
-           track guarantees media(190-250) + body(≥240) + actions(176) never
-           starve each other; rows get 1-2 cards depending on width. */
+        /* Wide layout (trainer parity) — two balanced bands: media band on
+           the left (~1/4, guaranteed minimum), body ≥260px so both pill
+           buttons stay on one row. The 560px grid track matches the
+           TrainerDashboard courses page. */
         @media (min-width: 1150px) {
-          .ud-grid { grid-template-columns: repeat(auto-fill, minmax(min(660px, 100%), 1fr)); gap: 22px; }
-          .ud-card { flex-direction: row; align-items: stretch; }
-          .ud-card-media { width: clamp(190px, 16vw, 250px); height: auto; min-height: 210px; flex-shrink: 0; }
-          .ud-card-body { flex: 1 1 0; min-width: 240px; justify-content: center; border-bottom: none; border-right: 1px solid ${C.separator}; }
-          .ud-card-body h3 { font-size: 19px !important; }
-          .ud-card-body p { -webkit-line-clamp: 3 !important; }
-          .ud-card-actions { display: flex; flex-direction: column; justify-content: center; gap: 9px; width: 176px; flex-shrink: 0; padding: 14px 16px; }
-          .ud-card-actions button { flex-direction: row !important; justify-content: flex-start !important; gap: 9px; padding: 11px 13px !important; }
-          .ud-card-actions button > * { flex-shrink: 0; }
-          .ud-card-actions button span { font-size: 12.5px !important; white-space: nowrap; }
+          .ud-course-grid { grid-template-columns: repeat(auto-fill, minmax(min(560px, 100%), 1fr)); }
+          .ud-course-card { flex-direction: row; align-items: stretch; }
+          .ud-course-media { width: clamp(200px, 18vw, 250px); height: auto; min-height: 216px; }
+          .ud-course-body { flex: 1 1 0; min-width: 260px; justify-content: center; padding: 20px 24px; }
+          .ud-course-title { font-size: 17px; }
           .ud-sched-list { gap: 14px; }
         }
+        /* Section page (Course Books / Case Gallery opened from the rail) —
+           trainer parity: a slim back bar returns to the courses grid. */
+        .ud-section { display: flex; flex-direction: column; min-width: 0; }
+        .ud-section-backbar { display: flex; align-items: center; gap: 8px; padding: 2px 2px 16px; }
+        .ud-backbtn { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px 0 10px; border: none; border-radius: 999px; background: transparent; color: #5F6A72; font: 600 13px/1.2 ${FONT}; cursor: pointer; transition: background .12s ease, color .12s ease; }
+        .ud-backbtn:hover { background: #DCEAF2; color: #075985; }
+        .ud-backbtn svg { flex-shrink: 0; }
         @keyframes pulse {
           0% { transform: scale(1); opacity: 0.4; }
           70% { transform: scale(2.5); opacity: 0; }
@@ -1041,3 +1175,4 @@ export default function UserDashboard() {
     </div>
   );
 }
+

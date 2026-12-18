@@ -28,12 +28,15 @@ const TOKEN_KEY_CANDIDATES = [
   "medstat_token", "medstat_auth", "medstat:token", "auth",
 ];
 
-/** Any non-empty, whitespace-free string that could be a token. */
-function plausibleToken(value: unknown): value is string {
-  if (typeof value !== "string") return false;
-  const trimmed = value.trim();
-  return trimmed.length >= 16 && trimmed.length <= 2000 && !/\s/.test(trimmed);
-}
+/* The offline fallback session token stored by userDB when the Express
+ * backend is unreachable at sign-in (slow network / Render free-tier cold
+ * start). sync.ts already refuses to send this placeholder to the server
+ * (its OFFLINE_LOGIN_TOKEN guards), so the sync engine stays quiet offline —
+ * but walletApi used to ship "Bearer offline-mode-pending-sync" anyway, and
+ * the server answered 401 "Invalid or expired token." That was the wallet
+ * 401 right after login: every other backend-calling module has this guard;
+ * walletApi was the only one missing it. */
+const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
 
 /** Three dot-separated base64 segments — the classic JWT shape. */
 function looksLikeJwt(value: unknown): value is string {
@@ -62,6 +65,20 @@ function decodeJwtPayload(token: string): Record<string, unknown> | null {
   }
 }
 
+/**
+ * JWT-shaped AND unexpired. Anything else — the offline placeholder, an
+ * opaque marker an older build left in authToken, or an expired JWT —
+ * cannot pass the server's Bearer check, so callers skip or throw
+ * locally instead of firing a guaranteed-401 request.
+ */
+function isLiveJwt(value: unknown): value is string {
+  if (!looksLikeJwt(value)) return false;
+  const payload = decodeJwtPayload(value);
+  if (!payload) return false;
+  const exp = payload.exp;
+  return typeof exp === "number" && exp * 1000 > Date.now();
+}
+
 function listKeys(storage: Storage): string[] {
   const keys: string[] = [];
   for (let i = 0; i < storage.length; i += 1) {
@@ -86,7 +103,7 @@ function jwtFromObjectDeep(obj: unknown, depth = 0): string | null {
   for (const [, v] of named) {
     if (typeof v === "string") {
       const stripped = stripBearer(v);
-      if (plausibleToken(stripped)) return stripped;
+      if (looksLikeJwt(stripped)) return stripped;
     }
   }
   for (const [, v] of entries) {
@@ -138,7 +155,7 @@ function tokenFromDirectKeys(): string | null {
         const value = storage.getItem(key);
         if (!value) continue;
         const stripped = stripBearer(value);
-        if (plausibleToken(stripped)) return stripped;
+        if (looksLikeJwt(stripped)) return stripped;
       } catch {
         /* storage unavailable */
       }
@@ -174,7 +191,7 @@ function tokenFromCookies(): string | null {
       if (!/token|jwt|auth|session/i.test(name)) continue;
       if (/refresh|csrf/i.test(name)) continue;
       const stripped = stripBearer(value);
-      if (plausibleToken(stripped)) return stripped;
+      if (looksLikeJwt(stripped)) return stripped;
     }
   } catch {
     /* ignore */
@@ -338,9 +355,28 @@ async function walletFetch<T>(
   options: { method?: string; body?: unknown } = {},
 ): Promise<T> {
   const token = authTokenProvider();
+
+  // Short-circuit doomed requests instead of firing them. The Express
+  // middleware requires a live Bearer JWT; an offline fallback session
+  // holds the placeholder token, and an older build may have left a
+  // non-JWT marker (or an expired JWT) in authToken. The server rejects
+  // all of them ("Invalid or expired token.") — this way the caller sees
+  // the same error without the guaranteed-401 round trip and the console
+  // noise it makes (mirrors sync.ts's guards).
+  if (!isLiveJwt(token)) {
+    throw new Error(
+      token === OFFLINE_LOGIN_TOKEN
+        ? "Prepaid wallet unavailable — you are signed in with cached (offline) credentials, so there is no live billing session. Reconnect and sign in again to load the wallet."
+        : token
+          ? "Your saved sign-in token is not a usable (or no longer valid) session JWT — sign out and sign in again to load the wallet. (Run debugWalletAuth() in the browser console for details.)"
+          : "You are not signed in on this device — no auth token was found. " +
+            "Please sign in, then retry. (Run debugWalletAuth() in the browser console for details.)",
+    );
+  }
+
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    Authorization: `Bearer ${token}`,
   };
   const init: RequestInit = {
     method: options.method || "GET",
@@ -377,10 +413,7 @@ async function walletFetch<T>(
     if (!res.ok) {
       if (res.status === 401) {
         throw new Error(
-          token
-            ? "Your session has expired or is no longer valid (401). Please sign out and sign in again, then retry."
-            : "You are not signed in on this device (401) — no auth token was found. " +
-              "Please sign in, then retry. (Run debugWalletAuth() in the browser console for details.)",
+          "Your session has expired or is no longer valid (401). Please sign out and sign in again, then retry.",
         );
       }
       throw new Error(
@@ -495,6 +528,13 @@ export function debugWalletAuth(): void {
     "[walletApi] token found:",
     token ? `yes (${token.length} chars)` : "NO — nothing that looks like a token",
   );
+  if (token === OFFLINE_LOGIN_TOKEN) {
+    console.log(
+      "[walletApi] token is the OFFLINE LOGIN PLACEHOLDER — you are signed in with cached " +
+        "credentials (backend was unreachable at sign-in). Wallet calls are skipped until you " +
+        "sign in with a live connection.",
+    );
+  }
 
   if (token) {
     const payload = decodeJwtPayload(token);
@@ -567,6 +607,11 @@ export function subscribeWalletChanges(
   let inFlight = false;
   const id = window.setInterval(() => {
     if (document.visibilityState !== "visible") return;
+    // Don't poll while there is no live billing session — every refresh
+    // would throw (offline sign-in / signed out) and the dashboard's catch
+    // would log it every 15 s.
+    const token = authTokenProvider();
+    if (!isLiveJwt(token)) return;
     if (inFlight) return; // a refresh is still running — don't overlap
     inFlight = true;
     try {
@@ -608,4 +653,3 @@ export async function recordUsage(
     body: { serviceCode, quantity, description, reference },
   });
 }
-

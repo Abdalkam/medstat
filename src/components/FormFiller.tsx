@@ -5,7 +5,10 @@
 //   - Offline submissions queued on-device and auto-synced when back online
 //   - Per-form audience (visible_to): only shared roles see the form
 // UI: full-width on BOTH FormsHome and FormFiller (no maxWidth caps),
-// offline-first profile pic in the app bar, role-aware 🏠 dashboard button.
+// offline-first profile pic in the app bar, always-visible back button
+// (no home button — on FormsHome, Back returns to the role-aware dashboard).
+// Visual pass: gradient brand tiles, hero wash + completion progress,
+// skeleton loading, numbered fields, focus rings, staggered card fade-in.
 import { useEffect, useState } from "react";
 import { useParams, useNavigate } from "react-router-dom";
 import { supabase } from "../auth/supabase";
@@ -32,8 +35,15 @@ const S = {
   shadowXs: "0 1px 2px rgba(16,24,40,0.05)",
   shadowSm: "0 1px 3px rgba(16,24,40,0.08), 0 1px 2px rgba(16,24,40,0.04)",
   shadowMd: "0 4px 10px rgba(16,24,40,0.07), 0 2px 4px rgba(16,24,40,0.04)",
+  shadowLg: "0 14px 32px rgba(16,24,40,0.13), 0 4px 10px rgba(16,24,40,0.05)",
   ringBlue: "0 0 0 3px rgba(10,132,255,0.18)",
   ease: "cubic-bezier(0.4, 0, 0.2, 1)",
+};
+// Shared gradients — brand tiles, hero washes, progress fill
+const GRAD = {
+  brand: `linear-gradient(135deg, ${C.medBlue}, ${C.purple})`,
+  hero: `linear-gradient(135deg, ${C.medBlueSoft} 0%, ${C.card} 52%, ${C.purpleBg} 100%)`,
+  progress: `linear-gradient(90deg, ${C.medBlue}, ${C.green})`,
 };
 // Fluid page gutter — used for padding and for section-band bleed
 const GUTTER = "clamp(20px, 4vw, 56px)";
@@ -225,7 +235,7 @@ function dashboardPathFor(role?: string): string {
   return "/user";
 }
 
-// ---------- Shared app bar: business identity + profile pic + dashboard ----------
+// ---------- Shared app bar: business identity + profile pic + back ----------
 function AppBar({ onBack }: { onBack?: () => void }) {
   const navigate = useNavigate();
   const currentUser = JSON.parse(localStorage.getItem("currentUser") || "{}");
@@ -302,13 +312,23 @@ function AppBar({ onBack }: { onBack?: () => void }) {
 
   const iconBtn: React.CSSProperties = { width: 38, height: 38, borderRadius: 10, border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0, transition: "transform 0.12s" };
 
+  // Back is ALWAYS visible: use the provided handler (FormFiller → /forms),
+  // otherwise return to the role-aware dashboard (replaces the old home button).
+  function handleBack() {
+    if (onBack) { onBack(); return; }
+    navigate(dashboardPathFor(currentUser?.role));
+  }
+
   return (
-    <div style={{ borderBottom: `1px solid ${C.separator}`, padding: "10px 24px", position: "sticky", top: 0, zIndex: 20, background: "rgba(255,255,255,0.85)", backdropFilter: "blur(14px)", WebkitBackdropFilter: "blur(14px)", display: "flex", alignItems: "center", gap: 12, width: "100%", boxSizing: "border-box" }}>
-      {onBack && (
-        <button onClick={onBack} title="Back to Forms" style={{ ...iconBtn, background: C.card, border: `1px solid ${C.separator}`, color: C.medBlue }}>
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6" /></svg>
-        </button>
-      )}
+    <div style={{ borderBottom: `1px solid ${C.separator}`, boxShadow: S.shadowXs, padding: "11px clamp(16px, 3vw, 24px)", position: "sticky", top: 0, zIndex: 20, background: "rgba(255,255,255,0.88)", backdropFilter: "blur(16px)", WebkitBackdropFilter: "blur(16px)", display: "flex", alignItems: "center", gap: 12, width: "100%", boxSizing: "border-box" }}>
+      <button onClick={handleBack} title="Back" style={{ ...iconBtn, background: C.card, border: `1px solid ${C.separator}`, color: C.medBlue }}>
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6" /></svg>
+      </button>
+
+      {/* Gradient brand tile — forms identity mark */}
+      <div style={{ width: 38, height: 38, borderRadius: 11, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: GRAD.brand, color: "#fff", boxShadow: "0 2px 8px rgba(10,132,255,0.32)" }}>
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
+      </div>
       <div style={{ display: "flex", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div style={{ ...TS.h3, fontSize: 15, fontWeight: 700, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{business?.business_name || "Business"}</div>
@@ -322,7 +342,7 @@ function AppBar({ onBack }: { onBack?: () => void }) {
       </div>
 
       {/* Profile chip with picture (online + offline) */}
-      <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.purpleBg, padding: "4px 12px 4px 4px", borderRadius: 20, flexShrink: 0 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 8, background: C.purpleBg, border: "1px solid rgba(155,81,224,0.16)", padding: "4px 12px 4px 4px", borderRadius: 20, flexShrink: 0 }}>
         {profilePic && !profilePicError ? (
           <img
             src={profilePic}
@@ -345,16 +365,8 @@ function AppBar({ onBack }: { onBack?: () => void }) {
             {currentUser?.username?.charAt(0).toUpperCase()}
           </div>
         )}
-        <span style={{ fontSize: 13, fontWeight: 600, color: C.purple, whiteSpace: "nowrap" }}>{currentUser?.username || "User"}</span>
+        <span style={{ fontSize: 13, fontWeight: 600, color: C.purple, whiteSpace: "nowrap", maxWidth: 96, overflow: "hidden", textOverflow: "ellipsis" }}>{currentUser?.username || "User"}</span>
       </div>
-
-      {/* Role-aware dashboard button */}
-      <button onClick={() => navigate(dashboardPathFor(currentUser?.role))} title="Back to dashboard" style={{ ...iconBtn, background: C.medBlueBg, color: C.medBlue }}>
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-          <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-          <polyline points="9 22 9 12 15 12 15 22" />
-        </svg>
-      </button>
 
       <button onClick={handleLogout} title="Logout" style={{ ...iconBtn, background: C.redBg, color: C.red }}>
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" /></svg>
@@ -439,9 +451,14 @@ export function FormsHome() {
   const filledCount = forms.filter((f) => mySubs[f.id]).length;
 
   return (
-    <div style={{ minHeight: "100vh", background: C.bg, fontFamily: FONT, WebkitFontSmoothing: "antialiased" }}>
+    <div style={{ minHeight: "100vh", background: `linear-gradient(180deg, ${C.medBlueSoft} 0%, ${C.bg} 320px)`, fontFamily: FONT, WebkitFontSmoothing: "antialiased" }}>
       <style>{`
         button:focus-visible { outline: 2px solid ${C.medBlue}; outline-offset: 1px; }
+        button:active:not(:disabled) { transform: scale(0.97); }
+        @keyframes ffFadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+        .ff-enter { animation: ffFadeUp 0.4s ${S.ease} backwards; }
+        @keyframes ffShimmer { 0% { background-position: -480px 0; } 100% { background-position: 480px 0; } }
+        .ff-skeleton { background: linear-gradient(90deg, #F0F0F4 25%, #FAFAFC 50%, #F0F0F4 75%); background-size: 960px 100%; animation: ffShimmer 1.3s infinite linear; }
       `}</style>
 
       <AppBar />
@@ -449,38 +466,55 @@ export function FormsHome() {
       {/* ===== FULL-WIDTH CONTENT — no maxWidth anywhere ===== */}
       <div style={{ width: "100%", boxSizing: "border-box", padding: `24px ${GUTTER} 80px` }}>
 
-        {/* Page header card — full bleed width */}
-        <div style={{ background: C.card, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowMd, overflow: "hidden", position: "relative", marginBottom: 18 }}>
-          <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: `linear-gradient(90deg, ${C.medBlue}, ${C.purple})` }} />
-          <div style={{ padding: "22px clamp(20px, 3vw, 36px)", display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
-            <div>
-              <h1 style={{ ...TS.h1, margin: "0 0 8px" }}>Forms</h1>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <span style={{ ...TS.caption, color: C.textTertiary, background: C.bgSoft, border: `1px solid ${C.separatorLight}`, padding: "4px 11px", borderRadius: 20 }}>{forms.length} form{forms.length === 1 ? "" : "s"}</span>
-                <span style={{ ...TS.caption, color: filledCount > 0 ? C.green : C.textTertiary, background: filledCount > 0 ? C.greenBg : C.bgSoft, border: `1px solid ${filledCount > 0 ? C.green + "33" : C.separatorLight}`, padding: "4px 11px", borderRadius: 20 }}>{filledCount} filled</span>
-                {!isOnline && <span style={{ ...TS.caption, color: C.orange, background: C.orangeBg, padding: "4px 11px", borderRadius: 20 }}>⏸ Offline — cached forms shown</span>}
-                {pendingCount > 0 && <span style={{ ...TS.caption, color: C.medBlue, background: C.medBlueBg, padding: "4px 11px", borderRadius: 20 }}>⇅ {pendingCount} waiting to sync</span>}
+        {/* Page header card — full bleed width, gradient hero wash (refresh removed) */}
+        <div className="ff-enter" style={{ background: GRAD.hero, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowMd, overflow: "hidden", position: "relative", marginBottom: 18 }}>
+          <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: GRAD.brand }} />
+          <div style={{ padding: "24px clamp(20px, 3vw, 36px) 22px" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap", marginBottom: 12 }}>
+              <div style={{ width: 46, height: 46, borderRadius: 13, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: GRAD.brand, color: "#fff", boxShadow: "0 3px 10px rgba(10,132,255,0.30)" }}>
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
               </div>
-              <p style={{ ...TS.bodySm, margin: "10px 0 0" }}>Forms published by your administrator. Fill them anywhere — submissions made offline sync automatically.</p>
+              <div>
+                <h1 style={{ ...TS.h1, margin: 0 }}>Forms</h1>
+                <p style={{ ...TS.bodySm, margin: "3px 0 0" }}>Forms published by your administrator. Fill them anywhere — submissions made offline sync automatically.</p>
+              </div>
             </div>
-            {/* Users don't create forms — this slot is a refresh affordance */}
-            <button
-              onClick={() => window.location.reload()}
-              title="Refresh forms"
-              style={{ ...TS.input, padding: "11px 20px", background: `linear-gradient(180deg, ${C.medBlue}, ${C.medBlueDark})`, color: "#fff", border: "none", borderRadius: 10, fontWeight: 700, fontSize: 13, cursor: "pointer", boxShadow: "0 2px 8px rgba(10,132,255,0.35)", flexShrink: 0 }}
-            >
-              ⟳ Refresh
-            </button>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+              <span style={{ ...TS.caption, color: C.textTertiary, background: "rgba(255,255,255,0.75)", border: `1px solid ${C.separatorLight}`, padding: "4px 11px", borderRadius: 20 }}>{forms.length} form{forms.length === 1 ? "" : "s"}</span>
+              <span style={{ ...TS.caption, color: filledCount > 0 ? C.green : C.textTertiary, background: filledCount > 0 ? C.greenBg : "rgba(255,255,255,0.75)", border: `1px solid ${filledCount > 0 ? C.green + "33" : C.separatorLight}`, padding: "4px 11px", borderRadius: 20 }}>{filledCount} filled</span>
+              {!isOnline && <span style={{ ...TS.caption, color: C.orange, background: C.orangeBg, padding: "4px 11px", borderRadius: 20 }}>⏸ Offline — cached forms shown</span>}
+              {pendingCount > 0 && <span style={{ ...TS.caption, color: C.medBlue, background: C.medBlueBg, padding: "4px 11px", borderRadius: 20 }}>⇅ {pendingCount} waiting to sync</span>}
+            </div>
+            {forms.length > 0 && (
+              <div style={{ marginTop: 14, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ flex: 1, minWidth: 140, maxWidth: 340, height: 6, background: "rgba(255,255,255,0.7)", border: `1px solid ${C.separatorLight}`, borderRadius: 3, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${Math.round((filledCount / forms.length) * 100)}%`, background: GRAD.progress, borderRadius: 3, transition: "width 0.4s ease" }} />
+                </div>
+                <span style={{ ...TS.caption, color: C.textTertiary }}>{Math.round((filledCount / forms.length) * 100)}% completed</span>
+              </div>
+            )}
           </div>
         </div>
 
-        {/* List — full-width responsive grid */}
-        {loading && <p style={{ ...TS.bodySm, margin: "0 4px" }}>Loading forms...</p>}
+        {/* List — full-width responsive grid; skeletons while first load resolves */}
+        {loading && (
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(340px, 1fr))", gap: 14 }}>
+            {[0, 1, 2, 3].map((i) => (
+              <div key={i} style={{ display: "flex", alignItems: "center", gap: 16, background: C.card, borderRadius: S.radiusLg, border: `1px solid ${C.separatorLight}`, padding: "18px 22px", boxShadow: S.shadowSm }}>
+                <div className="ff-skeleton" style={{ width: 48, height: 48, borderRadius: 13, flexShrink: 0 }} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="ff-skeleton" style={{ height: 12, width: "42%", marginBottom: 8, borderRadius: 6 }} />
+                  <div className="ff-skeleton" style={{ height: 10, width: "72%", borderRadius: 5 }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
 
         {!loading && forms.length === 0 && (
-          <div style={{ padding: "72px 32px", textAlign: "center", background: C.card, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowSm }}>
-            <div style={{ width: 72, height: 72, borderRadius: "50%", background: C.medBlueBg, margin: "0 auto 20px", display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke={C.medBlue} strokeWidth="1.5"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /></svg>
+          <div className="ff-enter" style={{ padding: "72px 32px", textAlign: "center", background: GRAD.hero, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowSm }}>
+            <div style={{ width: 76, height: 76, borderRadius: 22, background: GRAD.brand, color: "#fff", margin: "0 auto 20px", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 6px 18px rgba(10,132,255,0.28)" }}>
+              <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
             </div>
             <h3 style={{ ...TS.h3, fontSize: 19, fontWeight: 700, margin: "0 0 8px" }}>No Forms Available</h3>
             <p style={{ ...TS.bodySm, margin: 0 }}>{isOnline ? "There are no published forms right now." : "You're offline and there are no cached forms. Connect once to download them."}</p>
@@ -488,17 +522,20 @@ export function FormsHome() {
         )}
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(340px, 1fr))", gap: 14 }}>
-          {forms.map((f) => {
+          {forms.map((f, idx) => {
             const filledAt = mySubs[f.id];
             return (
               <div
                 key={f.id}
+                className="ff-enter"
                 onClick={() => navigate(`/forms/${f.id}`)}
-                onMouseEnter={(e) => { e.currentTarget.style.boxShadow = S.shadowMd; e.currentTarget.style.transform = "translateY(-2px)"; e.currentTarget.style.borderColor = filledAt ? C.green + "55" : C.medBlue + "44"; }}
+                onMouseEnter={(e) => { e.currentTarget.style.boxShadow = S.shadowLg; e.currentTarget.style.transform = "translateY(-3px)"; e.currentTarget.style.borderColor = filledAt ? C.green + "55" : C.medBlue + "44"; }}
                 onMouseLeave={(e) => { e.currentTarget.style.boxShadow = S.shadowSm; e.currentTarget.style.transform = "none"; e.currentTarget.style.borderColor = filledAt ? C.green + "33" : C.separator; }}
-                style={{ display: "flex", alignItems: "center", gap: 16, background: C.card, borderRadius: S.radiusLg, padding: "18px 22px", cursor: "pointer", border: `1px solid ${filledAt ? C.green + "33" : C.separator}`, boxShadow: S.shadowSm, transition: "box-shadow 0.15s, transform 0.15s, border-color 0.15s", boxSizing: "border-box" }}
+                style={{ display: "flex", alignItems: "center", gap: 16, background: C.card, borderRadius: S.radiusLg, padding: "18px 22px", cursor: "pointer", border: `1px solid ${filledAt ? C.green + "33" : C.separator}`, boxShadow: S.shadowSm, transition: "box-shadow 0.18s, transform 0.18s, border-color 0.18s", boxSizing: "border-box", animationDelay: `${Math.min(idx, 12) * 45}ms` }}
               >
-                <div style={{ width: 48, height: 48, borderRadius: 13, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: filledAt ? C.greenBg : C.medBlueBg, color: filledAt ? C.green : C.medBlue, fontSize: 20 }}>📋</div>
+                <div style={{ width: 48, height: 48, borderRadius: 13, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: filledAt ? C.greenBg : C.medBlueBg, color: filledAt ? C.green : C.medBlue, boxShadow: `inset 0 0 0 1px ${filledAt ? "rgba(47,166,90,0.20)" : "rgba(10,132,255,0.20)"}` }}>
+                  <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
+                </div>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ display: "flex", gap: 8, marginBottom: 4, alignItems: "center", flexWrap: "wrap" }}>
                     <span style={{ ...TS.caption, color: filledAt ? C.green : C.textTertiary, background: filledAt ? C.greenBg : C.bgSoft, border: filledAt ? "none" : `1px solid ${C.separatorLight}`, padding: "3px 9px", borderRadius: 20 }}>{filledAt ? "✓ Filled" : "Not filled"}</span>
@@ -506,6 +543,7 @@ export function FormsHome() {
                   </div>
                   <h3 style={{ ...TS.h3, margin: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{f.title}</h3>
                   {f.description && <p style={{ ...TS.bodySm, margin: "3px 0 0", display: "-webkit-box", WebkitLineClamp: 1, WebkitBoxOrient: "vertical", overflow: "hidden" }}>{f.description}</p>}
+                  {f.updated_at && <p style={{ ...TS.bodySm, margin: "4px 0 0", fontSize: 11 }}>Updated {new Date(f.updated_at).toLocaleDateString()}</p>}
                 </div>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke={C.textTertiary} strokeWidth="2" style={{ flexShrink: 0 }}><polyline points="9 18 15 12 9 6" /></svg>
               </div>
@@ -681,14 +719,31 @@ export default function FormFiller() {
   const locked = form && form.status !== "published" && !isAdmin;
   const inputStyle: React.CSSProperties = { ...TS.input, width: "100%", padding: "12px 16px", border: `1px solid ${C.separator}`, borderRadius: S.radiusMd, outline: "none", background: C.bg, boxSizing: "border-box", transition: "border-color 0.15s, box-shadow 0.15s" };
 
-  if (loading) return <div style={{ minHeight: "100vh", background: C.bg, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: FONT }}><span style={{ ...TS.body, fontWeight: 500 }}>Loading form...</span></div>;
+  // Sequential numbers for answerable fields — a visual aid while filling
+  let qn = 0;
+  const fieldNo: Record<string, number> = {};
+  fields.forEach((fd) => { if (ANSWERABLE.includes(fd.type)) fieldNo[fd.id] = ++qn; });
+
+  if (loading) return (
+    <div style={{ minHeight: "100vh", background: C.bg, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", gap: 14, fontFamily: FONT }}>
+      <div style={{ width: 40, height: 40, borderRadius: 12, background: GRAD.brand, color: "#fff", boxShadow: "0 4px 12px rgba(10,132,255,0.30)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /></svg>
+      </div>
+      <span style={{ ...TS.body, fontWeight: 500, color: C.textSecondary }}>Loading form...</span>
+    </div>
+  );
 
   if (!form) return (
     <div style={{ minHeight: "100vh", background: C.bg, fontFamily: FONT }}>
       <AppBar onBack={() => navigate("/forms")} />
-      <div style={{ padding: "80px 40px", textAlign: "center" }}>
-        <h3 style={{ ...TS.h3, fontSize: 19, margin: "0 0 8px" }}>Form not found</h3>
-        <p style={{ ...TS.bodySm, margin: 0 }}>This form may have been deleted, or it was never downloaded while online.</p>
+      <div style={{ padding: "72px 24px", maxWidth: 520, margin: "0 auto" }}>
+        <div style={{ background: GRAD.hero, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowSm, padding: "48px 36px", textAlign: "center" }}>
+          <div style={{ width: 64, height: 64, borderRadius: 18, background: GRAD.brand, color: "#fff", margin: "0 auto 18px", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 5px 14px rgba(10,132,255,0.25)" }}>
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" /></svg>
+          </div>
+          <h3 style={{ ...TS.h3, fontSize: 19, margin: "0 0 8px" }}>Form not found</h3>
+          <p style={{ ...TS.bodySm, margin: 0 }}>This form may have been deleted, or it was never downloaded while online.</p>
+        </div>
       </div>
     </div>
   );
@@ -698,33 +753,46 @@ export default function FormFiller() {
     return (
       <div style={{ minHeight: "100vh", background: C.bg, fontFamily: FONT }}>
         <AppBar onBack={() => navigate("/forms")} />
-        <div style={{ padding: "80px 40px", textAlign: "center" }}>
-          <h3 style={{ ...TS.h3, fontSize: 19, margin: "0 0 8px" }}>No access to this form</h3>
-          <p style={{ ...TS.bodySm, margin: 0 }}>
-            This form isn't shared with your role ({currentUser.role || "trainee"}). Ask your administrator if you think this is a mistake.
-          </p>
+        <div style={{ padding: "72px 24px", maxWidth: 520, margin: "0 auto" }}>
+          <div style={{ background: GRAD.hero, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowSm, padding: "48px 36px", textAlign: "center" }}>
+            <div style={{ width: 64, height: 64, borderRadius: 18, background: GRAD.brand, color: "#fff", margin: "0 auto 18px", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: "0 5px 14px rgba(10,132,255,0.25)" }}>
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" /></svg>
+            </div>
+            <h3 style={{ ...TS.h3, fontSize: 19, margin: "0 0 8px" }}>No access to this form</h3>
+            <p style={{ ...TS.bodySm, margin: 0 }}>
+              This form isn't shared with your role ({currentUser.role || "trainee"}). Ask your administrator if you think this is a mistake.
+            </p>
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div style={{ minHeight: "100vh", background: C.bg, fontFamily: FONT, WebkitFontSmoothing: "antialiased" }}>
+    <div style={{ minHeight: "100vh", background: `linear-gradient(180deg, ${C.medBlueSoft} 0%, ${C.bg} 320px)`, fontFamily: FONT, WebkitFontSmoothing: "antialiased" }}>
       <style>{`
         input:focus, textarea:focus, select:focus { border-color: ${C.medBlue} !important; box-shadow: ${S.ringBlue} !important; }
         button:focus-visible { outline: 2px solid ${C.medBlue}; outline-offset: 1px; }
+        button:active:not(:disabled) { transform: scale(0.97); }
+        @keyframes ffFadeUp { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+        .ff-enter { animation: ffFadeUp 0.4s ${S.ease} backwards; }
+        .ff-field { transition: border-color 0.15s, box-shadow 0.15s; }
+        .ff-field:focus-within { border-color: ${C.medBlue} !important; box-shadow: 0 0 0 3px rgba(10,132,255,0.10); }
+        .ff-primary { transition: filter 0.15s, box-shadow 0.2s; }
+        .ff-primary:hover:not(:disabled) { filter: brightness(1.05); box-shadow: 0 4px 16px rgba(10,132,255,0.45); }
       `}</style>
 
       <AppBar onBack={() => navigate("/forms")} />
 
       {/* FULL-WIDTH paper — gradient header, fluid gutters */}
       <div style={{ width: "100%", boxSizing: "border-box", padding: `24px ${GUTTER} 80px` }}>
-        <div style={{ background: C.card, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowMd, overflow: "hidden" }}>
+        <div className="ff-enter" style={{ background: C.card, borderRadius: S.radiusLg, border: `1px solid ${C.separator}`, boxShadow: S.shadowLg, overflow: "hidden" }}>
           {/* Form header */}
           <div style={{ padding: "26px clamp(20px, 3vw, 36px) 18px", borderBottom: `1px solid ${C.separatorLight}`, background: `linear-gradient(180deg, ${C.medBlueSoft} 0%, ${C.card} 100%)`, position: "relative" }}>
-            <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: `linear-gradient(90deg, ${C.medBlue}, ${C.purple})` }} />
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <h1 style={{ ...TS.h1, margin: 0 }}>{form.title}</h1>
+            <div style={{ position: "absolute", top: 0, left: 0, right: 0, height: 3, background: GRAD.brand }} />
+            <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+              <div style={{ width: 46, height: 46, borderRadius: 13, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", background: GRAD.brand, color: "#fff", fontSize: 20, fontWeight: 800, boxShadow: "0 3px 10px rgba(10,132,255,0.30)" }}>{(form.title || "F").charAt(0).toUpperCase()}</div>
+              <h1 style={{ ...TS.h1, margin: 0, flex: 1, minWidth: 180 }}>{form.title}</h1>
               {!isOnline && <span style={{ ...TS.caption, color: C.orange, background: C.orangeBg, padding: "4px 11px", borderRadius: 20 }}>⏸ Offline — answers save on this device</span>}
             </div>
             {form.description && <p style={{ ...TS.body, color: C.textSecondary, margin: "6px 0 0" }}>{form.description}</p>}
@@ -737,11 +805,17 @@ export default function FormFiller() {
           {/* Body */}
           <div style={{ padding: `20px clamp(20px, 3vw, 36px) 32px` }}>
             {/* Downloads */}
-            <div style={{ display: "flex", gap: 10, marginBottom: 24, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", gap: 10, marginBottom: 24, flexWrap: "wrap", alignItems: "center" }}>
               {form.allow_download ? (
                 <>
-                  <button onClick={() => { try { downloadHtmlFile(`${slug(form.title)}-blank.html`, buildFormHtml(form, fields, {}, false)); } catch {} }} style={{ ...TS.input, padding: "10px 18px", background: C.card, border: `1px solid ${C.separator}`, borderRadius: 10, fontWeight: 600, fontSize: 13, cursor: "pointer", boxShadow: S.shadowXs }}>⬇ Blank Form</button>
-                  <button onClick={() => { try { downloadHtmlFile(`${slug(form.title)}-filled.html`, buildFormHtml(form, fields, answers, true)); } catch {} }} style={{ ...TS.input, padding: "10px 18px", background: C.greenBg, color: C.green, border: "none", borderRadius: 10, fontWeight: 700, fontSize: 13, cursor: "pointer" }}>⬇ My Filled Form</button>
+                  <button onClick={() => { try { downloadHtmlFile(`${slug(form.title)}-blank.html`, buildFormHtml(form, fields, {}, false)); } catch {} }} style={{ ...TS.input, padding: "10px 18px", background: C.card, border: `1px solid ${C.separator}`, borderRadius: 10, fontWeight: 600, fontSize: 13, cursor: "pointer", boxShadow: S.shadowXs, display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                    Blank Form
+                  </button>
+                  <button onClick={() => { try { downloadHtmlFile(`${slug(form.title)}-filled.html`, buildFormHtml(form, fields, answers, true)); } catch {} }} style={{ ...TS.input, padding: "10px 18px", background: C.greenBg, color: C.green, border: `1px solid rgba(47,166,90,0.25)`, borderRadius: 10, fontWeight: 700, fontSize: 13, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" /></svg>
+                    My Filled Form
+                  </button>
                 </>
               ) : (
                 <span style={{ ...TS.bodySm, fontSize: 13, color: C.textTertiary, fontStyle: "italic" }}>⬇ Downloads are disabled by the administrator.</span>
@@ -779,8 +853,9 @@ export default function FormFiller() {
                     const dispUnit = f.type === "range" ? (c.unit || "") : unitVal;
 
                     return (
-                      <div key={f.id} style={{ background: C.bgSoft, borderRadius: S.radiusMd, padding: "18px 22px", border: `1px solid ${C.separatorLight}` }}>
-                        <div style={{ marginBottom: 10 }}>
+                      <div key={f.id} className="ff-field" style={{ background: C.bgSoft, borderRadius: S.radiusMd, padding: "18px 22px", border: `1px solid ${C.separatorLight}` }}>
+                        <div style={{ marginBottom: 10, display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 11, fontWeight: 800, color: c.labelColor || C.medBlue, background: "rgba(255,255,255,0.85)", border: `1px solid ${C.separatorLight}`, borderRadius: 7, padding: "2px 8px", flexShrink: 0, letterSpacing: "0.02em" }}>{fieldNo[f.id]}</span>
                           <span style={{ ...TS.h3, color: c.labelColor || undefined }}>{f.label || "(untitled)"}</span>
                           {f.required && <span style={{ color: c.labelColor || C.red, fontWeight: 700 }}> *</span>}
                           {f.type === "date" && f.placeholder && <span style={{ ...TS.caption, fontSize: 10, color: C.textTertiary, marginLeft: 8 }}>Format: {f.placeholder}</span>}
@@ -856,7 +931,7 @@ export default function FormFiller() {
                 {/* Submit */}
                 <div style={{ marginTop: 28, borderTop: `1px solid ${C.separatorLight}`, paddingTop: 20 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-                    <button onClick={handleSubmit} disabled={submitting} style={{ ...TS.input, padding: "13px 32px", background: submitting ? C.textTertiary : `linear-gradient(180deg, ${C.medBlue}, ${C.medBlueDark})`, color: "#fff", border: "none", borderRadius: 10, fontWeight: 700, fontSize: 15, cursor: submitting ? "default" : "pointer", boxShadow: "0 2px 8px rgba(10,132,255,0.35)" }}>
+                    <button className="ff-primary" onClick={handleSubmit} disabled={submitting} style={{ ...TS.input, padding: "13px 32px", background: submitting ? C.textTertiary : `linear-gradient(180deg, ${C.medBlue}, ${C.medBlueDark})`, color: "#fff", border: "none", borderRadius: 10, fontWeight: 700, fontSize: 15, cursor: submitting ? "default" : "pointer", boxShadow: "0 2px 8px rgba(10,132,255,0.35)" }}>
                       {submitting ? "Saving…" : mySub ? "Update my answers" : "Submit"}
                     </button>
                     {mySub && form?.allow_multiple_submissions !== false && (
@@ -867,8 +942,8 @@ export default function FormFiller() {
                       >＋ New submission</button>
                     )}
                   </div>
-                  {savedMsg && <p style={{ ...TS.bodySm, margin: "12px 0 0", color: C.green, fontWeight: 600 }}>{savedMsg}</p>}
-                  {formError && <p style={{ ...TS.bodySm, margin: "12px 0 0", color: C.red, fontWeight: 600 }}>{formError}</p>}
+                  {savedMsg && <div style={{ marginTop: 12, padding: "10px 14px", borderRadius: 10, background: C.greenBg, border: "1px solid rgba(47,166,90,0.25)", color: C.green, fontWeight: 600, fontSize: 13, fontFamily: FONT }}>{savedMsg}</div>}
+                  {formError && <div style={{ marginTop: 12, padding: "10px 14px", borderRadius: 10, background: C.redBg, border: "1px solid rgba(255,59,48,0.22)", color: C.red, fontWeight: 600, fontSize: 13, fontFamily: FONT }}>{formError}</div>}
                   <p style={{ ...TS.bodySm, margin: "12px 0 0" }}>Fields marked <span style={{ color: C.red, fontWeight: 700 }}>*</span> are required.</p>
                 </div>
               </>

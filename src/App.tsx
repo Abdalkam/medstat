@@ -1,4 +1,11 @@
 // src/App.tsx — root router.
+//
+// CHANGES vs your original (to wire the Library button):
+//   1. Added import:  import AdminBookUpload from "./admin/AdminBookUpload";
+//   2. Added route (inside the /admin parent, next to `wallet`):
+//        <Route path="library" element={<AdminBookUpload />} />
+// Nothing else was touched. Replace your src/App.tsx with this file, then
+// ensure src/admin/AdminBookUpload.tsx exists (the component file).
 
 import { BrowserRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom";
 import { useEffect, useState, useCallback } from "react";
@@ -16,9 +23,10 @@ import AdminLayout from "./admin/AdminLayout";
 // ADMIN
 import AdminDashboard from "./admin/AdminDashboard";
 import WalletDashboard from "./admin/WalletDashboard";
+import AdminBookUpload from "./admin/AdminBookUpload";
 import UserManagement from "./admin/UserManagement";
 import CourseManagement from "./admin/CourseManagement";
-import SMSManagement from "./admin/SMSManagement"; 
+import SMSManagement from "./admin/SMSManagement";
 import Settings from "./admin/Settings";
 
 // FORMS — ADMIN
@@ -238,6 +246,11 @@ export default function App() {
 
                             {/* MTN PREPAID WALLET — MoMo top-ups, balance & transactions */}
                             <Route path="wallet" element={<WalletDashboard />} />
+
+                            {/* LIBRARY — upload / authorise / delete books & reading materials.
+                                Self-contained component (loads its own tenantId / username /
+                                courses), so it needs no props here. */}
+                            <Route path="library" element={<AdminBookUpload />} />
 
                             {/* FORMS — inside the layout, like every other admin page.
                                 The ONLY forms routes in this file. */}

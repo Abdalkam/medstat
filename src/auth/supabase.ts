@@ -188,10 +188,45 @@ function getAuthToken(): string | null {
   return isRealBackendToken(token) ? token : null;
 }
 
+function jwtExpiryMs(token: string): number | null {
+  try {
+    const parts = token.split(".");
+
+    if (parts.length !== 3) return null;
+
+    let b64 = parts[1]
+      .replace(/-/g, "+")
+      .replace(/_/g, "/");
+
+    b64 += "=".repeat((4 - (b64.length % 4)) % 4);
+
+    const payload = JSON.parse(atob(b64));
+
+    return typeof payload?.exp === "number"
+      ? payload.exp * 1000
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 function getRenderAuthToken(): string | null {
   const token = localStorage.getItem("authToken");
 
-  return isRenderJwtToken(token) ? token : null;
+  if (!isRenderJwtToken(token)) return null;
+
+  // An expired (or undecodable) JWT must NOT be returned here:
+  // tryReauthenticate early-returns whatever this yields, so handing back
+  // a dead token would keep every Express call failing 401 until a
+  // manual sign-out. Drop it so re-auth runs and replaces it with a
+  // fresh login.
+  const expiry = jwtExpiryMs(token);
+
+  if (expiry === null || expiry < Date.now() + 30_000) {
+    return null;
+  }
+
+  return token;
 }
 
 /**
@@ -208,14 +243,6 @@ function normalizeRole(role: any): "admin" | "trainer" | "trainee" {
   }
 
   return "trainee";
-}
-
-function toAmount(value: unknown): number {
-  const number = parseFloat(
-    String(value ?? "0").replace(/,/g, "").trim()
-  );
-
-  return Number.isFinite(number) ? number : 0;
 }
 
 function normalizeStringArray(value: any): string[] {
@@ -654,11 +681,19 @@ export async function pullAllTenantData(tenantId: string) {
     } = await import("../database/deletedIdsTracker");
 
     const [usersRes, coursesRes, enrollmentsRes] = await Promise.all([
-      supabase
-        .from("users")
-        .select("*")
-        .eq("tenant_id", tenantId)
-        .is("deleted_at", null),
+      // Users via the SECURITY DEFINER RPC fetch_tenant_users (see
+      // anon-cloud-rpc.sql). A direct .from("users").select("*") read 401s
+      // under RLS because this app signs in on its own (MedStat tokens in
+      // localStorage, NOT Supabase Auth), so request_tenant_id() is null and
+      // every TO-authenticated users policy denies — that is the repeated
+      // GET /rest/v1/users?tenant_id=eq.<tid> 401 in the console (fired every
+      // 15s by the periodic pull + on every authStateChanged event).
+      // fetch_tenant_users is tenant-scoped, deleted_at-filtered, and
+      // password-stripped server-side; mapUser() falls back to the locally
+      // cached password, so stripping it on the wire is safe.
+      // Courses + enrollments stay as direct reads — their anon SELECT
+      // policies are already open, so they do not 401.
+      supabase.rpc("fetch_tenant_users", { p_tenant_id: tenantId }),
 
       supabase
         .from("courses")
@@ -836,19 +871,17 @@ export async function syncUp() {
 
     for (const user of usersToSync) {
       try {
-        const row = mapUserToRow(user, tenantId);
+        // Push the user row through the upsert_tenant_user RPC
+        // (supabaseUserSync) — the direct .from("users").upsert() here was
+        // RLS-blocked for the anon (MedStat token) client, exactly like
+        // the direct read fixed above (401 on /rest/v1/users). The dynamic
+        // import mirrors the db import above and avoids a circular module
+        // dependency (supabaseUserSync imports supabase from here).
+        const { pushUserRowToSupabase } = await import(
+          "../database/supabaseUserSync"
+        );
 
-        const { error: userError } = await supabase
-          .from("users")
-          .upsert(row, { onConflict: "id" });
-
-        if (userError) {
-          console.warn(
-            `User ${user.id} sync failed:`,
-            userError.message
-          );
-          continue;
-        }
+        await pushUserRowToSupabase(user, tenantId);
 
         const assignedCourses = normalizeStringArray(
           user.assignedCourses
@@ -904,53 +937,6 @@ export async function syncUp() {
   } finally {
     syncUpRunning = false;
   }
-}
-
-// ==========================================
-// 7. MAP LOCAL USER TO SUPABASE ROW
-// ==========================================
-
-function mapUserToRow(user: any, tenantId: string) {
-  const assignedCourses = normalizeStringArray(
-    user.assignedCourses
-  );
-
-  const assignedDepartments = normalizeStringArray(
-    user.assignedDepartments
-  );
-
-  return {
-    id: user.id,
-    tenant_id: tenantId,
-    username: String(user.username || "").trim(),
-
-    phone: user.phone?.trim()
-      ? user.phone.trim()
-      : null,
-
-    email: user.email?.trim()
-      ? user.email.trim()
-      : null,
-
-    password: user.password || "",
-    role: normalizeRole(user.role),
-    assigned_courses: assignedCourses,
-    assignedDepartments,
-
-    profile_pic: user.profilePic || null,
-
-    tuition: {
-      expected: toAmount(user.tuition?.expected),
-      paid: toAmount(user.tuition?.paid),
-    },
-
-    remuneration: {
-      net_salary: toAmount(user.remuneration?.netSalary),
-      per_diem: toAmount(user.remuneration?.perDiem),
-    },
-
-    synced: true,
-  };
 }
 
 // ==========================================

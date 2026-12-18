@@ -1,4 +1,3 @@
-
  // index.ts — Medstat API
 
 import express, { Request, Response, NextFunction } from "express";
@@ -3185,6 +3184,265 @@ app.get(
 );
 
 // ==========================================
+// SYNC ENGINE — USERS & SMS LOG ROUTES
+// ==========================================
+
+// ==========================================
+// SYNC — PUSH LOCAL USERS (batch upsert)
+// ==========================================
+
+app.post(
+    "/api/sync/push-users",
+    requireAuth,
+    async (req: Request, res: Response) => {
+        const { _auth, users } = req.body;
+
+        if (!Array.isArray(users) || users.length === 0) {
+            return res.status(400).json({
+                error: "users array required",
+            });
+        }
+
+        if (users.length > 100) {
+            return res.status(400).json({
+                error:
+                    "A maximum of 100 users can be synced at once.",
+            });
+        }
+
+        // sync.ts expects: 2xx + { failed: [] } on success; any entry in
+        // `failed` keeps the chunk pending for retry.
+        const failed: Array<{
+            id: string;
+            error: string;
+        }> = [];
+
+        // Admins/trainers may push any row in their tenant. Everyone else
+        // (a trainee whose own profile row is dirty) may push ONLY their own
+        // row, keep their JWT role, and cannot touch money fields or
+        // enrollments — otherwise a trainee token could mint accounts.
+        const isPrivileged =
+            _auth.role === "admin" ||
+            _auth.role === "trainer";
+
+        for (const raw of users) {
+            const id = String(raw?.id || "");
+            const username = String(
+                raw?.username || ""
+            ).trim();
+
+            if (!id || !username) {
+                failed.push({
+                    id: id || "(missing id)",
+                    error: "id and username required",
+                });
+
+                continue;
+            }
+
+            if (
+                !isPrivileged &&
+                id !== String(_auth.userId)
+            ) {
+                failed.push({
+                    id,
+                    error:
+                        "Only your own profile can be synced from this account",
+                });
+
+                continue;
+            }
+
+            // Accept both the Dexie (camelCase) and cloud (snake_case) row
+            // shapes — the sync engine sends whichever produced the row.
+            const assignedCourses =
+                raw.assigned_courses ??
+                raw.assignedCourses ??
+                [];
+
+            const row: Record<string, any> = {
+                id,
+                // Tenant ALWAYS comes from the verified JWT, never the client.
+                tenant_id: _auth.tenantId,
+                username,
+                phone: raw.phone ?? null,
+                email: raw.email ?? null,
+                role: isPrivileged
+                    ? String(raw.role || "user")
+                    : String(_auth.role),
+                assigned_courses: isPrivileged
+                    ? Array.isArray(assignedCourses)
+                        ? assignedCourses
+                        : []
+                    : [],
+                profile_pic:
+                    raw.profile_pic ??
+                    raw.profilePic ??
+                    null,
+                synced: true,
+            };
+
+            if (isPrivileged) {
+                if (raw.tuition !== undefined) {
+                    row.tuition = raw.tuition;
+                }
+
+                if (
+                    raw.remuneration !== undefined
+                ) {
+                    row.remuneration = raw.remuneration;
+                }
+            }
+
+            // Password: pass through rows that are already bcrypt hashes;
+            // hash plaintext once, server-side. Rows without a password
+            // leave the stored one untouched (upsert only updates the
+            // columns it receives).
+            const password = raw?.password
+                ? String(raw.password)
+                : "";
+
+            if (password) {
+                row.password = /^\$2[abxy]\$/.test(
+                    password
+                )
+                    ? password
+                    : await bcrypt.hash(password, 12);
+            }
+
+            const { error } = await supabase
+                .from("users")
+                .upsert(row, {
+                    onConflict: "id",
+                });
+
+            if (error) {
+                failed.push({
+                    id,
+                    error: error.message,
+                });
+            }
+        }
+
+        if (failed.length > 0) {
+            return res.json({ ok: false, failed });
+        }
+
+        res.json({ ok: true, failed: [] });
+    }
+);
+
+// ==========================================
+// SMS LOGS — PUSH QUEUED LOCAL LOGS
+// ==========================================
+
+// Contract (supabase.ts syncUnsyncedSmsLogs): body { logs: [...] } with
+// id / phone / message / status / sent_at — the server supplies tenant_id
+// and sent_by from the verified JWT. Any 2xx marks the rows synced.
+app.post(
+    "/api/sms/logs/sync",
+    requireAuth,
+    async (req: Request, res: Response) => {
+        const { _auth } = req.body;
+        const { logs } = req.body;
+
+        if (!Array.isArray(logs) || logs.length === 0) {
+            return res.status(400).json({
+                error: "logs array required",
+            });
+        }
+
+        if (logs.length > 500) {
+            return res.status(400).json({
+                error:
+                    "A maximum of 500 SMS logs can be synced at once.",
+            });
+        }
+
+        const rows: Array<Record<string, any>> = [];
+
+        for (const log of logs) {
+            const id = String(log?.id || "");
+
+            if (!id) {
+                return res.status(400).json({
+                    error:
+                        "Every SMS log requires an id.",
+                });
+            }
+
+            rows.push({
+                id,
+                tenant_id: _auth.tenantId,
+                phone: String(log.phone || "").trim(),
+                message: String(log.message || ""),
+                status: String(log.status || "Success"),
+                sent_at:
+                    log.sent_at ||
+                    new Date().toISOString(),
+                sent_by: _auth.userId,
+            });
+        }
+
+        const { error } = await supabase
+            .from("sms_logs")
+            .upsert(rows, {
+                onConflict: "id",
+            });
+
+        if (error) {
+            return res.status(400).json({
+                error: error.message,
+            });
+        }
+
+        res.json({ ok: true, synced: rows.length });
+    }
+);
+
+// ==========================================
+// SMS LOGS — PULL HISTORY
+// ==========================================
+
+// Contract (supabase.ts pullRemoteSmsLogs): GET with ?limit=1000, response
+// { logs: [...] }. Tenant scope comes from the JWT, not the query string.
+app.get(
+    "/api/sms/logs",
+    requireAuth,
+    async (req: Request, res: Response) => {
+        const { _auth } = req.body;
+
+        const limit = Math.min(
+            Number(req.query.limit) || 1000,
+            1000
+        );
+
+        try {
+            const { data, error } = await supabase
+                .from("sms_logs")
+                .select("*")
+                .eq("tenant_id", _auth.tenantId)
+                .order("sent_at", {
+                    ascending: false,
+                })
+                .limit(limit);
+
+            if (error) {
+                return res.status(400).json({
+                    error: error.message,
+                });
+            }
+
+            res.json({ logs: data || [] });
+        } catch (error: any) {
+            res.status(500).json({
+                error: error.message,
+            });
+        }
+    }
+);
+
+// ==========================================
 // API NOT FOUND
 // ==========================================
 
@@ -3208,3 +3466,4 @@ app.listen(
         `Server running on port ${PORT}`
     )
 );
+

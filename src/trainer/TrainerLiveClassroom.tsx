@@ -17,11 +17,12 @@ import { getCourseMaterials } from "../database/materialDB";
 import { startLiveSession, endLiveSession, getLiveSession } from "../database/liveSessionDB";
 import { startPresentation, getLivePresentation, updatePresentation, clearPresentation } from "../database/livePresentationDB";
 
-const C = { textPrimary: "#1C1B1F", textTertiary: "#49454F", bg: "#FEF7FF", card: "#FFFBFE", separator: "#CAC4D0", medBlue: "#6750A4", medBlueBg: "#EADDFF", red: "#B3261E", redBg: "#F9DEDC", purple: "#6750A4", purpleBg: "#EADDFF", orange: "#E65100", orangeBg: "#FFF3E0", green: "#386A20", greenBg: "#C8E6A9", iosBtnBg: "#E7E0EC", panelBg: "#F3EDF7" };
+const C = { textPrimary: "#1C1C1E", textTertiary: "#8E8E93", bg: "#F2F2F7", card: "#FFFFFF", separator: "#E5E5EA", medBlue: "#007AFF", medBlueBg: "#E8F2FF", red: "#FF3B30", redBg: "#FFEFEE", purple: "#AF52DE", purpleBg: "#F5F0FF", orange: "#FF9F0A", orangeBg: "#FFF6EB", green: "#34C759", greenBg: "#EAF9EE", iosBtnBg: "#E5E5EA", panelBg: "#F8F9FA" };
 
 // Daily room URLs resolved from Supabase (see getDailyRoomUrl). Kept per
 // page load so a URL updated in the DB is picked up on the next reload.
 const dailyRoomCache = new Map<string, string>();
+let dailyRoomWarned = false;
 
 function getFileMeta(fileType: string) {
   if (fileType.includes("pdf")) return { icon: "📄", color: C.red, bg: C.redBg, label: "PDF" };
@@ -65,7 +66,7 @@ const FONT_OPTIONS: FontOptions = {
 
 /* Quick pen palette for the blackboard, shown in the sidebar "Blackboard
    Tools" card. White first — the board surface is dark. */
-const PEN_COLORS: string[] = ["#FFFFFF", "#FFD60A", "#FF3B30", "#FF9F0A", "#34C759", "#6750A4", "#AF52DE", "#1C1C1E"];
+const PEN_COLORS: string[] = ["#FFFFFF", "#FFD60A", "#FF3B30", "#FF9F0A", "#34C759", "#00A5F4", "#AF52DE", "#1C1C1E"];
 
 /* ---- re-render guards ------------------------------------------------------ */
 /* fetchLiveData() runs every 5s and on every realtime event. These helpers let
@@ -97,11 +98,14 @@ function sameMaterial(a: CourseMaterial | null, b: CourseMaterial | null): boole
   if (!a || !b) return a === b;
   return (
     a.id === b.id &&
+    a.title === b.title &&
+    a.description === b.description &&
     a.fileName === b.fileName &&
     a.fileType === b.fileType &&
     a.isPresentation === b.isPresentation &&
     a.presentationOrder === b.presentationOrder &&
-    (a.fileUrl?.length ?? 0) === (b.fileUrl?.length ?? 0)
+    a.allowDownload === b.allowDownload &&
+    a.fileUrl === b.fileUrl
   );
 }
 
@@ -122,7 +126,42 @@ export default function TrainerLiveClassroom() {
       return {};
     }
   }, []);
-  const tenantId = currentUser.tenantId;
+  const tenantId = currentUser.tenantId || currentUser.tenant_id || localStorage.getItem("activeTenantId") || localStorage.getItem("institutionTenantId");
+
+  // Read the locally cached institution branding during the first render.
+  // This prevents a generic product name from flashing while Supabase loads.
+  const readLocalBusinessSettings = (): BusinessSettings | null => {
+    try {
+      const raw = localStorage.getItem("localBusinessSettings");
+      if (!raw) return null;
+      const cached = JSON.parse(raw);
+      if (!cached || typeof cached !== "object") return null;
+
+      const cachedTenantId = cached.tenantId || cached.tenant_id;
+      // A tenant-scoped cache must never be shown to a different tenant.
+      if (cachedTenantId && tenantId && String(cachedTenantId) !== String(tenantId)) return null;
+
+      const businessName = String(cached.businessName || cached.business_name || "").trim();
+      return {
+        id: cached.id || "local-business-settings",
+        businessName,
+        address: cached.address || "",
+        phone: cached.phone || "",
+        email: cached.email || "",
+        website: cached.website || "",
+        logo: cached.logo || "",
+        header: cached.header || "",
+        adminProfile: cached.adminProfile || cached.admin_profile || "",
+        loginBackground: cached.loginBackground || cached.login_background || cached.startup_image || cached.startupImage || "",
+        themeColor: cached.themeColor || cached.theme_color || "",
+        appBarItems: Array.isArray(cached.appBarItems) ? cached.appBarItems : Array.isArray(cached.app_bar_items) ? cached.app_bar_items : [],
+        tenantId: cachedTenantId || tenantId || "",
+        createdAt: cached.createdAt || cached.created_at || "",
+      } as BusinessSettings;
+    } catch {
+      return null;
+    }
+  };
 
   const [sessionActive, setSessionActive] = useState(false);
   const [presentation, setPresentation] = useState<CourseMaterial | null>(null);
@@ -130,7 +169,7 @@ export default function TrainerLiveClassroom() {
   const [materials, setMaterials] = useState<CourseMaterial[]>([]);
   const [raisedHands, setRaisedHands] = useState<Array<Record<string, unknown> & { username?: string }>>([]);
   const [activeLearners, setActiveLearners] = useState<User[]>([]);
-  const [settings, setSettings] = useState<BusinessSettings | null>(null);
+  const [settings, setSettings] = useState<BusinessSettings | null>(() => readLocalBusinessSettings());
   const [trainer, setTrainer] = useState<Record<string, unknown> | null>(null);
   const [speakerPerms, setSpeakerPerms] = useState<Record<string, { can_audio: boolean; can_video: boolean }>>({});
 
@@ -146,6 +185,13 @@ export default function TrainerLiveClassroom() {
   const [eraserSize, setEraserSize] = useState(30);
 
   const fetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The local presentation is an offline/first-paint fallback only. Once it
+  // has seeded this course, subsequent refreshes must not re-apply stale Dexie
+  // state over the authoritative Supabase presentation.
+  const localPresentationSeededForRef = useRef<string | null>(null);
+  // Realtime, focus and the 5-second poll can fire together. Serialize fetches
+  // so an older request cannot finish after a newer one and rewind the viewer.
+  const fetchInFlightRef = useRef(false);
   const daily = useDaily();
   const [isMicOn, setIsMicOn] = useState(false);
   const [isCamOn, setIsCamOn] = useState(false);
@@ -153,7 +199,7 @@ export default function TrainerLiveClassroom() {
   const [isVoiceJoined, setIsVoiceJoined] = useState(false);
   const [videoTrack, setVideoTrack] = useState<MediaStreamTrack | null>(null);
 
-  /* -- Screen share (Teams-style) -- Files LiveClass can't render inline
+  /* ── Screen share (Teams-style) ── Files LiveClass can't render inline
      (.psd, .fig, .dwg, .zip, …) are shown to the class by broadcasting the
      trainer's screen through Daily, which mirrors them to every learner.
      `screenShareTrack` is the live MediaStreamTrack; `screenShareStream`
@@ -188,29 +234,27 @@ export default function TrainerLiveClassroom() {
   useDailyEvent("track-started", (event) => {
     if (!event.participant?.local) return;
     /* Daily reports screen-share tracks with track.kind === "screen"
-       (separate from the camera "video" track). Check screen FIRST: if a
-       screen track ever arrived labelled as "video" it would land in the
-       mirrored camera self-view and the shared screen would appear
-       inverted, so a screen track must never become the camera track. */
-    const t = event.track as any;
-    if (t?.kind === "screen" || t?.screenTrack) {
-      const track = t as MediaStreamTrack;
+       (separate from the camera "video" track). Capture it into a
+       MediaStream for LiveClassView and flip isSharing on. */
+    const kind = (event.track as any)?.kind;
+    if (kind === "video") {
+      setVideoTrack(event.track as unknown as MediaStreamTrack);
+    } else if (kind === "screen" || (event.track as any)?.screenTrack) {
+      const track = event.track as unknown as MediaStreamTrack;
       screenShareTrackRef.current = track;
       setScreenShareStream(new MediaStream([track]));
       setIsSharing(true);
-    } else if (t?.kind === "video") {
-      setVideoTrack(t as MediaStreamTrack);
     }
   });
   useDailyEvent("track-stopped", (event) => {
     if (!event.participant?.local) return;
-    const t = event.track as any;
-    if (t?.kind === "screen" || t?.screenTrack) {
+    const kind = (event.track as any)?.kind;
+    if (kind === "video") {
+      setVideoTrack(null);
+    } else if (kind === "screen" || (event.track as any)?.screenTrack) {
       screenShareTrackRef.current = null;
       setScreenShareStream(null);
       setIsSharing(false);
-    } else if (t?.kind === "video") {
-      setVideoTrack(null);
     }
   });
 
@@ -230,14 +274,75 @@ export default function TrainerLiveClassroom() {
   }, [videoTrack, isCamOn]);
 
   useEffect(() => {
+    let cancelled = false;
+
     const fetchInitial = async () => {
-      if (!tenantId) return;
-      const { data: s } = await supabase.from("business_settings").select("*").eq("tenant_id", tenantId).maybeSingle();
-      if (s) setSettings({ id: s.id, businessName: s.business_name || "", address: s.address || "", phone: s.phone || "", email: s.email || "", website: s.website || "", logo: s.logo || "", header: s.header || "", adminProfile: s.admin_profile || "", loginBackground: s.login_background || "", themeColor: s.theme_color || "", appBarItems: s.app_bar_items || [], tenantId: s.tenant_id, createdAt: s.created_at });
-      const { data: u } = await supabase.from("profile_settings").select("*").eq("user_id", currentUser.id).maybeSingle();
-      if (u) setTrainer(u); else setTrainer(currentUser);
+      // Keep the synchronous local cache visible while the cloud refresh runs.
+      if (tenantId) {
+        try {
+          const { data: s, error } = await supabase
+            .from("business_settings")
+            .select("*")
+            .eq("tenant_id", tenantId)
+            .maybeSingle();
+
+          if (!error && s && !cancelled) {
+            const serverName = String(s.business_name || s.businessName || "").trim();
+            const cached = readLocalBusinessSettings();
+            const mapped = {
+              id: s.id,
+              // Never replace a useful cached name with a blank server value.
+              businessName: serverName || cached?.businessName || "",
+              address: s.address || cached?.address || "",
+              phone: s.phone || cached?.phone || "",
+              email: s.email || cached?.email || "",
+              website: s.website || cached?.website || "",
+              logo: s.logo || cached?.logo || "",
+              header: s.header || cached?.header || "",
+              adminProfile: s.admin_profile || cached?.adminProfile || "",
+              loginBackground: s.login_background || cached?.loginBackground || "",
+              themeColor: s.theme_color || cached?.themeColor || "",
+              appBarItems: s.app_bar_items || cached?.appBarItems || [],
+              tenantId: s.tenant_id || tenantId,
+              createdAt: s.created_at || cached?.createdAt || "",
+            } as BusinessSettings;
+
+            setSettings(mapped);
+            // Refresh the local mirror without discarding legacy/startup fields.
+            try {
+              const existing = JSON.parse(localStorage.getItem("localBusinessSettings") || "{}");
+              localStorage.setItem("localBusinessSettings", JSON.stringify({
+                ...existing,
+                businessName: serverName || existing.businessName || existing.business_name || "",
+                phone: mapped.phone || existing.phone || "",
+                logo: mapped.logo || existing.logo || "",
+                tenantId,
+              }));
+            } catch { /* local storage is an optional offline cache */ }
+          }
+        } catch (e) {
+          console.warn("[trainer] Business settings refresh failed; using local cache.", e);
+        }
+      }
+
+      if (currentUser.id) {
+        try {
+          const { data: u, error } = await supabase
+            .from("profile_settings")
+            .select("*")
+            .eq("user_id", currentUser.id)
+            .maybeSingle();
+          if (!cancelled) setTrainer(!error && u ? u : currentUser);
+        } catch {
+          if (!cancelled) setTrainer(currentUser);
+        }
+      } else if (!cancelled) {
+        setTrainer(currentUser);
+      }
     };
+
     fetchInitial();
+    return () => { cancelled = true; };
   }, [currentUser.id, tenantId]);
 
   useEffect(() => {
@@ -248,21 +353,32 @@ export default function TrainerLiveClassroom() {
 
   const fetchLiveData = useCallback(async () => {
     if (!courseId || !tenantId || !currentUser.id) return;
+    if (fetchInFlightRef.current) return;
+    fetchInFlightRef.current = true;
 
-    const localSess = await getLiveSession(courseId);
-    if (localSess) setSessionActive(localSess.active);
+    try {
+      const localSess = await getLiveSession(courseId);
+      if (localSess) setSessionActive(localSess.active);
 
-    const localPres = await getLivePresentation(courseId);
-    if (localPres) {
-      setLiveState((prev) => (sameLivePresentation(prev, localPres) ? prev : localPres));
-      setIsBlackboardMode(localPres.isBlackboard ?? false);
-      if (localPres.materialId) {
-        const localMat = await db.materials.get(localPres.materialId);
-        if (localMat) setPresentation((prev) => (sameMaterial(prev, localMat) ? prev : localMat));
+      // Read the local row on every pass only to preserve the offline fallback
+      // decision below. Apply it to React state once per course, never on every
+      // poll/realtime refresh; otherwise stale local data can visibly fight
+      // with the newer cloud page/material/blackboard state.
+      const localPres = await getLivePresentation(courseId);
+      const shouldSeedLocalPresentation = localPresentationSeededForRef.current !== courseId;
+      if (shouldSeedLocalPresentation) {
+        localPresentationSeededForRef.current = courseId;
+        if (localPres) {
+          setLiveState((prev) => (sameLivePresentation(prev, localPres) ? prev : localPres));
+          setIsBlackboardMode(localPres.isBlackboard ?? false);
+          if (localPres.materialId) {
+            const localMat = await db.materials.get(localPres.materialId);
+            if (localMat) setPresentation((prev) => (sameMaterial(prev, localMat) ? prev : localMat));
+          }
+        }
       }
-    }
 
-    const localMats = await getCourseMaterials(courseId);
+      const localMats = await getCourseMaterials(courseId);
     if (localMats.length > 0) {
       const sorted = [...localMats].sort((a, b) => (a.presentationOrder ?? 0) - (b.presentationOrder ?? 0));
       setMaterials((prev) => (sameMaterials(prev, sorted) ? prev : sorted));
@@ -293,10 +409,10 @@ export default function TrainerLiveClassroom() {
             await db.materials.put(mappedMat);
           }
         } else setPresentation(null);
-      } else if (!localPres) {
-        // Cloud has no live_presentations row (offline, RLS, or a failed
-        // insert). Only clear the screen when there is no local Dexie copy
-        // either; otherwise keep showing it.
+      } else if (!livePresErr) {
+        // A successful cloud query with no row means the presentation was
+        // cleared. Preserve the local fallback only when the cloud query
+        // itself failed (offline/RLS), not when the cloud confirms no row.
         setLiveState(null);
         setIsBlackboardMode(false);
         setPresentation(null);
@@ -336,7 +452,12 @@ export default function TrainerLiveClassroom() {
         permsMap[s.user_id as string] = { can_audio: (s.can_audio as boolean) ?? (s.allowed as boolean) ?? false, can_video: (s.can_video as boolean) ?? false };
       });
       setSpeakerPerms((prev) => (sameJson(prev, permsMap) ? prev : permsMap));
-    } catch (err) { console.warn("Offline: Using local data for classroom"); }
+      } catch (err) {
+        console.warn("Offline: Using local data for classroom", err);
+      }
+    } finally {
+      fetchInFlightRef.current = false;
+    }
   }, [courseId, tenantId, currentUser.id]);
 
   useEffect(() => { fetchLiveData(); }, [fetchLiveData]);
@@ -375,52 +496,21 @@ export default function TrainerLiveClassroom() {
   // Priority: per-course URL stored in Supabase (courses.daily_room_url),
   // then a global VITE_DAILY_ROOM_URL fallback from .env. Mirrors the
   // trainee side exactly so both ends always land in the same room.
-  async function getDailyRoomUrl(): Promise<string | null> {
+  async function getDailyRoomUrl() {
     if (!courseId) return null;
-
     const cached = dailyRoomCache.get(courseId);
     if (cached) return cached;
-
     try {
-      // Use the tenant-scoped SECURITY DEFINER RPC instead of
-      // querying courses directly, which may be restricted by RLS.
-      const { data, error } = await supabase.rpc("fetch_courses", {
-        p_tenant_id: tenantId
-      });
-
-      if (error) {
-        console.error("[Trainer] fetch_courses RPC failed:", error.message, error.code ?? "");
-      } else {
-        const course = Array.isArray(data)
-          ? data.find((row: any) => String(row.id) === String(courseId))
-          : null;
-
-        const url = String(course?.daily_room_url || "").trim();
-
-        if (url) {
-          dailyRoomCache.set(courseId, url);
-          console.info("[Trainer] Daily room resolved through fetch_courses:", url);
-          return url;
-        }
-
-        console.error(
-          "[Trainer] Course not returned by fetch_courses or its daily_room_url is empty.",
-          { courseId, tenantId, returnedCourse: !!course }
-        );
-      }
-    } catch (error) {
-      console.error("[Trainer] Daily room RPC exception:", error);
+      const { data } = await supabase.from("courses").select("daily_room_url").eq("id", courseId).maybeSingle();
+      const url = ((data as any)?.daily_room_url as string) || "";
+      if (url) { dailyRoomCache.set(courseId, url); return url; }
+    } catch {}
+    const envUrl = (import.meta.env as any).VITE_DAILY_ROOM_URL || "";
+    if (envUrl) return envUrl;
+    if (!dailyRoomWarned) {
+      dailyRoomWarned = true;
+      console.warn("[Trainer] No Daily room configured for this course — set courses.daily_room_url (SQL) or VITE_DAILY_ROOM_URL (.env). Voice/video stay off; slides still work.");
     }
-
-    const envUrl = String(
-      (import.meta.env as any).VITE_DAILY_ROOM_URL || ""
-    ).trim();
-
-    if (envUrl) {
-      console.info("[Trainer] Using VITE_DAILY_ROOM_URL fallback:", envUrl);
-      return envUrl;
-    }
-
     return null;
   }
 
@@ -461,12 +551,12 @@ export default function TrainerLiveClassroom() {
     try { const n = !isCamOn; await daily!.setLocalVideo(n); setIsCamOn(n); } catch (e) {}
   }
 
-  /* -- Screen share (Teams-style) -- Uses Daily's native screen-share
+  /* ── Screen share (Teams-style) ── Uses Daily's native screen-share
      API: daily.startScreenShare() asks the browser for a screen/window/tab
      via getDisplayMedia and broadcasts the track to everyone in the room.
      The track-started/stopped Daily events keep our local state in sync,
      including when the trainer clicks the browser's own "Stop sharing"
-     bar — so isSharing / screenShareStream always reflect reality. -- */
+     bar — so isSharing / screenShareStream always reflect reality. ── */
   async function startScreenShare() {
     if (!daily) return;
     const ok = await ensureJoined();
@@ -677,7 +767,7 @@ export default function TrainerLiveClassroom() {
     localStorage.removeItem("currentUser"); localStorage.removeItem("authToken"); localStorage.removeItem("adminDeviceId"); window.dispatchEvent(new Event("authStateChanged")); navigate("/login");
   }
 
-  /* -- Panel toggles -- On phones the chat drawer and the controls drawer
+  /* ── Panel toggles ── On phones the chat drawer and the controls drawer
      share the screen edges, so opening the control sidebar closes the chat
      first: the two drawers can never stack on top of each other. On desktop
      all panels are static flex columns and cannot overlap at all. */
@@ -697,11 +787,11 @@ export default function TrainerLiveClassroom() {
   );
 
   /* Sidebar card + section title styles, shared by every control group. */
-  const cardStyle: React.CSSProperties = { background: C.card, borderRadius: "16px", padding: "12px", boxShadow: "0 1px 3px rgba(0,0,0,0.05)", border: "1px solid rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", gap: "10px", flexShrink: 0 };
+  const cardStyle: React.CSSProperties = { background: C.card, borderRadius: "14px", padding: "12px", boxShadow: "0 1px 3px rgba(0,0,0,0.05)", border: "1px solid rgba(0,0,0,0.04)", display: "flex", flexDirection: "column", gap: "10px", flexShrink: 0 };
   const sectionTitleStyle: React.CSSProperties = { fontSize: "12px", color: C.textTertiary, textTransform: "uppercase", fontWeight: "700", letterSpacing: "0.6px", margin: 0 };
 
-  const iosBtnStyle: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", padding: "12px", border: "none", borderRadius: "20px", flex: 1, cursor: "pointer", transition: "transform 0.1s ease, opacity 0.2s ease", boxShadow: "0 1px 2px rgba(0,0,0,0.05)", WebkitTapHighlightColor: "transparent" };
-  const toolBtnStyle = (isActive: boolean): React.CSSProperties => ({ width: "44px", height: "44px", borderRadius: "16px", border: "none", background: isActive ? "rgba(103, 80, 164, 0.2)" : "transparent", color: isActive ? "#6750A4" : "#49454F", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.2s ease", flexShrink: 0 });
+  const iosBtnStyle: React.CSSProperties = { display: "flex", alignItems: "center", justifyContent: "center", padding: "10px", border: "none", borderRadius: "10px", flex: 1, cursor: "pointer", transition: "transform 0.1s ease, opacity 0.2s ease", boxShadow: "0 1px 2px rgba(0,0,0,0.05)", WebkitTapHighlightColor: "transparent" };
+  const toolBtnStyle = (isActive: boolean): React.CSSProperties => ({ width: "44px", height: "44px", borderRadius: "12px", border: "none", background: isActive ? "rgba(0, 165, 244, 0.2)" : "transparent", color: isActive ? "#00A5F4" : "#8E8E93", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "all 0.2s ease", flexShrink: 0 });
   const permBtnStyle = (): React.CSSProperties => ({ border: "none", padding: "4px 8px", borderRadius: "6px", fontSize: "11px", fontWeight: "600", cursor: "pointer" });
   const avBtnStyle: React.CSSProperties = { width: isMobile ? "44px" : "48px", height: isMobile ? "44px" : "48px", borderRadius: "50%", border: "none", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", transition: "transform 0.1s ease", WebkitTapHighlightColor: "transparent", flexShrink: 0 };
   /* FIX: drawingActiveTool removed — the canvas DrawingBlackboard receives
@@ -722,16 +812,7 @@ export default function TrainerLiveClassroom() {
     <div className="tlc-root" style={{ display: "flex", flexDirection: "column", background: C.bg, overflow: "hidden" }}>
       <style>{`@keyframes avspin { to { transform: rotate(360deg); } }
 @keyframes pulseDot { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
-.tlc-root { height: 100vh; height: 100dvh; width: 100%; font-family: 'Roboto', 'Roboto Flex', -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
-/* Screen-share must render upright. A mirrored shared screen (scaleX(-1))
-   inverts text and makes the content unreadable. Only the camera self-view
-   is mirrored (selfie convention). LiveClassView renders the shared screen
-   in a <video>; force it upright regardless of any mirror on generic tiles. */
-.tlc-root video[data-screen-share="true"],
-.tlc-root video[data-kind="screen"],
-.tlc-root .lcv-screen-share video,
-.tlc-root .screen-share-video,
-.tlc-root .screen-share-preview video { transform: none !important; -webkit-transform: none !important; }`}</style>
+.tlc-root { height: 100vh; height: 100dvh; width: 100%; }`}</style>
       <DailyAudio />
 
       {/* App Bar — white, logo + business identity left, trainer + controls right.
@@ -743,11 +824,13 @@ export default function TrainerLiveClassroom() {
             <img src={safeLogo} alt="Logo" style={{ width: 32, height: 32, borderRadius: 8, objectFit: "contain", background: "#FFFFFF", flexShrink: 0 }} />
           ) : (
             <div style={{ width: 32, height: 32, borderRadius: 8, background: C.medBlue, color: "#FFFFFF", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 800, flexShrink: 0 }}>
-              {(settings?.businessName || "S").charAt(0).toUpperCase()}
+              {(settings?.businessName || "").charAt(0).toUpperCase() || "•"}
             </div>
           )}
           <div style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
-            <h1 style={{ margin: 0, fontSize: "16px", fontWeight: "700", color: C.textPrimary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{settings?.businessName || "SmartPages"}</h1>
+            {settings?.businessName?.trim() ? (
+              <h1 title={settings.businessName} style={{ margin: 0, fontFamily: "Arial, Roboto, sans-serif", fontSize: "15px", fontWeight: "700", color: C.textPrimary, letterSpacing: "0.2px", lineHeight: 1.35, maxWidth: isMobile ? "min(48vw, 220px)" : "min(42vw, 420px)", overflow: "hidden", display: "-webkit-box", WebkitBoxOrient: "vertical", WebkitLineClamp: 2, overflowWrap: "anywhere" }}>{settings.businessName.trim()}</h1>
+            ) : null}
             {settings?.phone && !isMobile && (
               <a href={`tel:${settings.phone}`} style={{ fontSize: "12px", color: C.textTertiary, textDecoration: "none", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{settings.phone}</a>
             )}
@@ -789,7 +872,7 @@ export default function TrainerLiveClassroom() {
       </div>
 
       <div style={{ flex: 1, display: "flex", overflow: "hidden", position: "relative" }}>
-        {/* --- CONTROL SIDEBAR — a static rail on desktop (always part of the
+        {/* ═══ CONTROL SIDEBAR — a static rail on desktop (always part of the
             layout, never floating above the classroom) and a slide-in drawer
             on phones. ALL classroom controls live here: session, lesson
             pages, blackboard tools, raised hands, participants. */}
@@ -809,7 +892,7 @@ export default function TrainerLiveClassroom() {
           borderRight: `1px solid ${C.separator}`,
           transition: "flex 0.3s ease, padding 0.3s ease",
         }}>
-          {/* -- Session card -- */}
+          {/* ── Session card ── */}
           <div style={cardStyle}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <button onClick={() => navigate("/trainer")} style={{ background: "none", border: "none", color: C.medBlue, cursor: "pointer", display: "flex", alignItems: "center", padding: 0, gap: "4px", fontSize: "14px", fontWeight: "600" }}><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5"><polyline points="15 18 9 12 15 6"/></svg>Exit</button>
@@ -825,7 +908,7 @@ export default function TrainerLiveClassroom() {
             )}
           </div>
 
-          {/* -- Lesson card: current page, prev/next, blackboard toggle -- */}
+          {/* ── Lesson card: current page, prev/next, blackboard toggle ── */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Lesson</p>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", background: C.bg, borderRadius: "10px", padding: "8px 10px" }}>
@@ -862,30 +945,30 @@ export default function TrainerLiveClassroom() {
             </button>
           </div>
 
-          {/* -- Blackboard tools card — only while blackboard mode is on.
+          {/* ── Blackboard tools card — only while blackboard mode is on.
               The old tool strip under the canvas moved here so every
-              control lives in the sidebar. -- */}
+              control lives in the sidebar. ── */}
           {isBlackboardMode && (
             <div style={cardStyle}>
               <p style={sectionTitleStyle}>Blackboard Tools</p>
               <div style={{ display: "flex", gap: "8px" }}>
-                <button onClick={() => selectTool("pen")} title="Pen" style={{ ...toolBtnStyle(activeTool === "pen"), background: activeTool === "pen" ? "rgba(103, 80, 164, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg></button>
-                <button onClick={() => selectTool("eraser")} title="Eraser" style={{ ...toolBtnStyle(activeTool === "eraser"), background: activeTool === "eraser" ? "rgba(103, 80, 164, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 20H7L3 16C2.5 15.5 2.5 14.5 3 14L13 4L20 11L11 20"/></svg></button>
+                <button onClick={() => selectTool("pen")} title="Pen" style={{ ...toolBtnStyle(activeTool === "pen"), background: activeTool === "pen" ? "rgba(0, 165, 244, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg></button>
+                <button onClick={() => selectTool("eraser")} title="Eraser" style={{ ...toolBtnStyle(activeTool === "eraser"), background: activeTool === "eraser" ? "rgba(0, 165, 244, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M20 20H7L3 16C2.5 15.5 2.5 14.5 3 14L13 4L20 11L11 20"/></svg></button>
                 <button onClick={() => selectTool("text")} title="Text — name parts of the drawing" style={{ ...toolBtnStyle(activeTool === "text"), background: activeTool === "text" ? "rgba(175, 82, 222, 0.2)" : C.bg }}><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg></button>
               </div>
               {activeTool === "pen" && (
                 <>
                   <div style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
                     {PEN_COLORS.map((col) => (
-                      <button key={col} onClick={() => setPenColor(col)} title={col} style={{ width: 22, height: 22, borderRadius: "50%", border: penColor === col ? "2px solid #6750A4" : "2px solid rgba(0,0,0,0.08)", background: col, cursor: "pointer", padding: 0, flexShrink: 0 }} />
+                      <button key={col} onClick={() => setPenColor(col)} title={col} style={{ width: 22, height: 22, borderRadius: "50%", border: penColor === col ? "2px solid #00A5F4" : "2px solid rgba(0,0,0,0.08)", background: col, cursor: "pointer", padding: 0, flexShrink: 0 }} />
                     ))}
-                    <label title="Custom colour" style={{ position: "relative", width: 22, height: 22, borderRadius: "50%", overflow: "hidden", border: "2px solid rgba(0,0,0,0.08)", cursor: "pointer", flexShrink: 0, background: "conic-gradient(#FF3B30, #FF9F0A, #34C759, #6750A4, #AF52DE, #FF3B30)" }}>
+                    <label title="Custom colour" style={{ position: "relative", width: 22, height: 22, borderRadius: "50%", overflow: "hidden", border: "2px solid rgba(0,0,0,0.08)", cursor: "pointer", flexShrink: 0, background: "conic-gradient(#FF3B30, #FF9F0A, #34C759, #00A5F4, #AF52DE, #FF3B30)" }}>
                       <input type="color" value={penColor} onChange={(e) => setPenColor(e.target.value)} style={{ position: "absolute", inset: 0, opacity: 0, cursor: "pointer", width: "100%", height: "100%" }} />
                     </label>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                     <span style={{ fontSize: "11px", color: C.textTertiary, fontWeight: "600", width: 44 }}>Width</span>
-                    <input type="range" min="1" max="20" value={penWidth} onChange={(e) => setPenWidth(Number(e.target.value))} style={{ flex: 1, accentColor: "#6750A4" }} />
+                    <input type="range" min="1" max="20" value={penWidth} onChange={(e) => setPenWidth(Number(e.target.value))} style={{ flex: 1, accentColor: "#00A5F4" }} />
                     <span style={{ fontSize: "11px", fontWeight: "700", color: C.textPrimary, width: 20, textAlign: "right" }}>{penWidth}</span>
                   </div>
                 </>
@@ -893,7 +976,7 @@ export default function TrainerLiveClassroom() {
               {activeTool === "eraser" && (
                 <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                   <span style={{ fontSize: "11px", color: C.textTertiary, fontWeight: "600", width: 44 }}>Size</span>
-                  <input type="range" min="10" max="100" value={eraserSize} onChange={(e) => setEraserSize(Number(e.target.value))} style={{ flex: 1, accentColor: "#6750A4" }} />
+                  <input type="range" min="10" max="100" value={eraserSize} onChange={(e) => setEraserSize(Number(e.target.value))} style={{ flex: 1, accentColor: "#00A5F4" }} />
                   <span style={{ fontSize: "11px", fontWeight: "700", color: C.textPrimary, width: 20, textAlign: "right" }}>{eraserSize}</span>
                 </div>
               )}
@@ -919,7 +1002,7 @@ export default function TrainerLiveClassroom() {
             </div>
           )}
 
-          {/* -- Raised hands card -- */}
+          {/* ── Raised hands card ── */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Raised Hands ({raisedHands.length})</p>
             {raisedHands.length === 0 ? (
@@ -939,7 +1022,7 @@ export default function TrainerLiveClassroom() {
             )}
           </div>
 
-          {/* -- Participants card: per-learner mic / camera permissions -- */}
+          {/* ── Participants card: per-learner mic / camera permissions ── */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Participants ({activeLearners.length})</p>
             {activeLearners.length === 0 ? (
@@ -969,7 +1052,7 @@ export default function TrainerLiveClassroom() {
             )}
           </div>
 
-          {/* -- Lesson pages card -- */}
+          {/* ── Lesson pages card ── */}
           <div style={cardStyle}>
             <p style={sectionTitleStyle}>Lesson Pages ({materials.length})</p>
             <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: 230, overflowY: "auto" }}>
@@ -1082,11 +1165,11 @@ export default function TrainerLiveClassroom() {
           )}
         </div>
 
-        {/* -- Chat panel — desktop: a normal flex column AFTER the canvas, so
+        {/* ── Chat panel — desktop: a normal flex column AFTER the canvas, so
               it can never overlap the control sidebar (three static columns:
               sidebar | canvas | chat). Phones: a drawer over the canvas only
               (z 50, below the control drawer's z 70), and opening the control
-              sidebar closes the chat first. -- */}
+              sidebar closes the chat first. ── */}
         {isMobile && isChatOpen && (
           <div onClick={() => setIsChatOpen(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.35)", zIndex: 45 }} />
         )}
@@ -1111,7 +1194,7 @@ export default function TrainerLiveClassroom() {
           />
         </div>
 
-        {/* -- Floating "Open Chat" FAB when chat is collapsed -- */}
+        {/* ── Floating "Open Chat" FAB when chat is collapsed ── */}
         {!isChatOpen && (
           <button
             onClick={() => setIsChatOpen(true)}
@@ -1148,6 +1231,3 @@ export default function TrainerLiveClassroom() {
     </div>
   );
 }
-
-
-

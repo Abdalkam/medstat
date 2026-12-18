@@ -1,4 +1,3 @@
-
 import React, { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { supabase } from "../auth/supabase";
@@ -45,6 +44,11 @@ interface AssignmentSummary {
   created_at: string;
   status: string;
   passmark: number;
+  /* Question stats from content — which questions the system auto-marks
+     (trainer set "Auto-mark" in the builder) vs which the trainer marks. */
+  qTotal: number;
+  qAuto: number;
+  qManual: number;
 }
 
 interface SubCounts {
@@ -121,6 +125,27 @@ function formatDate(iso: string): string {
   } catch {
     return "";
   }
+}
+
+/* Count this module's questions and how many the trainer set to auto-mark.
+   Mirrors the defaults used by the builder: MCQ (single/multi) auto-marks
+   unless the trainer switched it off; short/essay default to trainer-marked. */
+function countQuestions(content: any): { total: number; auto: number; manual: number } {
+  const slides = content && Array.isArray(content.slides) ? content.slides : [];
+  let total = 0;
+  let auto = 0;
+  for (const s of slides) {
+    for (const b of Array.isArray(s?.blocks) ? s.blocks : []) {
+      if (!b || typeof b !== "object" || b.type !== "question") continue;
+      total += 1;
+      const autoMark =
+        typeof b.autoMark === "boolean"
+          ? b.autoMark
+          : b.kind === "single" || b.kind === "multi";
+      if (autoMark) auto += 1;
+    }
+  }
+  return { total, auto, manual: total - auto };
 }
 
 /* ================================ components =============================== */
@@ -236,6 +261,10 @@ export default function TrainerAssignments() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [clearingId, setClearingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  /* Which card has its two-step confirm armed, and for which action. Only
+     one card can be armed at a time. */
+  const [confirming, setConfirming] = useState<{ id: string; action: "clear" | "delete" } | null>(null);
   const [business, setBusiness] = useState<BusinessInfo>(
     () => readLocalBusiness() ?? { name: "", phone: "", logo: null }
   );
@@ -316,6 +345,7 @@ export default function TrainerAssignments() {
         const list: AssignmentSummary[] = (rows ?? []).map((row: any) => {
           const saved =
             row.data && typeof row.data === "object" ? row.data : {};
+          const counts = countQuestions(saved.content);
 
           return {
             id: row.id,
@@ -328,6 +358,9 @@ export default function TrainerAssignments() {
               "",
             status: saved.status ?? "published",
             passmark: Number(saved.passmark ?? 0),
+            qTotal: counts.total,
+            qAuto: counts.auto,
+            qManual: counts.manual,
           };
         });
 
@@ -412,13 +445,11 @@ export default function TrainerAssignments() {
     navigate("/");
   };
 
-  const clearResponses = async (assignmentId: string, title: string) => {
-    const ok = window.confirm(
-      `Delete every response for "${title || "this module"}"?\n\nUse this to remove test submissions. This cannot be undone.`
-    );
-
-    if (!ok) return;
-
+  /* Clear and delete confirm with an in-app two-step control on the card
+     (prompt + Yes/Cancel) instead of window.confirm: some builds wrap
+     confirm to auto-return false — the "CONFIRM SUPPRESSED" console line —
+     which would silently cancel the action with no feedback at all. */
+  const clearResponses = async (assignmentId: string) => {
     setClearingId(assignmentId);
     setError(null);
 
@@ -439,6 +470,47 @@ export default function TrainerAssignments() {
       setError(e?.message ?? "Could not clear responses.");
     } finally {
       setClearingId(null);
+      setConfirming(null);
+    }
+  };
+
+  /* Deleting a module removes it outright — the module row and every
+     submission against it (all tenants/legacy rows, not just the current
+     one). Submissions go first so the module row stays valid if the delete
+     fails halfway; the id is an unguessable UUID, so deleting by id alone
+     is safe. RLS on both tables scopes what the trainer may actually
+     remove. */
+  const deleteModule = async (assignmentId: string) => {
+    setDeletingId(assignmentId);
+    setError(null);
+
+    try {
+      const { error: subErr } = await supabase
+        .from("assignment_submissions")
+        .delete()
+        .eq("assignment_id", assignmentId);
+
+      if (subErr) throw subErr;
+
+      const { error: delErr } = await supabase
+        .from("assignments")
+        .delete()
+        .eq("id", assignmentId);
+
+      if (delErr) throw delErr;
+
+      setAssignments((prev) => prev.filter((a) => a.id !== assignmentId));
+
+      setSubCounts((prev) => {
+        const next = { ...prev };
+        delete next[assignmentId];
+        return next;
+      });
+    } catch (e: any) {
+      setError(e?.message ?? "Could not delete the module.");
+    } finally {
+      setDeletingId(null);
+      setConfirming(null);
     }
   };
 
@@ -454,6 +526,9 @@ export default function TrainerAssignments() {
     },
     { subs: 0, graded: 0, pending: 0 }
   );
+
+  const totalAuto = assignments.reduce((n, a) => n + a.qAuto, 0);
+  const totalManual = assignments.reduce((n, a) => n + a.qManual, 0);
 
   const firstPendingId =
     assignments.find((a) => (subCounts[a.id]?.pending ?? 0) > 0)?.id ?? null;
@@ -525,6 +600,7 @@ export default function TrainerAssignments() {
               { label: "Modules", value: assignments.length, color: C.blue },
               { label: "Submissions", value: totals.subs, color: C.purple },
               { label: "To mark", value: totals.pending, color: C.orange },
+              { label: "Auto-marked Qs", value: totalAuto, color: C.green },
             ].map((s) => (
               <div
                 key={s.label}
@@ -627,8 +703,9 @@ export default function TrainerAssignments() {
             <div style={{ ...TS.headline, fontSize: 18 }}>No Modules Yet</div>
 
             <div style={{ ...TS.body, color: C.sub, maxWidth: 420 }}>
-              Create your first module for this course. Add slides, media and questions in the
-              assignment builder — trainees unlock each module in order.
+              Create your first module for this course. Add slides, media and questions with their
+              answer keys in the assignment builder — you choose which questions the system
+              auto-marks and which you mark yourself. Trainees unlock each module in order.
             </div>
 
             <button
@@ -642,11 +719,16 @@ export default function TrainerAssignments() {
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
             {assignments.map((a) => {
               const c = subCounts[a.id] ?? { total: 0, graded: 0, pending: 0 };
+              const confirmingThis = confirming?.id === a.id ? confirming : null;
+              const busy = confirmingThis?.action === "delete" ? deletingId === a.id : clearingId === a.id;
 
               return (
                 <div
                   key={a.id}
-                  onClick={() => navigate(`/trainer/assignments/${courseId}/${a.id}`)}
+                  onClick={() => {
+                    setConfirming(null);
+                    navigate(`/trainer/assignments/${courseId}/${a.id}`);
+                  }}
                   onMouseEnter={(e) => {
                     e.currentTarget.style.borderColor = "rgba(0,122,255,0.45)";
                     e.currentTarget.style.boxShadow = "0 2px 4px rgba(0,0,0,0.05), 0 16px 40px rgba(0,0,0,0.10)";
@@ -711,6 +793,20 @@ export default function TrainerAssignments() {
                     <div style={{ display: "flex", gap: 16, marginTop: 9, alignItems: "center", flexWrap: "wrap" }}>
                       <span style={{ ...TS.caption, color: C.sub }}>{formatDate(a.created_at)}</span>
 
+                      {a.qTotal > 0 && (
+                        <>
+                          <MetaDot color={C.green}>
+                            {a.qAuto} auto-marked
+                          </MetaDot>
+
+                          {a.qManual > 0 && (
+                            <MetaDot color={C.blue}>
+                              {a.qManual} you mark
+                            </MetaDot>
+                          )}
+                        </>
+                      )}
+
                       {c.total > 0 ? (
                         <>
                           <MetaDot color={C.purple}>
@@ -726,41 +822,90 @@ export default function TrainerAssignments() {
                     </div>
                   </div>
 
-                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
-                    {c.total > 0 && (
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    {confirmingThis ? (
                       <>
+                        <span style={{ ...TS.caption, color: C.sub, whiteSpace: "nowrap" }}>
+                          {confirmingThis.action === "delete"
+                            ? "Delete this module and all its submissions?"
+                            : "Delete every response for this module?"}
+                        </span>
+
                         <button
-                          style={{ ...ghostBtn, color: C.red, background: "rgba(255,59,48,0.08)" }}
-                          disabled={clearingId === a.id}
+                          style={{ ...ghostBtn, color: "#fff", background: C.red }}
+                          disabled={busy}
                           onClick={(e) => {
                             e.stopPropagation();
-                            clearResponses(a.id, a.title);
+                            if (confirmingThis.action === "delete") deleteModule(a.id);
+                            else clearResponses(a.id);
                           }}
                         >
-                          {clearingId === a.id ? "Clearing…" : "Clear"}
+                          {busy
+                            ? confirmingThis.action === "delete"
+                              ? "Deleting…"
+                              : "Clearing…"
+                            : confirmingThis.action === "delete"
+                              ? "Yes, delete"
+                              : "Yes, clear"}
                         </button>
 
                         <button
-                          style={outlineBtn}
+                          style={ghostBtn}
                           onClick={(e) => {
                             e.stopPropagation();
-                            navigate(`/trainer/submissions/${a.id}`);
+                            setConfirming(null);
                           }}
                         >
-                          Mark{c.pending > 0 ? ` (${c.pending})` : ""}
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        {c.total > 0 && (
+                          <>
+                            <button
+                              style={{ ...ghostBtn, color: C.red, background: "rgba(255,59,48,0.08)" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setConfirming({ id: a.id, action: "clear" });
+                              }}
+                            >
+                              Clear
+                            </button>
+
+                            <button
+                              style={outlineBtn}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigate(`/trainer/submissions/${a.id}`);
+                              }}
+                            >
+                              Mark{c.pending > 0 ? ` (${c.pending})` : ""}
+                            </button>
+                          </>
+                        )}
+
+                        <button
+                          style={ghostBtn}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            navigate(`/trainer/assignment-builder/${courseId}/${a.id}`);
+                          }}
+                        >
+                          Edit
+                        </button>
+
+                        <button
+                          style={{ ...ghostBtn, color: C.red, background: "rgba(255,59,48,0.08)" }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirming({ id: a.id, action: "delete" });
+                          }}
+                        >
+                          Delete
                         </button>
                       </>
                     )}
-
-                    <button
-                      style={ghostBtn}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        navigate(`/trainer/assignment-builder/${courseId}/${a.id}`);
-                      }}
-                    >
-                      Edit
-                    </button>
                   </div>
                 </div>
               );

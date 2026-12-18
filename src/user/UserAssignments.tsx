@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import React, { useEffect, useRef, useState } from "react";
+import { useNavigate, useParams } from "react-router-dom";
 import { supabase } from "../auth/supabase";
 
 /* ============================== design tokens ============================= */
@@ -14,14 +14,13 @@ const C = {
   green: "#34C759",
   orange: "#FF9F0A",
   red: "#FF3B30",
-  purple: "#AF52DE",
 };
 
 const FONT =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  'Calibri, Carlito, "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif';
 
 const TS = {
-  largeTitle: { fontSize: 28, fontWeight: 700, letterSpacing: -0.6 } as React.CSSProperties,
+  title: { fontSize: 20, fontWeight: 700, letterSpacing: -0.3 } as React.CSSProperties,
   headline: { fontSize: 16, fontWeight: 600 } as React.CSSProperties,
   body: { fontSize: 15, fontWeight: 400 } as React.CSSProperties,
   caption: { fontSize: 13, fontWeight: 500 } as React.CSSProperties,
@@ -33,35 +32,34 @@ const TS = {
   } as React.CSSProperties,
 };
 
-const SHADOW = "0 1px 2px rgba(0,0,0,0.04), 0 12px 32px rgba(0,0,0,0.06)";
+const SHADOW = "0 1px 2px rgba(0,0,0,0.04), 0 8px 20px rgba(0,0,0,0.05)";
+const CARD: React.CSSProperties = {
+  background: C.card,
+  border: `1px solid ${C.sep}`,
+  borderRadius: 6,
+  boxShadow: SHADOW,
+  width: "100%",
+  boxSizing: "border-box",
+};
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /* ================================= types ================================== */
 
-interface UserAssignment {
+type ModuleState = "new" | "awaiting" | "graded";
+
+interface ModuleVM {
   id: string;
   title: string;
   description: string;
-  created_at: string;
-  status: string;
   passmark: number;
-  course_id?: string | null;
-  /* Trainer-set unlock rule, stored in the content jsonb by the builder:
-     undefined/"completed" = next module opens after marking;
-     "any" = next module opens as soon as the trainee submits. */
-  content?: { unlockNext?: string } | null;
-}
-
-interface CourseInfo {
-  id: string;
-  title: string;
-}
-
-interface SubmissionRow {
-  id: string;
-  assignment_id: string;
-  submitted_at: string | null;
-  graded_at: string | null;
+  questions: number;
+  locked: boolean;
+  unlockHint?: string;
+  state: ModuleState;
   grade: number | null;
+  submittedAt: string | null;
+  isNext: boolean;
 }
 
 interface BusinessInfo {
@@ -70,56 +68,6 @@ interface BusinessInfo {
   logo: string | null;
 }
 
-type ModuleState = "graded" | "pending" | "locked" | "open";
-
-/* ================================= icons ================================== */
-
-const IconChevronLeft = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M15 18l-6-6 6-6" />
-  </svg>
-);
-
-const IconLock = () => (
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <rect x="4.5" y="11" width="15" height="9.5" rx="2.5" />
-    <path d="M8 11V8a4 4 0 0 1 8 0v3" />
-  </svg>
-);
-
-const IconCheck = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M20 6L9 17l-5-5" />
-  </svg>
-);
-
-const IconClock = () => (
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <circle cx="12" cy="12" r="9" />
-    <path d="M12 7v5l3 2" />
-  </svg>
-);
-
-const IconCross = () => (
-  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M18 6L6 18" />
-    <path d="M6 6l12 12" />
-  </svg>
-);
-
-const IconPhone = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M22 16.92v2a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 3.18 2 2 0 0 1 4.06 1h2a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L7.09 8.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z" />
-  </svg>
-);
-
-const IconBook = () => (
-  <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
-  </svg>
-);
-
 /* ================================ helpers ================================= */
 
 function readLocalBusiness(): BusinessInfo | null {
@@ -127,11 +75,7 @@ function readLocalBusiness(): BusinessInfo | null {
     const raw = localStorage.getItem("localBusinessSettings");
     if (!raw) return null;
     const o = JSON.parse(raw);
-    return {
-      name: o.businessName ?? o.business_name ?? "",
-      phone: o.phone ?? "",
-      logo: o.logo ?? null,
-    };
+    return { name: o.businessName ?? o.business_name ?? "", phone: o.phone ?? "", logo: o.logo ?? null };
   } catch {
     return null;
   }
@@ -174,10 +118,132 @@ function initialOf(name: string): string {
   return (name || "?").trim().charAt(0).toUpperCase();
 }
 
-/* ============================== app bar (shared) =========================== */
+function docOf(m: any): Record<string, any> {
+  return m?.data && typeof m.data === "object" ? m.data : {};
+}
 
-function UserAppBar({ business, userName }: { business: BusinessInfo; userName: string }) {
-  const navigate = useNavigate();
+/* "any" = submitting the module unlocks the next one; anything else (or
+   unset) = the trainer must mark it first. Same rule as the taker's
+   pickNextModule, so the list and the auto-pick always agree. */
+function unlockRuleOf(doc: any): string | undefined {
+  if (typeof doc?.unlockNext === "string") return doc.unlockNext;
+  if (doc?.content && typeof doc.content === "object" && typeof doc.content.unlockNext === "string") {
+    return doc.content.unlockNext;
+  }
+  return undefined;
+}
+
+function questionCount(doc: any): number {
+  const c = doc?.content;
+  if (!c || !Array.isArray(c.slides)) return 0;
+  let n = 0;
+  for (const s of c.slides) {
+    if (Array.isArray(s?.blocks)) {
+      for (const b of s.blocks) if (b?.type === "question") n++;
+    }
+  }
+  return n;
+}
+
+/* PostgREST hides a missing (or role-invisible) column behind a cryptic
+   "Could not find the 'x' column ... in the schema cache" message — point
+   the trainee at the SQL file that adds the submission columns. */
+function schemaHint(msg: string): string {
+  return /could not find the .* column/i.test(msg)
+    ? `${msg} — run setup_submissions.sql (it adds the missing columns).`
+    : msg;
+}
+
+/* The list view of the course's modules: status + lock per module and the
+   Start/Continue pick, mirroring the taker's pickNextModule exactly (first
+   unlocked module without a submission, else the first awaiting marks, else
+   the first module — everything done keeps the review reachable). */
+function buildList(all: any[], latest: Record<string, any>): ModuleVM[] {
+  const rows = all.map((m, i) => {
+    const sub = latest[m.id] ?? null;
+    let locked = false;
+    let unlockHint: string | undefined;
+    if (i > 0) {
+      const prev = all[i - 1];
+      const prevSub = latest[prev.id];
+      if (!prevSub) {
+        locked = true;
+        unlockHint = `Finish module ${i} to unlock this one`;
+      } else {
+        const unlock = unlockRuleOf(docOf(prev));
+        if (unlock === "any" ? !prevSub.submitted_at : !prevSub.graded_at) {
+          locked = true;
+          unlockHint =
+            unlock === "any"
+              ? `Submit module ${i} to unlock this one`
+              : `Module ${i} unlocks once your trainer has marked it`;
+        }
+      }
+    }
+    return { m, sub, locked, unlockHint };
+  });
+
+  let nextIdx = -1;
+  let pendingIdx = -1;
+  rows.forEach((r, i) => {
+    if (r.locked) return;
+    if (!r.sub) {
+      if (nextIdx < 0) nextIdx = i;
+    } else if (r.sub.submitted_at && !r.sub.graded_at) {
+      if (pendingIdx < 0) pendingIdx = i;
+    }
+  });
+  const pickIdx = nextIdx >= 0 ? nextIdx : pendingIdx >= 0 ? pendingIdx : 0;
+
+  return rows.map((r, i) => {
+    const doc = docOf(r.m);
+    const state: ModuleState = !r.sub ? "new" : r.sub.graded_at ? "graded" : "awaiting";
+    return {
+      id: String(r.m.id),
+      title: typeof doc.title === "string" && doc.title ? doc.title : "Untitled module",
+      description: typeof doc.description === "string" ? doc.description : "",
+      passmark: typeof doc.passmark === "number" ? doc.passmark : 0,
+      questions: questionCount(doc),
+      locked: r.locked,
+      unlockHint: r.unlockHint,
+      state,
+      grade: typeof r.sub?.grade === "number" ? r.sub.grade : null,
+      submittedAt: r.sub?.submitted_at ?? null,
+      isNext: rows.length > 0 && i === pickIdx,
+    };
+  });
+}
+
+/* ================================= icons ================================== */
+
+const IconChevronLeft = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M15 18l-6-6 6-6" />
+  </svg>
+);
+
+const IconCheck = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M20 6L9 17l-5-5" />
+  </svg>
+);
+
+const IconLock = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <rect x="3" y="11" width="18" height="11" rx="2" />
+    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+  </svg>
+);
+
+const IconPhone = () => (
+  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M22 16.92v2a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 3.18 2 2 0 0 1 4.06 1h2a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L7.09 8.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z" />
+  </svg>
+);
+
+/* ================================ app bar ================================= */
+
+function AppBar({ business, userName, onBack }: { business: BusinessInfo; userName: string; onBack: () => void }) {
   return (
     <div
       style={{
@@ -192,7 +258,7 @@ function UserAppBar({ business, userName }: { business: BusinessInfo; userName: 
     >
       <div style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 20px", width: "100%", boxSizing: "border-box" }}>
         <button
-          onClick={() => navigate(-1)}
+          onClick={onBack}
           title="Back"
           style={{
             width: 36,
@@ -271,79 +337,73 @@ function UserAppBar({ business, userName }: { business: BusinessInfo; userName: 
   );
 }
 
-/* ================================== pills ================================== */
+/* ============================== status chip =============================== */
 
-function Pill({
-  tone,
-  label,
-  icon,
-  filled,
-}: {
-  tone: "green" | "orange" | "gray" | "blue" | "red";
-  label: string;
-  icon?: React.ReactNode;
-  filled?: boolean;
-}) {
-  const palette = {
-    green: { bg: "rgba(52,199,89,0.14)", fg: "#1E8E4A" },
-    orange: { bg: "rgba(255,159,10,0.16)", fg: "#9a5b00" },
-    gray: { bg: "rgba(142,142,147,0.16)", fg: "#636366" },
-    blue: { bg: C.blue, fg: "#FFFFFF" },
-    red: { bg: "rgba(255,59,48,0.12)", fg: C.red },
-  }[tone];
+function StatusChip({ vm }: { vm: ModuleVM }) {
+  let bg = "rgba(0,122,255,0.12)";
+  let fg = C.blue;
+  let label: string;
 
-  const base: React.CSSProperties = filled
-    ? { background: palette.bg, color: palette.fg, boxShadow: "0 4px 14px rgba(0,122,255,0.28)" }
-    : { background: palette.bg, color: palette.fg };
+  if (vm.locked) {
+    bg = C.bg;
+    fg = C.sub;
+    label = "Locked";
+  } else if (vm.state === "awaiting") {
+    bg = "rgba(255,159,10,0.14)";
+    fg = "#8a5300";
+    label = "Waiting for marks";
+  } else if (vm.state === "graded") {
+    const passed = vm.passmark > 0 && vm.grade != null ? vm.grade >= vm.passmark : true;
+    bg = passed ? "rgba(52,199,89,0.16)" : "rgba(255,59,48,0.10)";
+    fg = passed ? "#1E8E4A" : C.red;
+    label = vm.passmark > 0 ? (passed ? "Passed" : "Below pass mark") : "Marked";
+    if (vm.grade != null) label += ` · ${vm.grade}%`;
+  } else if (vm.isNext) {
+    label = "Up next";
+  } else {
+    bg = C.bg;
+    fg = C.sub;
+    label = "Not started";
+  }
 
   return (
     <span
       style={{
         display: "inline-flex",
         alignItems: "center",
-        gap: 6,
+        borderRadius: 999,
+        padding: "3px 10px",
         fontSize: 12,
         fontWeight: 700,
-        padding: "7px 13px",
-        borderRadius: 999,
+        background: bg,
+        color: fg,
         whiteSpace: "nowrap",
-        ...base,
+        flexShrink: 0,
       }}
     >
-      {icon}
       {label}
     </span>
   );
 }
 
-/* ================================== page =================================== */
+/* ================================== page ================================== */
 
 export default function UserAssignments() {
   const navigate = useNavigate();
-  const location = useLocation();
-  const params = useParams<{ courseId?: string; course_id?: string }>();
-  // Course id can come from the route (:courseId / :course_id) or the query (?courseId= / ?course=).
-  const courseId = useMemo(() => {
-    const q = new URLSearchParams(location.search);
-    return (
-      params.courseId ??
-      params.course_id ??
-      q.get("courseId") ??
-      q.get("course") ??
-      undefined
-    );
-  }, [params.courseId, params.course_id, location.search]);
+  const params = useParams<{ courseId?: string }>();
+  const routeCourseId = params.courseId;
 
-  const [assignments, setAssignments] = useState<UserAssignment[]>([]);
-  const [courses, setCourses] = useState<CourseInfo[]>([]);
-  const [activeCourseId, setActiveCourseId] = useState<string | null>(courseId ?? null);
-  const [submissions, setSubmissions] = useState<Record<string, SubmissionRow>>({});
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [userName, setUserName] = useState("Trainee");
   const [business, setBusiness] = useState<BusinessInfo>(
     () => readLocalBusiness() ?? { name: "", phone: "", logo: null }
   );
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+  const [modules, setModules] = useState<ModuleVM[]>([]);
+
+  /* Marks can arrive while the trainee is away from the tab; re-check when
+     the window regains focus so chips and lock states stay current. */
+  const loadRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const raw = localStorage.getItem("currentUser");
@@ -360,27 +420,24 @@ export default function UserAssignments() {
     }
     const tenantId = readTenantId(user);
     const uid = readUserId(user);
-    if (!tenantId) {
-      setError(
-        "Your sign-in record is missing its tenant. Please sign out and sign in again."
-      );
-      setLoading(false);
-      return;
-    }
-    if (!uid) {
-      setError(
-        "Your sign-in record is missing a user id. Please sign out and sign in again."
-      );
-      setLoading(false);
-      return;
-    }
     setUserName(displayName(user));
+    if (!uid) {
+      setErr("Your sign-in record is missing a user id. Please sign out and sign in again.");
+      setLoading(false);
+      return;
+    }
+    // Module DISCOVERY is tenant-scoped (only opening a module by its
+    // unguessable id works cross-tenant, inside the taker) — so listing
+    // requires a tenant.
+    if (!tenantId) {
+      setErr("No modules have been shared with you yet — ask your trainer to publish one.");
+      setLoading(false);
+      return;
+    }
 
     let cancelled = false;
-    setLoading(true);
-    setError(null);
 
-    (async () => {
+    const load = async () => {
       try {
         const { data: bs } = await supabase
           .from("business_settings")
@@ -389,11 +446,7 @@ export default function UserAssignments() {
           .maybeSingle();
         if (cancelled) return;
         if (bs) {
-          const mapped: BusinessInfo = {
-            name: bs.business_name ?? "",
-            phone: bs.phone ?? "",
-            logo: bs.logo ?? null,
-          };
+          const mapped: BusinessInfo = { name: bs.business_name ?? "", phone: bs.phone ?? "", logo: bs.logo ?? null };
           setBusiness(mapped);
           try {
             localStorage.setItem("localBusinessSettings", JSON.stringify(mapped));
@@ -402,488 +455,240 @@ export default function UserAssignments() {
           }
         }
 
-        // Modules for the tenant — narrowed to one course when the URL carries one.
-        // Assignments use the JSONB document schema:
-        // id, tenant_id, course_id, assignment_id, data, updated_at.
-        const cols = "id, tenant_id, course_id, assignment_id, data, updated_at";
-        const { data: rows, error: aerr } = courseId
-          ? await supabase
-              .from("assignments")
-              .select(cols)
-              .eq("tenant_id", tenantId)
-              .eq("course_id", courseId)
-              .order("updated_at", { ascending: true })
-          : await supabase
-              .from("assignments")
-              .select(cols)
-              .eq("tenant_id", tenantId)
-              .order("updated_at", { ascending: true });
+        const { data: mods, error: merr } = await supabase
+          .from("assignments")
+          .select("id, tenant_id, course_id, assignment_id, data, updated_at")
+          .eq("tenant_id", tenantId)
+          .order("updated_at", { ascending: true });
         if (cancelled) return;
-        if (aerr) {
-          setError(aerr.message);
-          setLoading(false);
-          return;
-        }
-        // Extract assignment fields from the JSONB data object.
-        // The builder stores unlockNext at the document top level;
-        // older rows kept it inside content.
-        const list: UserAssignment[] = (rows ?? []).map((row: any) => {
-          const doc =
-            row.data && typeof row.data === "object" ? row.data : {};
+        if (merr) throw merr;
 
-          const unlockNext =
-            typeof doc.unlockNext === "string"
-              ? doc.unlockNext
-              : doc.content && typeof doc.content === "object" &&
-                  typeof doc.content.unlockNext === "string"
-                ? doc.content.unlockNext
-                : undefined;
-
-          return {
-            id: row.id,
-            title: typeof doc.title === "string" ? doc.title : "",
-            description:
-              typeof doc.description === "string" ? doc.description : "",
-            created_at: row.updated_at || doc.createdAt || "",
-            status: typeof doc.status === "string" ? doc.status : "published",
-            passmark: typeof doc.passmark === "number" ? doc.passmark : 0,
-            course_id: row.course_id ?? null,
-            content: { unlockNext },
-          };
-        });
-        setAssignments(list);
-
-        // Derive the course list from the modules and fetch friendly titles.
-        // The courses table is used if readable; otherwise titles fall back.
-        const courseIds = Array.from(
-          new Set(list.map((a) => String(a.course_id ?? "")).filter(Boolean))
-        );
-        const titles: Record<string, string> = {};
-        if (courseIds.length > 0) {
-          try {
-            const { data: crows } = await supabase
-              .from("courses")
-              .select("*")
-              .eq("tenant_id", tenantId);
-            if (cancelled) return;
-            for (const c of (crows ?? []) as any[]) {
-              const cid = String(c?.id ?? "");
-              if (!cid) continue;
-              titles[cid] = c.title ?? c.name ?? c.course_name ?? c.course_title ?? "Course";
-            }
-          } catch {
-            /* courses table not readable — titles fall back to "Course" */
-          }
-        }
-        if (cancelled) return;
-        setCourses(courseIds.map((id) => ({ id, title: titles[id] ?? "Course" })));
-        if (courseId) setActiveCourseId(courseId);
-        else setActiveCourseId((prev) => prev ?? courseIds[0] ?? null);
-
-        const { data: subs } = await supabase
+        const { data: subs, error: serr } = await supabase
           .from("assignment_submissions")
-          .select("id, assignment_id, submitted_at, graded_at, grade")
+          .select("assignment_id, submitted_at, graded_at, grade")
           .eq("user_id", uid);
         if (cancelled) return;
-        const map: Record<string, SubmissionRow> = {};
+        if (serr) throw serr;
+
+        // Latest submission per module.
+        const latest: Record<string, any> = {};
         for (const s of (subs ?? []) as any[]) {
-          const existing = map[s.assignment_id];
-          if (!existing || (s.submitted_at ?? "") > (existing.submitted_at ?? "")) {
-            map[s.assignment_id] = s as SubmissionRow;
-          }
+          const ex = latest[s.assignment_id];
+          if (!ex || (s.submitted_at ?? "") > (ex.submitted_at ?? "")) latest[s.assignment_id] = s;
         }
-        setSubmissions(map);
+
+        const all = (mods ?? []) as any[];
+        // The route is course-scoped, but stay tolerant: a junk or stale
+        // courseId (or one whose modules were never tagged with it) falls
+        // back to the tenant's first course — the exact default the taker's
+        // auto-pick uses, so both screens agree on what opens next.
+        let courseMods =
+          routeCourseId && UUID_RE.test(routeCourseId)
+            ? all.filter((m) => String(m.course_id ?? "") === routeCourseId)
+            : [];
+        if (courseMods.length === 0) {
+          const firstCourse = Array.from(new Set(all.map((m) => String(m.course_id ?? "")).filter(Boolean)))[0];
+          courseMods = firstCourse ? all.filter((m) => String(m.course_id ?? "") === firstCourse) : all;
+        }
+
+        setModules(buildList(courseMods, latest));
       } catch (e: any) {
-        if (!cancelled) setError(e?.message ?? "Failed to load your modules.");
+        if (!cancelled) setErr(schemaHint(String(e?.message ?? "Failed to load your modules.")));
       } finally {
         if (!cancelled) setLoading(false);
       }
-    })();
+    };
+
+    loadRef.current = () => {
+      void load();
+    };
+    void load();
 
     return () => {
       cancelled = true;
     };
-  }, [courseId, navigate]);
+  }, [routeCourseId, navigate]);
 
-  // When the page loads every tenant module (no course in the URL), show one
-  // course at a time; sequential unlocking then applies within that course.
-  const visible = useMemo(
-    () =>
-      activeCourseId
-        ? assignments.filter((a) => (a.course_id ?? "") === activeCourseId)
-        : assignments,
-    [assignments, activeCourseId]
-  );
+  useEffect(() => {
+    const onFocus = () => loadRef.current?.();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
 
-  const isLocked = (index: number): boolean => {
-    if (index === 0) return false;
-    const prev = visible[index - 1];
-    const prevSub = submissions[prev.id];
-    if (!prevSub) return true;
-    // The trainer picks the rule per module in the builder:
-    // "any" = the next module opens as soon as this one is submitted,
-    // even with skipped questions. Otherwise marking is required.
-    if (prev.content?.unlockNext === "any") return !prevSub.submitted_at;
-    return !prevSub.graded_at;
-  };
+  const completed = modules.filter((m) => m.state === "graded").length;
 
-  const rows = visible.map((a, i) => {
-    const sub = submissions[a.id] ?? null;
-    let state: ModuleState;
-    if (isLocked(i)) state = "locked";
-    else if (sub && sub.graded_at) state = "graded";
-    else if (sub && sub.submitted_at) state = "pending";
-    else state = "open";
-    return { a, state, sub, index: i };
-  });
+  const openModule = (id: string) => navigate(`/user/assignment-taker/${id}`);
 
-  const completed = rows.filter((r) => r.state === "graded").length;
-  const inReview = rows.filter((r) => r.state === "pending").length;
-  const lockedCount = rows.filter((r) => r.state === "locked").length;
-  const total = rows.length;
-  const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
+  /* --------------------------------- render --------------------------------- */
 
-  const nextUp = rows.find((r) => r.state === "open") ?? null;
+  if (loading) {
+    return (
+      <div style={{ width: "100%", minHeight: "100vh", background: C.bg, fontFamily: FONT, display: "flex", alignItems: "center", justifyContent: "center", color: C.sub, fontSize: 15 }}>
+        Loading modules…
+      </div>
+    );
+  }
 
-  // Course picker only appears when the URL carries no course and there is
-  // more than one course to choose from.
-  const chipsRow = courseId ? [] : courses.length > 1 ? courses : [];
-  const activeCourse = courses.find((c) => c.id === activeCourseId) ?? null;
-  const activeCourseTitle =
-    activeCourse && activeCourse.title !== "Course" ? activeCourse.title : null;
+  if (err) {
+    return (
+      <div style={{ width: "100%", minHeight: "100vh", background: C.bg, fontFamily: FONT }}>
+        <AppBar business={business} userName={userName} onBack={() => navigate("/user")} />
+        <div style={{ padding: "48px 24px", textAlign: "center" }}>
+          <div style={{ ...TS.headline, color: C.red, marginBottom: 8 }}>Could not load your modules</div>
+          <div style={{ ...TS.body, color: C.sub, maxWidth: 460, margin: "0 auto" }}>{err}</div>
+          <button
+            onClick={() => navigate("/user")}
+            style={{
+              marginTop: 18,
+              background: C.blue,
+              color: "#fff",
+              border: "none",
+              borderRadius: 12,
+              padding: "11px 20px",
+              fontSize: 14,
+              fontWeight: 700,
+              fontFamily: FONT,
+              cursor: "pointer",
+            }}
+          >
+            Go back
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div style={{ width: "100%", minHeight: "100vh", background: C.bg, fontFamily: FONT, color: C.text }}>
-      <UserAppBar business={business} userName={userName} />
+      <AppBar business={business} userName={userName} onBack={() => navigate("/user")} />
 
-      <div style={{ padding: "28px clamp(20px, 4vw, 40px) 80px" }}>
-        {/* ------------------------------- Heading ------------------------------ */}
-        <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>My learning path</div>
-        <h1
-          style={{
-            ...TS.largeTitle,
-            margin: 0,
-            marginBottom: chipsRow.length > 0 || activeCourseTitle ? 12 : 20,
-          }}
-        >
-          Modules
-        </h1>
-
-        {chipsRow.length > 0 && (
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 18 }}>
-            {chipsRow.map((c) => {
-              const active = c.id === activeCourseId;
-              return (
-                <button
-                  key={c.id}
-                  onClick={() => setActiveCourseId(c.id)}
-                  style={{
-                    background: active ? C.blue : C.card,
-                    color: active ? "#FFFFFF" : C.text,
-                    border: `1px solid ${active ? C.blue : C.sep}`,
-                    borderRadius: 999,
-                    padding: "9px 16px",
-                    fontSize: 14,
-                    fontWeight: 600,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                    boxShadow: active ? "0 4px 12px rgba(0,122,255,0.25)" : SHADOW,
-                    transition: "background .15s, color .15s",
-                  }}
-                >
-                  {c.title}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {chipsRow.length === 0 && activeCourseTitle && (
-          <div style={{ ...TS.body, color: C.sub, marginBottom: 20 }}>{activeCourseTitle}</div>
-        )}
-
-        {error && (
-          <div
-            style={{
-              background: "rgba(255,59,48,0.10)",
-              border: "1px solid rgba(255,59,48,0.35)",
-              color: C.red,
-              borderRadius: 12,
-              padding: "12px 16px",
-              fontSize: 14,
-              fontWeight: 600,
-              marginBottom: 16,
-            }}
-          >
-            {error}
-          </div>
-        )}
-
-        {loading ? (
-          <div style={{ padding: "64px 0", textAlign: "center", ...TS.body, color: C.sub }}>
-            Loading your modules…
-          </div>
-        ) : error ? (
-          /* Error banner is already shown above — show nothing else. */ null
-        ) : total === 0 ? (
-          /* ------------------------------ Empty state ----------------------------- */
-          <div
-            style={{
-              background: C.card,
-              border: `1px solid ${C.sep}`,
-              borderRadius: 20,
-              boxShadow: SHADOW,
-              padding: "64px 32px",
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              gap: 14,
-              textAlign: "center",
-            }}
-          >
-            <div
-              style={{
-                width: 72,
-                height: 72,
-                borderRadius: 22,
-                background: "rgba(0,122,255,0.10)",
-                color: C.blue,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <IconBook />
+      <div style={{ maxWidth: 720, margin: "0 auto", padding: "26px clamp(16px, 4vw, 32px) 60px" }}>
+        {/* --------------------------- Page header ---------------------------- */}
+        <div style={{ marginBottom: 18 }}>
+          <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Training</div>
+          <h1 style={{ ...TS.title, fontSize: 24, margin: 0, marginBottom: 6 }}>Modules</h1>
+          {modules.length > 0 && (
+            <div style={{ ...TS.caption, color: C.sub }}>
+              {modules.length} module{modules.length === 1 ? "" : "s"} · {completed} completed
             </div>
-            <div style={{ ...TS.headline, fontSize: 18 }}>No modules yet</div>
-            <div style={{ ...TS.body, color: C.sub, maxWidth: 400 }}>
-              {activeCourseTitle
-                ? `Your trainer hasn't published any modules for ${activeCourseTitle} yet. Check back soon.`
-                : "Your trainer hasn't published any modules yet. Check back soon."}
+          )}
+        </div>
+
+        {modules.length === 0 ? (
+          /* ---------------------------- Empty state --------------------------- */
+          <div style={{ ...CARD, padding: "48px 24px", textAlign: "center" }}>
+            <div style={{ ...TS.headline, marginBottom: 6 }}>No modules yet</div>
+            <div style={{ ...TS.body, color: C.sub }}>
+              No modules have been shared with you yet — ask your trainer to publish one.
             </div>
           </div>
         ) : (
           <>
-            {/* --------------------------- Progress card --------------------------- */}
-            <div
-              style={{
-                background: C.card,
-                border: `1px solid ${C.sep}`,
-                borderRadius: 18,
-                boxShadow: SHADOW,
-                padding: "20px 22px",
-                marginBottom: 24,
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 12 }}>
-                <div style={{ ...TS.headline, fontSize: 17 }}>
-                  {completed} of {total} module{total === 1 ? "" : "s"} completed
-                </div>
-              </div>
-              {/* Colour = completion state: green all done, orange part-way,
-                  red nothing yet. No percentage shown. */}
-              <div
-                style={{
-                  height: 8,
-                  borderRadius: 4,
-                  background: completed === 0 ? "rgba(255,59,48,0.18)" : C.bg,
-                  border: `1px solid ${C.sep}`,
-                  overflow: "hidden",
-                }}
-              >
-                <div
-                  style={{
-                    height: "100%",
-                    width: `${pct}%`,
-                    borderRadius: 4,
-                    background: pct >= 100 ? C.green : C.orange,
-                    transition: "width .35s ease",
-                  }}
-                />
-              </div>
-              <div style={{ display: "flex", gap: 18, marginTop: 12, flexWrap: "wrap" }}>
-                <span style={{ ...TS.caption, color: C.sub, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ width: 7, height: 7, borderRadius: 4, background: C.green }} /> {completed} completed
-                </span>
-                <span style={{ ...TS.caption, color: C.sub, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ width: 7, height: 7, borderRadius: 4, background: C.orange }} /> {inReview} in review
-                </span>
-                <span style={{ ...TS.caption, color: C.sub, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span style={{ width: 7, height: 7, borderRadius: 4, background: C.sub }} /> {lockedCount} locked
-                </span>
-              </div>
-              {nextUp && (
-                <button
-                  onClick={() => navigate(`/user/assignment-taker/${nextUp.a.id}`)}
-                  style={{
-                    marginTop: 16,
-                    width: "100%",
-                    display: "inline-flex",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 8,
-                    background: C.blue,
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 12,
-                    padding: "13px 18px",
-                    fontSize: 15,
-                    fontWeight: 700,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                    boxShadow: "0 4px 14px rgba(0,122,255,0.28)",
-                  }}
-                >
-                  {nextUp.sub && nextUp.state === "pending" ? "Continue" : "Start"}: {nextUp.a.title || `Module ${nextUp.index + 1}`}
-                </button>
-              )}
-            </div>
-
-            {/* ------------------------- Module cards (new) ------------------------ */}
+            {/* ----------------------------- Modules ---------------------------- */}
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {rows.map(({ a, state, sub, index }) => {
-                // Graded modules stay clickable so the trainee can reopen the
-                // module and read the trainer's marks in the review view.
-                const clickable = state === "open" || state === "pending" || state === "graded";
-                const passed =
-                  a.passmark > 0 ? (sub?.grade ?? 0) >= a.passmark : true;
-                const tile: React.CSSProperties =
-                  state === "graded"
-                    ? passed
-                      ? { background: "rgba(52,199,89,0.14)", color: C.green }
-                      : { background: "rgba(255,59,48,0.14)", color: C.red }
-                    : state === "pending"
-                    ? { background: "rgba(255,159,10,0.16)", color: C.orange }
-                    : state === "locked"
-                    ? { background: "rgba(142,142,147,0.14)", color: C.sub }
-                    : { background: "rgba(0,122,255,0.10)", color: C.blue };
-
+              {modules.map((vm, i) => {
+                const label = vm.state === "new" ? "Start" : vm.state === "awaiting" ? "Continue" : "Review";
                 return (
                   <div
-                    key={a.id}
-                    onClick={() => clickable && navigate(`/user/assignment-taker/${a.id}`)}
-                    onMouseEnter={(e) => {
-                      if (clickable) e.currentTarget.style.boxShadow = "0 2px 4px rgba(0,0,0,0.05), 0 16px 40px rgba(0,0,0,0.10)";
-                    }}
-                    onMouseLeave={(e) => {
-                      e.currentTarget.style.boxShadow = SHADOW;
+                    key={vm.id}
+                    onClick={() => !vm.locked && openModule(vm.id)}
+                    role="button"
+                    tabIndex={vm.locked ? -1 : 0}
+                    onKeyDown={(e) => {
+                      if (!vm.locked && (e.key === "Enter" || e.key === " ")) openModule(vm.id);
                     }}
                     style={{
-                      background: C.card,
-                      border: `1px solid ${C.sep}`,
-                      borderRadius: 16,
-                      boxShadow: SHADOW,
+                      ...CARD,
                       padding: "16px 18px",
                       display: "flex",
                       alignItems: "center",
-                      gap: 16,
-                      cursor: clickable ? "pointer" : "default",
-                      opacity: state === "locked" ? 0.75 : 1,
-                      transition: "box-shadow .18s",
-                      width: "100%",
-                      boxSizing: "border-box",
+                      gap: 14,
+                      opacity: vm.locked ? 0.62 : 1,
+                      cursor: vm.locked ? "default" : "pointer",
                     }}
                   >
+                    {/* number / lock / check circle */}
                     <div
                       style={{
-                        width: 46,
-                        height: 46,
-                        borderRadius: 13,
+                        width: 34,
+                        height: 34,
+                        borderRadius: 999,
+                        flexShrink: 0,
                         display: "flex",
                         alignItems: "center",
                         justifyContent: "center",
-                        flexShrink: 0,
+                        fontSize: 13,
                         fontWeight: 800,
-                        fontSize: 17,
-                        ...tile,
+                        background: vm.locked
+                          ? C.bg
+                          : vm.state === "graded"
+                          ? "rgba(52,199,89,0.16)"
+                          : vm.isNext
+                          ? C.blue
+                          : C.bg,
+                        color: vm.locked
+                          ? C.sub
+                          : vm.state === "graded"
+                          ? "#1E8E4A"
+                          : vm.isNext
+                          ? "#fff"
+                          : C.sub,
+                        border: `1px solid ${vm.locked || vm.state === "graded" ? C.sep : vm.isNext ? C.blue : C.sep}`,
                       }}
                     >
-                      {state === "graded" ? (
-                        <IconCheck />
-                      ) : state === "pending" ? (
-                        <IconClock />
-                      ) : state === "locked" ? (
-                        <IconLock />
-                      ) : (
-                        index + 1
-                      )}
+                      {vm.locked ? <IconLock /> : vm.state === "graded" ? <IconCheck /> : i + 1}
                     </div>
 
+                    {/* title, description, meta */}
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ ...TS.headline, fontSize: 16, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {a.title || `Module ${index + 1}`}
+                      <div style={{ ...TS.headline, marginBottom: 3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {vm.title}
                       </div>
-                      {a.description && (
-                        <div
-                          style={{
-                            ...TS.body,
-                            color: C.sub,
-                            marginTop: 2,
-                            fontSize: 14,
-                            overflow: "hidden",
-                            display: "-webkit-box",
-                            WebkitLineClamp: 1,
-                            WebkitBoxOrient: "vertical",
-                          }}
-                        >
-                          {a.description}
-                        </div>
+                      {vm.description && (
+                        <div style={{ ...TS.caption, color: C.sub, marginBottom: 6 }}>{vm.description}</div>
                       )}
-                      <div style={{ ...TS.caption, color: C.sub, marginTop: 5 }}>
-                        Module {index + 1}
-                        {a.passmark > 0 ? ` · Pass mark ${a.passmark}%` : ""}
-                        {state === "graded" ? " · Tap to view your marks" : ""}
-                        {state === "locked" ? " · Complete the previous module to unlock" : ""}
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <StatusChip vm={vm} />
+                        <span style={{ ...TS.caption, color: C.sub }}>
+                          {vm.questions > 0
+                            ? `${vm.questions} question${vm.questions === 1 ? "" : "s"}${vm.passmark > 0 ? ` · pass ${vm.passmark}%` : ""}`
+                            : "Reading material"}
+                        </span>
                       </div>
+                      {vm.locked && vm.unlockHint && (
+                        <div style={{ ...TS.caption, color: C.sub, marginTop: 6 }}>{vm.unlockHint}</div>
+                      )}
                     </div>
 
-                    {state === "graded" && (
-                      <>
-                        {/* The mark itself, right on the card */}
-                        <div style={{ textAlign: "right", flexShrink: 0 }}>
-                          <div
-                            style={{
-                              fontSize: 20,
-                              fontWeight: 800,
-                              lineHeight: 1,
-                              color: passed ? "#1E8E4A" : C.red,
-                            }}
-                          >
-                            {sub?.grade != null ? `${sub.grade}%` : "—"}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 10,
-                              fontWeight: 700,
-                              letterSpacing: 0.6,
-                              textTransform: "uppercase",
-                              marginTop: 3,
-                              color: passed ? "#1E8E4A" : C.red,
-                            }}
-                          >
-                            {passed ? "Pass" : "Below pass mark"}
-                          </div>
-                        </div>
-                        <Pill
-                          tone={passed ? "green" : "red"}
-                          label={passed ? "Completed" : "Below pass"}
-                          icon={passed ? <IconCheck /> : <IconCross />}
-                        />
-                      </>
-                    )}
-                    {state === "pending" && <Pill tone="orange" label="In Review" icon={<IconClock />} />}
-                    {state === "locked" && <Pill tone="gray" label="Locked" icon={<IconLock />} />}
-                    {state === "open" && (
-                      <Pill tone="blue" filled label={sub ? "Continue" : "Start"} />
-                    )}
+                    {/* action */}
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (!vm.locked) openModule(vm.id);
+                      }}
+                      disabled={vm.locked}
+                      style={{
+                        background: vm.locked
+                          ? C.bg
+                          : vm.state === "new"
+                          ? C.green
+                          : C.blue,
+                        color: vm.locked ? C.sub : "#fff",
+                        border: `1px solid ${vm.locked ? C.sep : "transparent"}`,
+                        borderRadius: 12,
+                        padding: "10px 18px",
+                        fontSize: 13.5,
+                        fontWeight: 700,
+                        fontFamily: FONT,
+                        cursor: vm.locked ? "default" : "pointer",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {vm.locked ? "Locked" : label}
+                    </button>
                   </div>
                 );
               })}
-            </div>
-
-            <div style={{ ...TS.caption, color: C.sub, textAlign: "center", marginTop: 28 }}>
-              Modules unlock in order — your trainer decides whether the next one opens after marking
-              or as soon as you submit.
             </div>
           </>
         )}

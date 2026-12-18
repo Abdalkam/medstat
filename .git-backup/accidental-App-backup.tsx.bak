@@ -1,0 +1,48 @@
+warning: in the working copy of '.\src\App.tsx', LF will be replaced by CRLF the next time Git touches it
+[1mdiff --git "a/.\\src\\App.tsx.bak" "b/.\\src\\App.tsx"[m
+[1mindex d2013c2..587d96f 100644[m
+[1m--- "a/.\\src\\App.tsx.bak"[m
+[1m+++ "b/.\\src\\App.tsx"[m
+[36m@@ -1,4 +1,11 @@[m
+ // src/App.tsx — root router.[m
+[32m+[m[32m//[m
+[32m+[m[32m// CHANGES vs your original (to wire the Library button):[m
+[32m+[m[32m//   1. Added import:  import AdminBookUpload from "./admin/AdminBookUpload";[m
+[32m+[m[32m//   2. Added route (inside the /admin parent, next to `wallet`):[m
+[32m+[m[32m//        <Route path="library" element={<AdminBookUpload />} />[m
+[32m+[m[32m// Nothing else was touched. Replace your src/App.tsx with this file, then[m
+[32m+[m[32m// ensure src/admin/AdminBookUpload.tsx exists (the component file).[m
+ [m
+ import { BrowserRouter, Routes, Route, Navigate, useNavigate } from "react-router-dom";[m
+ import { useEffect, useState, useCallback } from "react";[m
+[36m@@ -16,9 +23,10 @@[m [mimport AdminLayout from "./admin/AdminLayout";[m
+ // ADMIN[m
+ import AdminDashboard from "./admin/AdminDashboard";[m
+ import WalletDashboard from "./admin/WalletDashboard";[m
+[32m+[m[32mimport AdminBookUpload from "./admin/AdminBookUpload";[m
+ import UserManagement from "./admin/UserManagement";[m
+ import CourseManagement from "./admin/CourseManagement";[m
+[31m-import SMSManagement from "./admin/SMSManagement"; [m
+[32m+[m[32mimport SMSManagement from "./admin/SMSManagement";[m
+ import Settings from "./admin/Settings";[m
+ [m
+ // FORMS — ADMIN[m
+[36m@@ -239,6 +247,11 @@[m [mexport default function App() {[m
+                             {/* MTN PREPAID WALLET — MoMo top-ups, balance & transactions */}[m
+                             <Route path="wallet" element={<WalletDashboard />} />[m
+ [m
+[32m+[m[32m                            {/* LIBRARY — upload / authorise / delete books & reading materials.[m
+[32m+[m[32m                                Self-contained component (loads its own tenantId / username /[m
+[32m+[m[32m                                courses), so it needs no props here. */}[m
+[32m+[m[32m                            <Route path="library" element={<AdminBookUpload />} />[m
+[32m+[m
+                             {/* FORMS — inside the layout, like every other admin page.[m
+                                 The ONLY forms routes in this file. */}[m
+                             <Route path="forms" element={<AdminForms />} />[m
+[36m@@ -273,4 +286,4 @@[m [mexport default function App() {[m
+             </BrowserRouter>[m
+         </DailyProvider>[m
+     );[m
+[31m-}[m
+\ No newline at end of file[m
+[32m+[m[32m}[m

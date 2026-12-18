@@ -1,5 +1,4 @@
-
-// src/database/sync.ts — v12.2: ALWAYS-DRAINING OFFLINE-FIRST ENGINE
+// src/database/sync.ts — v12.3: ALWAYS-DRAINING OFFLINE-FIRST ENGINE
 // Fixes:
 // 1. Assignments use JSONB `data` — not flat columns.
 // 2. No deleted_at filter on assignments (column does not exist).
@@ -9,6 +8,11 @@
 // 6. v12.2: the users retry queue pushes through the upsert_tenant_user RPC —
 //    the old direct .from("users").upsert() fallback is RLS-blocked for the
 //    anon (MedStat token) client, so pending users never left the device.
+// 7. v12.3: the users PULL goes through fetch_tenant_users too. The old
+//    sbFetch("users", …) was the last direct anon GET on public.users —
+//    RLS blocks it (the recurring 401 spam), and its `is: { deleted_at }`
+//    option was never applied by applyCommonFilters, so the request was
+//    unfiltered as well.
 
 import { useEffect, useState } from "react";
 import { db } from "./db";
@@ -52,13 +56,76 @@ const OFFLINE_LOGIN_TOKEN = "offline-mode-pending-sync";
 // 1. LOCAL AUTH HELPERS
 // ==========================================
 
+// A truthy authToken is NOT proof of a usable session: the offline login
+// stores the OFFLINE_LOGIN_TOKEN placeholder, and an older build may have
+// left a non-JWT marker (a UUID, a "session-…" string) or an expired JWT
+// in localStorage. Every one of those is a guaranteed 401 against the
+// Express API — the guards below treat them all as "no live session"
+// instead of firing doomed requests.
+function decodeJwtPayload(
+  token: string
+): Record<string, any> | null {
+  try {
+    const parts = token.split(".");
+
+    if (parts.length !== 3) return null;
+
+    let b64 = parts[1]
+      .replace(/-/g, "+")
+      .replace(/_/g, "/");
+
+    b64 += "=".repeat((4 - (b64.length % 4)) % 4);
+
+    const bytes = Uint8Array.from(atob(b64), (c) =>
+      c.charCodeAt(0)
+    );
+
+    return JSON.parse(
+      new TextDecoder().decode(bytes)
+    );
+  } catch {
+    return null;
+  }
+}
+
+function isLiveJwt(token: unknown): token is string {
+  if (
+    typeof token !== "string" ||
+    !token ||
+    token === OFFLINE_LOGIN_TOKEN
+  ) {
+    return false;
+  }
+
+  const payload = decodeJwtPayload(token);
+
+  if (!payload) return false;
+
+  return (
+    typeof payload.exp === "number" &&
+    payload.exp * 1000 > Date.now()
+  );
+}
+
+function getLiveAuthToken(): string | null {
+  try {
+    const token = localStorage.getItem("authToken");
+
+    return isLiveJwt(token) ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 function hasValidAuth(): boolean {
-  return !!localStorage.getItem("authToken") &&
-    !!localStorage.getItem("currentUser");
+  return (
+    isLiveJwt(localStorage.getItem("authToken")) &&
+    !!localStorage.getItem("currentUser")
+  );
 }
 
 function getAuthHeaders(): Record<string, string> {
-  const token = localStorage.getItem("authToken");
+  const token = getLiveAuthToken();
 
   return {
     "Content-Type": "application/json",
@@ -438,9 +505,7 @@ export function startPeriodicPull(ms: number = 60000) {
     if (!hasValidAuth()) return;
     if (!isOnline()) return;
 
-    const token = localStorage.getItem("authToken");
-
-    if (token === OFFLINE_LOGIN_TOKEN) return;
+    if (!getLiveAuthToken()) return;
 
     const tenantId = currentTenantId();
 
@@ -504,9 +569,7 @@ export function stopPeriodicPull() {
 export async function pullAllTenantData(tenantId: string) {
   if (!tenantId || !isOnline()) return;
 
-  const token = localStorage.getItem("authToken");
-
-  if (token === OFFLINE_LOGIN_TOKEN) return;
+  if (!getLiveAuthToken()) return;
 
   try {
     const deletedUserIds = new Set(
@@ -530,14 +593,23 @@ export async function pullAllTenantData(tenantId: string) {
     // --------------------------------------
 
     try {
-      const { data: users } = await sbFetch("users", {
-        select: "*",
-        tenant_id: `eq.${tenantId}`,
-        is: {
-          column: "deleted_at",
-          value: null,
-        },
-      });
+      // v12.3 — pull users through the fetch_tenant_users SECURITY DEFINER
+      // RPC (install: download/anon-cloud-rpc-users.sql). The old
+      // sbFetch("users", …) was the last direct anon GET on public.users —
+      // RLS blocks it, which is the recurring 401 spam. The old
+      // `is: { deleted_at: null }` option never reached the URL either:
+      // applyCommonFilters implements `notDeleted`, not `is`, so the
+      // request was unfiltered as well. The RPC filters deleted rows
+      // server-side and omits the password column — the loop below already
+      // keeps the locally stored password for offline sign-in.
+      const { data: users, error: usersError } = await supabase.rpc(
+        "fetch_tenant_users",
+        { p_tenant_id: tenantId }
+      );
+
+      if (usersError) {
+        throw new Error(usersError.message);
+      }
 
       if (users) {
         for (const u of users) {
@@ -853,9 +925,7 @@ export async function pullSettings() {
 
   if (!tenantId) return null;
 
-  const token = localStorage.getItem("authToken");
-
-  if (token === OFFLINE_LOGIN_TOKEN) return null;
+  if (!getLiveAuthToken()) return null;
 
   try {
     return await apiFetch(
@@ -897,10 +967,12 @@ export async function syncDown() {
 // ==========================================
 
 function isOfflineLoginSession(): boolean {
-  return (
-    localStorage.getItem("authToken") ===
-    OFFLINE_LOGIN_TOKEN
-  );
+  // Any stored token that is not a live JWT — the offline placeholder,
+  // a stale marker from an older build, or an expired JWT — means this
+  // session cannot talk to the Express API, so pushes must not fire.
+  const token = localStorage.getItem("authToken");
+
+  return !!token && !isLiveJwt(token);
 }
 
 async function pushUsersViaExpress(
@@ -1447,9 +1519,9 @@ export async function refreshPendingCounts(): Promise<void> {
   let offlineLogin = false;
 
   try {
-    offlineLogin =
-      localStorage.getItem("authToken") ===
-      OFFLINE_LOGIN_TOKEN;
+    const token = localStorage.getItem("authToken");
+
+    offlineLogin = !!token && !isLiveJwt(token);
   } catch {
     // Ignore.
   }

@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import { supabase } from "../auth/supabase";
 
 /* ============================== design tokens ============================= */
@@ -18,7 +18,7 @@ const C = {
 };
 
 const FONT =
-  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif';
+  'Calibri, Carlito, "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif';
 
 const TS = {
   title: { fontSize: 20, fontWeight: 700, letterSpacing: -0.3 } as React.CSSProperties,
@@ -33,29 +33,63 @@ const TS = {
   } as React.CSSProperties,
 };
 
-const SHADOW = "0 1px 2px rgba(0,0,0,0.04), 0 12px 32px rgba(0,0,0,0.06)";
+const SHADOW = "0 1px 2px rgba(0,0,0,0.04), 0 8px 20px rgba(0,0,0,0.05)";
 const CARD: React.CSSProperties = {
   background: C.card,
   border: `1px solid ${C.sep}`,
-  borderRadius: 16,
+  borderRadius: 6,
   boxShadow: SHADOW,
   width: "100%",
   boxSizing: "border-box",
 };
 
+/* Full-height document shell, shaped like a single MS Word document: one
+   uniform white page sheet centred on a grey desk — no header at all, the
+   pinned footer (status bar) is the only chrome. These few rules carry what
+   inline styles cannot: true viewport height (100dvh with a 100vh fallback)
+   and the sheet margins on large screens vs edge-to-edge on phones. */
+const PLAYER_CSS = `
+.els-root{height:100vh;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+.els-body{flex:1;display:flex;min-height:0}
+.els-scroll{flex:1;min-width:0;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.els-foot{flex-shrink:0}
+.els-page{background:#fff;min-height:100%;margin:20px auto 28px;padding:44px 56px 64px;box-shadow:0 1px 2px rgba(0,0,0,0.07),0 10px 28px rgba(0,0,0,0.06)}
+.els-qinput{width:100%;box-sizing:border-box;-webkit-appearance:none;appearance:none;background:transparent;border:none;border-bottom:1px solid #98A2B3;border-radius:0;padding:8px 2px;font-family:inherit;font-size:15px;line-height:1.5;color:#1C1C1E;outline:none}
+.els-qinput:focus{border-bottom-color:#2E74B5;box-shadow:0 1px 0 #2E74B5}
+.els-qinput::placeholder{color:#B0B0B6}
+.els-qarea{width:100%;box-sizing:border-box;-webkit-appearance:none;appearance:none;background:#fff;border:1px solid #B9C4CE;border-radius:0;padding:12px 14px;font-family:inherit;font-size:15px;line-height:1.55;color:#1C1C1E;outline:none;resize:vertical;display:block}
+.els-qarea:focus{border-color:#2E74B5;box-shadow:0 0 0 3px rgba(46,116,181,0.12)}
+.els-qarea::placeholder{color:#B0B0B6}
+.els-opt{display:flex;align-items:flex-start;gap:10px;padding:5px 0;cursor:pointer;line-height:1.5;font-size:15px;color:#1C1C1E}
+.els-opt:hover .els-optkey,.els-opt:hover .els-optlabel{color:#2E74B5}
+@media (max-width:899.98px){
+  .els-page{box-shadow:none;margin:0 auto;padding:26px 20px 44px}
+}
+`;
+
 const MEDIA_BUCKET = "assignment-media";
 
 /* ================================= types ================================== */
 
-type Align = "left" | "center" | "right";
-type MediaKind = "image" | "video" | "audio" | "file";
+type Align = "left" | "center" | "right" | "justify";
+type MediaKind = "image" | "video" | "audio" | "pdf" | "file";
 type QuestionKind = "short" | "long" | "single" | "multi";
+type TextLevel = "body" | "h1" | "h2" | "h3";
+type CalloutVariant = "info" | "tip" | "warning" | "success";
 
 interface TextBlock {
   type: "text";
   id: string;
   text: string;
   align: Align;
+  /* Design controls added for rich training material. All optional and
+     backward-compatible — a plain text block from an older module normalizes
+     to level "body" with no colour/size overrides. */
+  level?: TextLevel;
+  color?: string;
+  fontSize?: number;
+  bold?: boolean;
+  italic?: boolean;
 }
 
 interface MediaBlock {
@@ -77,7 +111,47 @@ interface QuestionBlock {
   required: boolean;
 }
 
-type Block = TextBlock | MediaBlock | QuestionBlock;
+interface CalloutBlock {
+  type: "callout";
+  id: string;
+  variant: CalloutVariant;
+  title: string;
+  body: string;
+  align: Align;
+}
+
+interface TableBlock {
+  type: "table";
+  id: string;
+  headers: string[];
+  rows: string[][];
+  striped: boolean;
+  align: Align;
+}
+
+interface DividerBlock {
+  type: "divider";
+  id: string;
+}
+
+type Block = TextBlock | CalloutBlock | TableBlock | DividerBlock | MediaBlock | QuestionBlock;
+
+/* Heading presets mirror the trainer's mockup: H1 navy with a hairline rule
+   beneath, H2 dark bold, H3 uppercase medium-blue. The trainer can still
+   override colour/size per block. */
+const HEADING_PRESETS: Record<TextLevel, Record<string, string | number>> = {
+  body: { fontSize: 16, lineHeight: 1.6 },
+  h1: { fontSize: 21, fontWeight: 600, color: "#2E74B5", marginTop: 18, marginBottom: 8, lineHeight: 1.3 },
+  h2: { fontSize: 17.5, fontWeight: 600, color: "#2E74B5", marginTop: 14, marginBottom: 6, lineHeight: 1.3 },
+  h3: { fontSize: 14.5, fontWeight: 600, color: "#1F4D79", marginTop: 12, marginBottom: 4, lineHeight: 1.3 },
+};
+
+const CALLOUT_PRESETS = {
+  info:    { bg: "#eaf1f8", border: "#4a90c4", title: "#1a5276" },
+  tip:     { bg: "#eaf6ec", border: "#34a853", title: "#1a6b3a" },
+  warning: { bg: "#fdf3e3", border: "#e8a33d", title: "#8a5a00" },
+  success: { bg: "#e8f5ec", border: "#34c759", title: "#1e6b3a" },
+} as const;
 
 interface Slide {
   id: string;
@@ -117,6 +191,7 @@ type AnswerMap = Record<string, AnswerValue>;
 /* ================================ helpers ================================= */
 
 function kindOf(mime: string): MediaKind {
+  if (mime === "application/pdf" || mime === "application/x-pdf") return "pdf";
   if (mime.startsWith("video/")) return "video";
   if (mime.startsWith("audio/")) return "audio";
   if (mime.startsWith("image/")) return "image";
@@ -134,8 +209,40 @@ function normalizeBlock(raw: any): Block | null {
       type: "text",
       id: typeof raw.id === "string" ? raw.id : `b-${Math.random()}`,
       text: typeof raw.text === "string" ? raw.text : "",
-      align: raw.align === "center" || raw.align === "right" ? raw.align : "left",
+      align: raw.align === "center" || raw.align === "right" || raw.align === "justify" ? raw.align : "left",
+      level: raw.level === "h1" || raw.level === "h2" || raw.level === "h3" ? raw.level : "body",
+      color: typeof raw.color === "string" && raw.color ? raw.color : undefined,
+      fontSize: typeof raw.fontSize === "number" && raw.fontSize > 0 ? raw.fontSize : undefined,
+      bold: raw.bold === true,
+      italic: raw.italic === true,
     };
+  }
+  if (raw.type === "callout") {
+    return {
+      type: "callout",
+      id: typeof raw.id === "string" ? raw.id : `b-${Math.random()}`,
+      variant: (["info", "tip", "warning", "success"] as CalloutVariant[]).includes(raw.variant) ? raw.variant : "info",
+      title: typeof raw.title === "string" ? raw.title : "",
+      body: typeof raw.body === "string" ? raw.body : "",
+      align: raw.align === "center" || raw.align === "right" || raw.align === "justify" ? raw.align : "left",
+    };
+  }
+  if (raw.type === "table") {
+    const headers = Array.isArray(raw.headers) ? raw.headers.map(String) : [];
+    const rows = Array.isArray(raw.rows)
+      ? raw.rows.map((r: any) => (Array.isArray(r) ? r.map(String) : []))
+      : [];
+    return {
+      type: "table",
+      id: typeof raw.id === "string" ? raw.id : `b-${Math.random()}`,
+      headers,
+      rows,
+      striped: raw.striped === true,
+      align: raw.align === "center" || raw.align === "right" || raw.align === "justify" ? raw.align : "left",
+    };
+  }
+  if (raw.type === "divider") {
+    return { type: "divider", id: typeof raw.id === "string" ? raw.id : `b-${Math.random()}` };
   }
   if (raw.type === "media") {
     if (typeof raw.path !== "string" || !raw.path) return null;
@@ -146,7 +253,11 @@ function normalizeBlock(raw: any): Block | null {
       name: typeof raw.name === "string" ? raw.name : "Media",
       mime: typeof raw.mime === "string" ? raw.mime : "application/octet-stream",
       size: typeof raw.size === "number" ? raw.size : 0,
-      kind: (["image", "video", "audio", "file"] as MediaKind[]).includes(raw.kind) ? raw.kind : kindOf(raw.mime ?? ""),
+      // PDFs uploaded before inline PDF support stored kind "file" — the
+      // kindOf fallback re-derives it from the mime so they embed too.
+      kind: (["image", "video", "audio", "pdf"] as MediaKind[]).includes(raw.kind)
+        ? raw.kind
+        : kindOf(raw.mime ?? ""),
     };
   }
   if (raw.type === "question") {
@@ -185,17 +296,38 @@ function answerToText(v: AnswerValue | undefined): string {
   return typeof v === "string" ? v : "";
 }
 
-/* The trainer's per-question marks live inside the submission's answers
-   jsonb under "_marks" (written by TrainerSubmissions.tsx). */
-function extractMarks(answers: any): Record<string, "tick" | "cross"> {
-  const raw = (answers as any)?._marks;
-  const clean: Record<string, "tick" | "cross"> = {};
-  if (raw && typeof raw === "object") {
-    for (const [k, v] of Object.entries(raw)) {
-      if (v === "tick" || v === "cross") clean[k] = v;
+/* The effective mark per question, read from the submission's answers
+   jsonb (written by TrainerSubmissions.tsx): the trainer's tick/cross
+   under "_marks" wins; questions the trainer left to the system carry the
+   auto result under "_auto" (mark + reason). */
+interface EffectiveMark {
+  mark: "tick" | "cross";
+  auto: boolean;
+  reason?: string;
+}
+
+function effectiveMarks(answers: any): Record<string, EffectiveMark> {
+  const out: Record<string, EffectiveMark> = {};
+  const auto = (answers as any)?._auto;
+  if (auto && typeof auto === "object") {
+    for (const [k, v] of Object.entries(auto)) {
+      const rec: any = v;
+      if (rec && (rec.mark === "tick" || rec.mark === "cross")) {
+        out[k] = {
+          mark: rec.mark,
+          auto: true,
+          reason: typeof rec.reason === "string" ? rec.reason : undefined,
+        };
+      }
     }
   }
-  return clean;
+  const manual = (answers as any)?._marks;
+  if (manual && typeof manual === "object") {
+    for (const [k, v] of Object.entries(manual)) {
+      if (v === "tick" || v === "cross") out[k] = { mark: v, auto: false };
+    }
+  }
+  return out;
 }
 
 /* Always a valid uuid — safe to use for database id columns,
@@ -279,6 +411,52 @@ function readUserId(u: any): string | null {
   if (typeof v === "string" && v) return v;
   if (typeof v === "number") return String(v);
   return null;
+}
+
+/* The "Start/Continue" pick the Modules list uses, over one course's modules
+   (in order): the first un-submitted module whose predecessor is unlocked per
+   that module's unlockNext rule, else the first module still awaiting marks,
+   else the first module (everything done → the review view stays reachable).
+   Returns the row itself, or null when there are no modules. Pure data
+   computation, no React. */
+function pickNextModule(courseMods: any[], latest: Record<string, any>): any | null {
+  const docOf = (m: any) => (m.data && typeof m.data === "object" ? m.data : {});
+  let pending: any = null;
+  for (let i = 0; i < courseMods.length; i++) {
+    const m = courseMods[i];
+    const sub = latest[m.id] ?? null;
+    let locked = false;
+    if (i > 0) {
+      const prev = courseMods[i - 1];
+      const prevSub = latest[prev.id];
+      if (!prevSub) locked = true;
+      else {
+        const pd = docOf(prev);
+        const unlock =
+          typeof pd.unlockNext === "string"
+            ? pd.unlockNext
+            : pd.content && typeof pd.content === "object" && typeof pd.content.unlockNext === "string"
+              ? pd.content.unlockNext
+              : undefined;
+        // "any" = submitting unlocks the next module; otherwise the trainer
+        // must mark it first (same rule as the list page).
+        locked = unlock === "any" ? !prevSub.submitted_at : !prevSub.graded_at;
+      }
+    }
+    if (locked) continue;
+    if (!sub) return m;
+    if (!pending && sub.submitted_at) pending = m;
+  }
+  return pending ?? courseMods[0] ?? null;
+}
+
+/* PostgREST hides a missing (or role-invisible) column behind a cryptic
+   "Could not find the 'x' column ... in the schema cache" message — point
+   the trainee at the SQL file that adds the submission columns. */
+function schemaHint(msg: string): string {
+  return /could not find the .* column/i.test(msg)
+    ? `${msg} — run setup_submissions.sql (it adds the missing columns).`
+    : msg;
 }
 
 function initialOf(name: string): string {
@@ -429,28 +607,100 @@ function TakerAppBar({ business, userName, onBack }: { business: BusinessInfo; u
   );
 }
 
+/* Slide outline shared by the contents drawer: numbered
+   steps with a green check once every question on the slide is answered (or,
+   for pure-content slides, once the slide has been visited), the current
+   slide highlighted with a blue rail. */
+function OutlineList({
+  slides,
+  current,
+  visited,
+  answers,
+  onPick,
+}: {
+  slides: Slide[];
+  current: number;
+  visited: Set<number>;
+  answers: AnswerMap;
+  onPick: (i: number) => void;
+}) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", paddingBottom: 10 }}>
+      {slides.map((s, i) => {
+        const active = i === current;
+        const qs = s.blocks.filter((b): b is QuestionBlock => b.type === "question");
+        const done = qs.length > 0 ? qs.every((q) => isAnswered(answers[q.id])) : visited.has(i);
+        return (
+          <button
+            key={s.id}
+            onClick={() => onPick(i)}
+            title={s.title || `Slide ${i + 1}`}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              width: "100%",
+              boxSizing: "border-box",
+              padding: "9px 14px 9px 11px",
+              border: "none",
+              borderLeft: `3px solid ${active ? C.blue : "transparent"}`,
+              background: active ? "rgba(0,122,255,0.07)" : "transparent",
+              fontFamily: FONT,
+              cursor: "pointer",
+              textAlign: "left",
+            }}
+          >
+            <span
+              style={{
+                width: 24,
+                height: 24,
+                borderRadius: 999,
+                flexShrink: 0,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                fontSize: 11.5,
+                fontWeight: 800,
+                background: done ? "rgba(52,199,89,0.16)" : active ? C.blue : C.bg,
+                color: done ? "#1E8E4A" : active ? "#fff" : C.sub,
+                border: `1px solid ${done ? "rgba(52,199,89,0.4)" : active ? C.blue : C.sep}`,
+              }}
+            >
+              {done ? <IconCheck /> : i + 1}
+            </span>
+            <span
+              style={{
+                fontSize: 13.5,
+                fontWeight: active ? 700 : 500,
+                color: active ? C.text : C.sub,
+                minWidth: 0,
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+              }}
+            >
+              {s.title || `Slide ${i + 1}`}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
 /* ============================== media renderer ============================= */
 
 function MediaView({ block }: { block: MediaBlock }) {
   const url = mediaUrl(block.path);
-  const caption = (
-    <div style={{ ...TS.caption, color: C.sub, marginTop: 6, wordBreak: "break-all" }}>{block.name}</div>
-  );
 
   if (block.kind === "image") {
     return (
-      <div>
-        <img src={url} alt={block.name} style={{ maxWidth: "100%", borderRadius: 14, display: "block", border: `1px solid ${C.sep}` }} />
-        {caption}
-      </div>
+      <img src={url} alt={block.name} style={{ width: "100%", borderRadius: 6, display: "block", border: `1px solid ${C.sep}` }} />
     );
   }
   if (block.kind === "video") {
     return (
-      <div>
-        <video src={url} controls style={{ width: "100%", maxWidth: 720, borderRadius: 14, display: "block", background: "#000" }} />
-        {caption}
-      </div>
+      <video src={url} controls style={{ width: "100%", borderRadius: 6, display: "block", background: "#000" }} />
     );
   }
   if (block.kind === "audio") {
@@ -459,13 +709,34 @@ function MediaView({ block }: { block: MediaBlock }) {
         style={{
           background: C.bg,
           border: `1px solid ${C.sep}`,
-          borderRadius: 14,
+          borderRadius: 4,
           padding: "12px 14px",
         }}
       >
         <audio src={url} controls style={{ width: "100%", display: "block" }} />
-        {caption}
       </div>
+    );
+  }
+  if (block.kind === "pdf") {
+    /* Embedded document panel: fills the lesson column's width and most of
+       the viewport height inside a subtle frame, so it reads as part of the
+       lesson. #toolbar=0&navpanes=0 hides the browser's built-in PDF toolbar
+       and thumbnail pane (honored by Chromium-based browsers and webviews;
+       Firefox ignores them). */
+    return (
+      <iframe
+        src={`${url}#toolbar=0&navpanes=0`}
+        title="PDF"
+        loading="lazy"
+        style={{
+          display: "block",
+          width: "100%",
+          height: "min(76vh, 900px)",
+          border: `1px solid ${C.sep}`,
+          borderRadius: 4,
+          background: "#FFFFFF",
+        }}
+      />
     );
   }
   return (
@@ -487,97 +758,37 @@ function MediaView({ block }: { block: MediaBlock }) {
         textDecoration: "none",
       }}
     >
-      <IconFile /> {block.name}
+      <IconFile /> Open file
     </a>
   );
 }
 
 /* ================================ components =============================== */
 
-const FIELD_BG = "#F6F6F9";
-const FIELD_BORDER = "#D8D8DE";
-
-const inputStyle: React.CSSProperties = {
-  width: "100%",
-  boxSizing: "border-box",
-  background: FIELD_BG,
-  border: `1px solid ${FIELD_BORDER}`,
-  borderRadius: 12,
-  padding: "13px 15px",
-  fontSize: 15.5,
-  lineHeight: 1.5,
-  fontFamily: FONT,
-  color: C.text,
-  outline: "none",
-  transition: "border-color .15s, box-shadow .15s, background .15s",
-};
-
-function focusBorder(on: boolean, e: React.FocusEvent<HTMLElement>) {
-  e.currentTarget.style.borderColor = on ? C.blue : FIELD_BORDER;
-  e.currentTarget.style.boxShadow = on ? "0 0 0 4px rgba(0,122,255,0.12)" : "none";
-  e.currentTarget.style.background = on ? "#FFFFFF" : FIELD_BG;
-}
-
+/* An option as a lettered line of the document, the way a worksheet lists
+   choices: "A. Option text". Selecting marks the line — Word blue and bold —
+   like circling an answer on paper; the hover tint is the only hint the
+   line is clickable, because the page is meant to read as a document. */
 function OptionRow({
-  kind,
+  letter,
   selected,
   label,
   onToggle,
 }: {
-  kind: "single" | "multi";
+  letter: string;
   selected: boolean;
   label: string;
   onToggle: () => void;
 }) {
+  const mark = selected ? "#2E74B5" : undefined;
   return (
-    <div
-      onClick={onToggle}
-      style={{
-        display: "flex",
-        alignItems: "center",
-        gap: 12,
-        background: selected ? "rgba(0,122,255,0.07)" : FIELD_BG,
-        border: selected ? `2px solid ${C.blue}` : `1px solid ${FIELD_BORDER}`,
-        borderRadius: 12,
-        padding: "13px 15px",
-        cursor: "pointer",
-        transition: "border-color .15s, background .15s",
-      }}
-    >
-      {kind === "single" ? (
-        <span
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 999,
-            border: selected ? `7px solid ${C.blue}` : `2px solid #B9B9C0`,
-            flexShrink: 0,
-            boxSizing: "border-box",
-            background: "#fff",
-            transition: "border .15s",
-          }}
-        />
-      ) : (
-        <span
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 7,
-            border: selected ? `2px solid ${C.blue}` : `2px solid #B9B9C0`,
-            background: selected ? C.blue : "#fff",
-            color: "#fff",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-            boxSizing: "border-box",
-            transition: "background .15s, border .15s",
-          }}
-        >
-          {selected && <IconCheck />}
-        </span>
-      )}
-      <span style={{ ...TS.body, fontSize: 15, color: C.text, fontWeight: selected ? 600 : 400 }}>{label}</span>
+    <div className="els-opt" onClick={onToggle} role="button" aria-pressed={selected}>
+      <span className="els-optkey" style={{ fontWeight: 700, color: mark, flexShrink: 0 }}>
+        {letter}.
+      </span>
+      <span className="els-optlabel" style={{ fontWeight: selected ? 600 : 400, color: mark, whiteSpace: "pre-wrap", minWidth: 0 }}>
+        {label}
+      </span>
     </div>
   );
 }
@@ -592,7 +803,32 @@ export default function AssignmentTaker() {
     id?: string;
     moduleId?: string;
   }>();
-  const assignmentId = params.assignmentId ?? params.id ?? params.moduleId;
+  const location = useLocation();
+  /* Auto-picked module id when the URL carries none at all (set by the
+     load effect below, then fed back through assignmentId). */
+  const [pickedId, setPickedId] = useState<string | null>(null);
+  // Belt-and-braces recovery: the module id is also the last segment of the
+  // taker URL (whatever the route param happens to be called in App.tsx) and
+  // can arrive as ?id=… — so refreshes, deep links and unusual route
+  // declarations all keep loading instead of hitting the "No module
+  // selected" dead end. And if the URL truly has no id, the effect picks
+  // the trainee's next module with the same rule the Modules list uses.
+  /* UUID allowlist: only a real UUID counts as a module id, whatever source
+     it came from (route param, query string, path segment). Route words like
+     "assignments" or "assignment-taker", or junk like "undefined"/"null",
+     now fall through to pickedId so the auto-pick runs instead of
+     dead-ending on "Module not found." (A COURSE uuid still resolves via the
+     course_id fallback below, which is intended.) */
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const clean = (v?: string | null) => (v && UUID_RE.test(v) ? v : undefined);
+  const lastSegment = location.pathname.split("/").filter(Boolean).pop();
+  const pathId = clean(lastSegment);
+  const query = new URLSearchParams(location.search);
+  const queryId = clean(
+    query.get("assignmentId") ?? query.get("id") ?? query.get("moduleId") ?? query.get("m")
+  );
+  const assignmentId =
+    clean(params.assignmentId) ?? clean(params.id) ?? clean(params.moduleId) ?? queryId ?? pathId ?? pickedId;
 
   const [userName, setUserName] = useState("Trainee");
   const [business, setBusiness] = useState<BusinessInfo>(
@@ -601,6 +837,10 @@ export default function AssignmentTaker() {
 
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
+  /* Resolution trace for the "Module not found" screen: one line per lookup
+     step, so a dead end says WHY — every step "no row" with no error is the
+     signature of Row-Level Security filtering the read. */
+  const [failTrace, setFailTrace] = useState<string[] | null>(null);
   const [assignment, setAssignment] = useState<AssignmentRow | null>(null);
   const [submission, setSubmission] = useState<SubmissionRow | null>(null);
 
@@ -609,6 +849,12 @@ export default function AssignmentTaker() {
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [showMissing, setShowMissing] = useState(false);
+  /* E-learning shell state: which slides the trainee has visited (drives the
+     header progress strip), the mobile contents drawer, and a ref on the
+     scrolling lesson column. */
+  const [visited, setVisited] = useState<Set<number>>(() => new Set([0]));
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const raw = localStorage.getItem("currentUser");
@@ -625,16 +871,11 @@ export default function AssignmentTaker() {
     }
     const tenantId = readTenantId(user);
     const uid = readUserId(user);
-    if (!assignmentId) {
-      setErr("No module selected. Open a module from your Modules list.");
-      setLoading(false);
-      return;
-    }
-    if (!tenantId) {
-      setErr("Your sign-in record is missing its tenant. Please sign out and sign in again.");
-      setLoading(false);
-      return;
-    }
+    // A user id is required (submissions are saved against it). A tenant is NOT
+    // required to open a specific module by id — a trainee whose login didn't
+    // write a tenant still gets to open a module they have a link to (fetched by
+    // id alone below). A tenant IS required to list/pick a module, so the no-id
+    // path checks for it.
     if (!uid) {
       setErr("Your sign-in record is missing a user id. Please sign out and sign in again.");
       setLoading(false);
@@ -643,6 +884,13 @@ export default function AssignmentTaker() {
     setUserName(displayName(user));
 
     let cancelled = false;
+    /* Every module lookup below records what it tried and what came back.
+       On a dead end the list is shown on the error screen and in the console:
+       "no row" on every step with no error is the signature of Row-Level
+       Security silently filtering the read (RLS returns an empty set, never
+       an error). */
+    const trace: string[] = [];
+    setFailTrace(null);
 
     (async () => {
       try {
@@ -662,23 +910,183 @@ export default function AssignmentTaker() {
           }
         }
 
+        // No id in the URL (app menu, bookmark, direct open) — don't
+        // dead-end: open the trainee's next module, picked with the same
+        // rule the Modules list uses for its "Start/Continue" button, then
+        // hand off to a re-run of this effect with the id in hand. Listing
+        // modules needs a tenant; without one there is nothing to pick.
+        if (!assignmentId) {
+          if (!tenantId) {
+            setErr("No modules have been shared with you yet — ask your trainer to publish one.");
+            setLoading(false);
+            return;
+          }
+          const { data: mods, error: merr } = await supabase
+            .from("assignments")
+            .select("id, tenant_id, course_id, assignment_id, data, updated_at")
+            .eq("tenant_id", tenantId)
+            .order("updated_at", { ascending: true });
+          if (cancelled) return;
+          if (merr) throw merr;
+
+          const { data: subs } = await supabase
+            .from("assignment_submissions")
+            .select("assignment_id, submitted_at, graded_at")
+            .eq("user_id", uid);
+          if (cancelled) return;
+          const latest: Record<string, any> = {};
+          for (const s of (subs ?? []) as any[]) {
+            const ex = latest[s.assignment_id];
+            if (!ex || (s.submitted_at ?? "") > (ex.submitted_at ?? "")) latest[s.assignment_id] = s;
+          }
+
+          const all = (mods ?? []) as any[];
+          // Default to the first course, exactly like the list page.
+          const firstCourse = Array.from(new Set(all.map((m) => String(m.course_id ?? "")).filter(Boolean)))[0];
+          const courseMods = firstCourse ? all.filter((m) => String(m.course_id ?? "") === firstCourse) : all;
+
+          const target = pickNextModule(courseMods, latest);
+          if (!target) {
+            setErr("No modules have been shared with you yet — ask your trainer to publish one.");
+            setLoading(false);
+            return;
+          }
+          setPickedId(target.id);
+          return;
+        }
+
         // Assignments use the JSONB document schema:
         // id, tenant_id, course_id, assignment_id, data, updated_at.
-        const { data: a, error: aerr } = await supabase
-          .from("assignments")
-          .select("id, tenant_id, course_id, assignment_id, data, updated_at")
-          .eq("id", assignmentId)
-          .eq("tenant_id", tenantId)
-          .maybeSingle();
-        if (cancelled) return;
+        // Fetch the module. Scope by tenant first — the normal case, where the
+        // trainee is in the same business as the module. If that misses, the
+        // trainee may have followed a shared link to a module whose tenant_id
+        // doesn't match their session (a different business, or a session whose
+        // tenant wasn't linked at sign-in). Retry by id alone before reporting
+        // "not found": the id is an unguessable UUID, so opening a specific
+        // module you have a link to is safe even across tenants, while module
+        // *discovery* (the Modules list) stays tenant-scoped.
+        let a: any = null;
+        let aerr: any = null;
+        const cols = "id, tenant_id, course_id, assignment_id, data, updated_at";
+        // Try tenant-scoped first (only if the session actually carries a tenant
+        // — a trainee whose login didn't write one still gets to open a module
+        // by id), then fall back to by-id alone so shared links and tenant-less
+        // sessions both work. The id is an unguessable UUID, so opening a
+        // specific module you have a link to is safe even across tenants;
+        // module *discovery* (the Modules list) stays tenant-scoped.
+        if (tenantId) {
+          const r1 = await supabase
+            .from("assignments")
+            .select(cols)
+            .eq("id", assignmentId)
+            .eq("tenant_id", tenantId)
+            .maybeSingle();
+          if (cancelled) return;
+          aerr = r1.error;
+          a = r1.data;
+          trace.push(
+            "module by id + tenant: " + (r1.error ? "error — " + r1.error.message : r1.data ? "found" : "no row")
+          );
+        }
+        if (!aerr && !a) {
+          const r2 = await supabase
+            .from("assignments")
+            .select(cols)
+            .eq("id", assignmentId)
+            .maybeSingle();
+          if (cancelled) return;
+          aerr = r2.error;
+          a = r2.data;
+          trace.push(
+            "module by id alone: " + (r2.error ? "error — " + r2.error.message : r2.data ? "found" : "no row")
+          );
+        }
         if (aerr) throw aerr;
         if (!a) {
+          // Legacy doc field: older saves carry assignment_id alongside id.
+          const r3 = await supabase
+            .from("assignments")
+            .select(cols)
+            .eq("assignment_id", assignmentId)
+            .order("updated_at", { ascending: true })
+            .limit(1);
+          if (cancelled) return;
+          aerr = r3.error;
+          a = ((r3.data ?? []) as any[])[0] ?? null;
+          trace.push(
+            "module by assignment_id: " +
+              (r3.error ? "error — " + r3.error.message : (r3.data ?? []).length ? "found" : "no row")
+          );
+        }
+        if (!aerr && !a) {
+          // The link may carry a COURSE id — link generators that navigate to
+          // /user/assignment-taker/<course_id> send the course, not the module.
+          // Treat it as one: list that course's modules (tenant-scoped first,
+          // then unscoped — the same policy as the by-id fetch) and open the
+          // trainee's next module in it, the exact pick the Modules list's
+          // "Start/Continue" button makes.
+          let mods: any[] = [];
+          if (tenantId) {
+            const rc = await supabase
+              .from("assignments")
+              .select("id, tenant_id, course_id, assignment_id, data, updated_at")
+              .eq("course_id", assignmentId)
+              .eq("tenant_id", tenantId)
+              .order("updated_at", { ascending: true });
+            if (cancelled) return;
+            if (rc.error) aerr = rc.error;
+            else mods = (rc.data ?? []) as any[];
+          }
+          if (!aerr && mods.length === 0) {
+            const rc = await supabase
+              .from("assignments")
+              .select("id, tenant_id, course_id, assignment_id, data, updated_at")
+              .eq("course_id", assignmentId)
+              .order("updated_at", { ascending: true });
+            if (cancelled) return;
+            if (rc.error) aerr = rc.error;
+            else mods = (rc.data ?? []) as any[];
+          }
+          trace.push(
+            "modules by course_id: " +
+              (aerr ? "error — " + aerr.message : mods.length ? `${mods.length} found` : "no rows")
+          );
+          if (!aerr && mods.length > 0) {
+            const { data: subs } = await supabase
+              .from("assignment_submissions")
+              .select("assignment_id, submitted_at, graded_at")
+              .eq("user_id", uid);
+            if (cancelled) return;
+            const latest: Record<string, any> = {};
+            for (const s of (subs ?? []) as any[]) {
+              const ex = latest[s.assignment_id];
+              if (!ex || (s.submitted_at ?? "") > (ex.submitted_at ?? "")) latest[s.assignment_id] = s;
+            }
+            a = pickNextModule(mods, latest);
+          }
+        }
+        if (aerr) throw aerr;
+        if (!a) {
+          // Every resolution failed: not a module id, not an assignment_id,
+          // not a course with modules. From the client this is also
+          // indistinguishable from RLS denying the read (RLS returns empty,
+          // not an error) — log the token so the trainer can confirm in the
+          // console which id was tried.
+          console.warn(
+            "[AssignmentTaker] module not found — by id, assignment_id and course_id all returned no row.",
+            { assignmentId, tenantId, uid, trace }
+          );
+          setFailTrace(trace);
           setErr("Module not found.");
           setLoading(false);
           return;
         }
         const doc = a.data && typeof a.data === "object" ? a.data : {};
 
+        // A new module (or a resolved course link) always starts at slide 1
+        // with a clean progress set.
+        setCurrent(0);
+        setVisited(new Set([0]));
         setAssignment({
           id: a.id,
           title: typeof doc.title === "string" ? doc.title : "",
@@ -690,7 +1098,7 @@ export default function AssignmentTaker() {
         const { data: subs } = await supabase
           .from("assignment_submissions")
           .select("id, answers, submitted_at, graded_at, grade")
-          .eq("assignment_id", assignmentId)
+          .eq("assignment_id", String(a.id))
           .eq("user_id", uid)
           .order("submitted_at", { ascending: false })
           .limit(1);
@@ -702,15 +1110,12 @@ export default function AssignmentTaker() {
         }
       } catch (e: any) {
         if (!cancelled) {
-          const msg = String(e?.message ?? "Failed to load the module.");
-          setErr(
-            msg.toLowerCase().includes("content")
-              ? `${msg} — run the included SQL setup (it adds the "content" column).`
-              : msg
-          );
+          setErr(schemaHint(String(e?.message ?? "Failed to load the module.")));
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        // The auto-pick path hands off to a re-run of this effect; keep the
+        // loading screen until the real load finishes.
+        if (!cancelled && assignmentId) setLoading(false);
       }
     })();
 
@@ -723,7 +1128,9 @@ export default function AssignmentTaker() {
      re-check every 12 seconds (and whenever the window regains focus) so
      the trainer's tick/cross marks appear here without a manual refresh. */
   useEffect(() => {
-    if (!submission || submission.graded_at || !assignmentId) return;
+    // Grade against the RESOLVED module id — the URL token may be a course id.
+    const modId = assignment?.id;
+    if (!submission || submission.graded_at || !modId) return;
     let cancelled = false;
     const check = async () => {
       try {
@@ -734,7 +1141,7 @@ export default function AssignmentTaker() {
         const { data } = await supabase
           .from("assignment_submissions")
           .select("id, answers, submitted_at, graded_at, grade")
-          .eq("assignment_id", assignmentId)
+          .eq("assignment_id", modId)
           .eq("user_id", uid)
           .order("submitted_at", { ascending: false })
           .limit(1);
@@ -754,9 +1161,62 @@ export default function AssignmentTaker() {
       window.clearInterval(id);
       window.removeEventListener("focus", check);
     };
-  }, [assignmentId, submission]);
+  }, [assignment, submission]);
 
   const slides: Slide[] = useMemo(() => assignment?.content?.slides ?? [], [assignment]);
+
+  /* Jump to a slide by scrolling the document to its section — used by the
+     outline rail, the mobile drawer and the arrow keys. */
+  const jumpToSlide = (i: number) => {
+    document.getElementById(`slide-${i}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+
+  /* The module reads as one continuous document, so "which slide is current"
+     follows the reading position: an IntersectionObserver marks the section
+     in view as visited (progress strip + outline checks) and highlights that
+     row in the outline — Word's Navigation-pane behaviour. */
+  useEffect(() => {
+    const root = scrollRef.current;
+    if (!root || slides.length === 0 || submission) return;
+    const sections = Array.from(root.querySelectorAll<HTMLElement>("[data-slide]"));
+    if (sections.length === 0) return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        for (const en of entries) {
+          if (!en.isIntersecting) continue;
+          const idx = Number((en.target as HTMLElement).dataset.slide);
+          if (!Number.isNaN(idx)) {
+            setVisited((v) => (v.has(idx) ? v : new Set(v).add(idx)));
+            setCurrent(idx);
+          }
+        }
+      },
+      { root, rootMargin: "-20% 0px -60% 0px" }
+    );
+    sections.forEach((s) => io.observe(s));
+    return () => io.disconnect();
+  }, [slides.length, submission, assignment]);
+
+  /* A newly loaded module starts reading from the top of the page. */
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: 0 });
+  }, [assignment]);
+
+  /* Keyboard navigation (desktop): ←/→ jump between sections, unless the
+     trainee is typing in an answer field. */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+      if (slides.length < 2) return;
+      let idx = -1;
+      if (e.key === "ArrowRight") idx = Math.min(current + 1, slides.length - 1);
+      else if (e.key === "ArrowLeft") idx = Math.max(current - 1, 0);
+      if (idx >= 0) jumpToSlide(idx);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [slides.length, current]);
 
   const questions = useMemo(
     () =>
@@ -819,19 +1279,38 @@ export default function AssignmentTaker() {
     const user = raw ? JSON.parse(raw) : null;
     const uid = readUserId(user);
     const tenantId = readTenantId(user);
-    if (!uid || !assignmentId) return;
+    // Submit against the RESOLVED module id — the URL token may be a course id.
+    const modId = assignment?.id;
+    if (!uid || !modId) return;
 
     setSubmitting(true);
     setNotice(null);
     setShowMissing(false);
     try {
-      const base = {
+      /* The submission carries ONLY the trainee's answers to this module's
+         questions — notes and media blocks are learning material and never
+         part of it. Empty or stale entries are dropped. */
+      const clean: AnswerMap = {};
+      for (const { q } of questions) {
+        const v = answers[q.id];
+        if (isAnswered(v)) clean[q.id] = v;
+      }
+      const now = new Date().toISOString();
+      /* A module with no questions is pure learning material: "submitting"
+         it just records that the trainee read it. There is nothing to mark,
+         so it completes — and unlocks the next module — immediately. */
+      const reading = totalQuestions === 0;
+      const base: Record<string, unknown> = {
         id: newId(),
-        assignment_id: assignmentId,
+        assignment_id: modId,
         user_id: uid,
-        answers,
-        submitted_at: new Date().toISOString(),
+        answers: clean,
+        submitted_at: now,
       };
+      if (reading) {
+        base.graded_at = now;
+        base.grade = 100;
+      }
       // Prefer tenant-scoped insert; fall back if the column does not exist.
       let res = await supabase
         .from("assignment_submissions")
@@ -845,7 +1324,7 @@ export default function AssignmentTaker() {
         const existing = await supabase
           .from("assignment_submissions")
           .select("id, answers, submitted_at, graded_at, grade")
-          .eq("assignment_id", assignmentId)
+          .eq("assignment_id", modId)
           .eq("user_id", uid)
           .order("submitted_at", { ascending: false })
           .limit(1);
@@ -860,13 +1339,13 @@ export default function AssignmentTaker() {
 
       setSubmission({
         id: res.data?.id ?? "",
-        answers,
-        submitted_at: base.submitted_at,
-        graded_at: null,
-        grade: null,
+        answers: clean,
+        submitted_at: now,
+        graded_at: reading ? now : null,
+        grade: reading ? 100 : null,
       });
     } catch (e: any) {
-      setNotice(String(e?.message ?? "Could not submit. Please try again."));
+      setNotice(schemaHint(String(e?.message ?? "Could not submit. Please try again.")));
     } finally {
       setSubmitting(false);
     }
@@ -889,23 +1368,62 @@ export default function AssignmentTaker() {
         <div style={{ padding: "48px 24px", textAlign: "center" }}>
           <div style={{ ...TS.headline, color: C.red, marginBottom: 8 }}>Could not open this module</div>
           <div style={{ ...TS.body, color: C.sub, maxWidth: 460, margin: "0 auto" }}>{err ?? "Module not found."}</div>
-          <button
-            onClick={() => navigate(-1)}
-            style={{
-              marginTop: 18,
-              background: C.blue,
-              color: "#fff",
-              border: "none",
-              borderRadius: 12,
-              padding: "11px 20px",
-              fontSize: 14,
-              fontWeight: 700,
-              fontFamily: FONT,
-              cursor: "pointer",
-            }}
-          >
-            Go back
-          </button>
+          {assignmentId ? (
+            <div style={{ marginTop: 10, color: C.sub, fontFamily: "monospace", fontSize: 12, wordBreak: "break-all" }}>
+              Module id: {String(assignmentId)}
+            </div>
+          ) : null}
+          {failTrace && failTrace.length > 0 && (
+            <div
+              style={{
+                margin: "14px auto 0",
+                maxWidth: 460,
+                textAlign: "left",
+                fontFamily: "monospace",
+                fontSize: 12,
+                color: C.sub,
+                lineHeight: 1.7,
+              }}
+            >
+              {failTrace.map((t, i) => (
+                <div key={i}>{t}</div>
+              ))}
+            </div>
+          )}
+          <div style={{ marginTop: 18, display: "flex", gap: 10, justifyContent: "center", flexWrap: "wrap" }}>
+            <button
+              onClick={() => navigate("/user")}
+              style={{
+                background: C.blue,
+                color: "#fff",
+                border: "none",
+                borderRadius: 12,
+                padding: "11px 20px",
+                fontSize: 14,
+                fontWeight: 700,
+                fontFamily: FONT,
+                cursor: "pointer",
+              }}
+            >
+              Open my modules
+            </button>
+            <button
+              onClick={() => navigate(-1)}
+              style={{
+                background: "transparent",
+                color: C.sub,
+                border: `1px solid ${C.sub}`,
+                borderRadius: 12,
+                padding: "11px 20px",
+                fontSize: 14,
+                fontWeight: 700,
+                fontFamily: FONT,
+                cursor: "pointer",
+              }}
+            >
+              Go back
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -913,30 +1431,27 @@ export default function AssignmentTaker() {
 
   const alreadySubmitted = Boolean(submission);
   const graded = Boolean(submission?.graded_at);
-  const marks = extractMarks(submission?.answers);
+  const marks = effectiveMarks(submission?.answers);
   const gradeVal = submission?.grade ?? null;
   const passmark = assignment?.passmark ?? 0;
   const passed = passmark > 0 && gradeVal != null ? gradeVal >= passmark : true;
   const failed = graded && passmark > 0 && !passed;
+  /* A module with no questions is pure learning material: it completes when
+     the trainee finishes reading — no answers, no marking, no grade pill. */
+  const readingModule = totalQuestions === 0;
 
   return (
-    <div style={{ width: "100%", minHeight: "100vh", background: C.bg, fontFamily: FONT, color: C.text }}>
-      <TakerAppBar business={business} userName={userName} onBack={() => navigate(-1)} />
+    <div className="els-root" style={{ width: "100%", background: C.bg, fontFamily: FONT, color: C.text }}>
+      <style>{PLAYER_CSS}</style>
 
-      <div style={{ padding: "26px clamp(18px, 4vw, 44px) 80px" }}>
-        {/* ----------------------------- Title card ----------------------------- */}
-        <div style={{ ...CARD, padding: "20px 22px", marginBottom: 18 }}>
-          <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignment module</div>
-          <h1 style={{ ...TS.title, fontSize: 24, margin: 0, marginBottom: 6 }}>{assignment.title || "Untitled module"}</h1>
-          {assignment.description && (
-            <div style={{ ...TS.body, color: C.sub }}>{assignment.description}</div>
-          )}
-          {assignment.passmark > 0 && (
-            <div style={{ ...TS.caption, color: C.sub, marginTop: 8 }}>
-              Pass mark: {assignment.passmark}%
-            </div>
-          )}
-        </div>
+      <div className="els-body">
+        {/* The document desk: one uniform page, nothing above it — no header.
+            Back, contents, progress and submit all live in the pinned footer
+            below, like a word processor's status bar. The module itself is
+            one white sheet with the content flowing continuously from the
+            title down. */}
+        <div className="els-scroll" ref={scrollRef} style={{ background: "#E9E9EC" }}>
+          <div className="els-page" style={{ maxWidth: 848, boxSizing: "border-box" }}>
 
         {alreadySubmitted ? (
           /* --------------------------- Completed view --------------------------- */
@@ -962,12 +1477,16 @@ export default function AssignmentTaker() {
                 <IconCheck />
               </div>
               <div style={{ ...TS.headline, fontSize: 18, marginBottom: 4 }}>
-                {graded ? "Reviewed" : "Submitted"}
+                {readingModule && graded ? "Completed" : graded ? "Reviewed" : "Submitted"}
               </div>
               <div style={{ ...TS.caption, color: C.sub }}>
                 {formatDateTime(submission?.submitted_at ?? null)}
               </div>
-              {graded ? (
+              {graded && readingModule ? (
+                <div style={{ ...TS.caption, color: C.sub, marginTop: 12 }}>
+                  Reading module — it counts as completed automatically, nothing to mark.
+                </div>
+              ) : graded ? (
                 <div
                   style={{
                     display: "inline-block",
@@ -992,23 +1511,25 @@ export default function AssignmentTaker() {
               )}
             </div>
 
-            {/* Answer review with the trainer's tick/cross marks */}
+            {/* Answer review with the trainer's tick/cross marks. Question
+                modules only — a reading module has nothing to review. */}
+            {questions.length > 0 && (
             <div style={{ ...CARD, padding: "20px 22px" }}>
               <div style={{ ...TS.headline, marginBottom: 14 }}>
                 {graded ? "Your answers and marks" : "Your answers"}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {questions.map(({ q }, i) => {
-                  const mark = graded ? marks[q.id] ?? null : null;
+                  const eff = graded ? marks[q.id] ?? null : null;
                   return (
                     <div
                       key={q.id}
                       style={{
                         background: C.bg,
                         border:
-                          mark === "tick"
+                          eff?.mark === "tick"
                             ? "1px solid rgba(52,199,89,0.45)"
-                            : mark === "cross"
+                            : eff?.mark === "cross"
                             ? "1px solid rgba(255,59,48,0.45)"
                             : `1px solid ${C.sep}`,
                         borderRadius: 12,
@@ -1024,8 +1545,13 @@ export default function AssignmentTaker() {
                             {renderFormatted(q.prompt)}
                           </div>
                         </div>
-                        {mark && (
+                        {eff && (
                           <span
+                            title={
+                              eff.auto
+                                ? eff.reason || "Marked automatically from the answer key"
+                                : undefined
+                            }
                             style={{
                               display: "inline-flex",
                               alignItems: "center",
@@ -1036,12 +1562,13 @@ export default function AssignmentTaker() {
                               fontSize: 12,
                               fontWeight: 700,
                               whiteSpace: "nowrap",
-                              background: mark === "tick" ? "rgba(52,199,89,0.16)" : "rgba(255,59,48,0.10)",
-                              color: mark === "tick" ? "#1E8E4A" : C.red,
+                              background: eff.mark === "tick" ? "rgba(52,199,89,0.16)" : "rgba(255,59,48,0.10)",
+                              color: eff.mark === "tick" ? "#1E8E4A" : C.red,
                             }}
                           >
-                            {mark === "tick" ? <IconCheck /> : <IconCross />}
-                            {mark === "tick" ? "Correct" : "Incorrect"}
+                            {eff.mark === "tick" ? <IconCheck /> : <IconCross />}
+                            {eff.mark === "tick" ? "Correct" : "Incorrect"}
+                            {eff.auto ? " · auto" : ""}
                           </span>
                         )}
                       </div>
@@ -1051,11 +1578,9 @@ export default function AssignmentTaker() {
                     </div>
                   );
                 })}
-                {questions.length === 0 && (
-                  <div style={{ ...TS.body, color: C.sub }}>This module had no questions.</div>
-                )}
               </div>
             </div>
+            )}
           </div>
         ) : slides.length === 0 ? (
           <div style={{ ...CARD, padding: "48px 24px", textAlign: "center" }}>
@@ -1064,207 +1589,204 @@ export default function AssignmentTaker() {
           </div>
         ) : (
           <>
-            {/* ----------------- Slide navigation: numbered chips ----------------- */}
-            <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 6, marginBottom: 14 }}>
-              {slides.map((s, i) => {
-                const active = i === current;
-                return (
-                  <button
-                    key={s.id}
-                    onClick={() => setCurrent(i)}
-                    title={`Slide ${i + 1}${s.title ? `: ${s.title}` : ""}`}
-                    style={{
-                      width: 40,
-                      height: 40,
-                      borderRadius: 12,
-                      flexShrink: 0,
-                      border: active ? "none" : `1px solid ${C.sep}`,
-                      background: active ? C.blue : C.card,
-                      color: active ? "#fff" : C.text,
-                      fontSize: 15,
-                      fontWeight: 700,
-                      fontFamily: FONT,
-                      cursor: "pointer",
-                      boxShadow: active ? "0 4px 14px rgba(0,122,255,0.28)" : "none",
-                    }}
-                  >
-                    {i + 1}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* --- Thin progress bar: colour shows completion, no percentage --- */}
-            {totalQuestions > 0 && (
-              <div style={{ marginBottom: 18 }}>
-                <div style={{ marginBottom: 6 }}>
-                  <span style={{ ...TS.caption, color: C.sub }}>
-                    {answeredCount} of {totalQuestions} question{totalQuestions === 1 ? "" : "s"} answered
-                  </span>
-                </div>
-                <div
-                  style={{
-                    height: 6,
-                    borderRadius: 3,
-                    background: answeredCount === 0 ? "rgba(255,59,48,0.22)" : C.sep,
-                    overflow: "hidden",
-                  }}
-                >
-                  <div
-                    style={{
-                      height: "100%",
-                      width: `${pct}%`,
-                      borderRadius: 3,
-                      background: pct >= 100 ? C.green : C.orange,
-                      transition: "width .25s ease",
-                    }}
-                  />
-                </div>
+            {/* The document's Title, Word-style: one beautiful heading, a
+               hairline under it — then everything below flows as a single
+               continuous document. Each slide contributes only its title as
+               a plain Word-blue heading at the top of the hierarchy; there
+               are no section blocks, no "Slide N" labels, no separators. */}
+            <h1 style={{ fontSize: 28, fontWeight: 300, letterSpacing: -0.2, lineHeight: 1.3, color: C.text, margin: 0 }}>
+              {assignment.title || "Untitled module"}
+            </h1>
+            {assignment.description && (
+              <div style={{ ...TS.body, color: C.sub, lineHeight: 1.6, marginTop: 8 }}>
+                {assignment.description}
               </div>
             )}
+            {assignment.passmark > 0 && totalQuestions > 0 && (
+              <div style={{ ...TS.caption, color: C.sub, marginTop: 6 }}>
+                Pass mark: {assignment.passmark}% · {totalQuestions} question{totalQuestions === 1 ? "" : "s"}
+              </div>
+            )}
+            <div style={{ height: 1, background: C.sep, margin: "18px 0 22px" }} />
 
-            {/* ------------------------------ Slide ------------------------------ */}
-            <div style={{ ...CARD, padding: "22px 24px" }}>
-              <div style={{ ...TS.micro, color: C.sub, marginBottom: 4 }}>Slide {current + 1} of {slides.length}</div>
-              {slides[current].title && (
-                <h2 style={{ ...TS.title, margin: "0 0 14px" }}>{slides[current].title}</h2>
-              )}
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-                {slides[current].blocks.map((block) => {
+            {slides.map((s, i) => (
+              <section
+                key={s.id}
+                id={`slide-${i}`}
+                data-slide={i}
+                style={{ scrollMarginTop: 16, marginBottom: i < slides.length - 1 ? 18 : 0 }}
+              >
+                {s.title && (
+                  <h2 style={{ fontSize: 22, fontWeight: 600, color: "#2E74B5", margin: i === 0 ? "0 0 10px" : "12px 0 10px", lineHeight: 1.3, letterSpacing: -0.1 }}>
+                    {s.title}
+                  </h2>
+                )}
+                <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+                  {s.blocks.map((block) => {
                   if (block.type === "text") {
+                    const lvl = block.level ?? "body";
+                    const preset = HEADING_PRESETS[lvl];
                     return (
                       <p
                         key={block.id}
                         style={{
-                          ...TS.body,
-                          fontSize: 15.5,
-                          lineHeight: 1.55,
-                          margin: 0,
+                          ...(lvl === "body" ? { ...preset, margin: 0 } : preset),
                           whiteSpace: "pre-wrap",
                           textAlign: block.align,
+                          ...(block.color ? { color: block.color } : {}),
+                          ...(block.fontSize ? { fontSize: block.fontSize } : {}),
+                          ...(block.bold ? { fontWeight: 700 } : {}),
+                          ...(block.italic ? { fontStyle: "italic" } : {}),
                         }}
                       >
                         {renderFormatted(block.text)}
                       </p>
                     );
                   }
+                  if (block.type === "callout") {
+                    const p = CALLOUT_PRESETS[block.variant];
+                    return (
+                      <div
+                        key={block.id}
+                        style={{
+                          background: p.bg,
+                          border: `1px solid ${p.border}`,
+                          borderRadius: 6,
+                          padding: "13px 16px",
+                          textAlign: block.align,
+                        }}
+                      >
+                        {block.title && (
+                          <div style={{ fontSize: 13, fontWeight: 700, color: p.title, textTransform: "uppercase", letterSpacing: 0.6, marginBottom: 7 }}>
+                            {block.title}
+                          </div>
+                        )}
+                        <div style={{ fontSize: 14, lineHeight: 1.6, color: "#1a2a3a", whiteSpace: "pre-wrap" }}>
+                          {renderFormatted(block.body)}
+                        </div>
+                      </div>
+                    );
+                  }
+                  if (block.type === "table") {
+                    const cellAlign = block.align;
+                    return (
+                      <div key={block.id} style={{ overflowX: "auto" }}>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 14 }}>
+                          <thead>
+                            <tr>
+                              {block.headers.map((h, i) => (
+                                <th
+                                  key={i}
+                                  style={{ background: "#1a5276", color: "#fff", fontWeight: 700, textAlign: cellAlign, padding: "9px 12px", border: "1px solid #1a5276" }}
+                                >
+                                  {renderFormatted(h)}
+                                </th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {block.rows.map((row, ri) => (
+                              <tr key={ri}>
+                                {row.map((cell, ci) => (
+                                  <td
+                                    key={ci}
+                                    style={{
+                                      padding: "9px 12px",
+                                      border: "1px solid #e5e5ea",
+                                      background: block.striped && ri % 2 === 1 ? "#f7f9fb" : "#fff",
+                                      color: "#1a2a3a",
+                                      textAlign: cellAlign,
+                                    }}
+                                  >
+                                    {renderFormatted(cell)}
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    );
+                  }
+                  if (block.type === "divider") {
+                    return <hr key={block.id} style={{ border: "none", borderTop: "1px solid #b8cbd8", margin: "18px 0" }} />;
+                  }
                   if (block.type === "media") {
                     return <MediaView key={block.id} block={block} />;
                   }
 
-                  // question
+                  // question — rendered as part of the document itself, like a
+                  // worksheet: a numbered stem, lettered options, and a written
+                  // answer on a ruled line (or in a box for essays). No panels,
+                  // no circles, no field chrome — it is ink on the page.
                   const value = answers[block.id];
                   const answered = isAnswered(value);
                   const flagged = showMissing && block.required && !answered;
                   return (
-                    <div
-                      key={block.id}
-                      id={`q-${block.id}`}
-                      style={{
-                        background: flagged ? "rgba(255,59,48,0.045)" : C.bg,
-                        border: flagged ? "1.5px solid rgba(255,59,48,0.5)" : `1px solid ${C.sep}`,
-                        borderRadius: 14,
-                        padding: 16,
-                        scrollMarginTop: 84,
-                        transition: "border-color .2s, background .2s",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                        <span
-                          style={{
-                            width: 26,
-                            height: 26,
-                            borderRadius: 999,
-                            background: answered ? "rgba(52,199,89,0.16)" : "rgba(0,122,255,0.12)",
-                            color: answered ? "#1E8E4A" : C.blue,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            fontSize: 13,
-                            fontWeight: 800,
-                            flexShrink: 0,
-                            marginTop: 1,
-                          }}
-                        >
-                          {answered ? <IconCheck /> : questionNumber[block.id] ?? "?"}
-                        </span>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div
-                            style={{
-                              ...TS.body,
-                              fontSize: 15.5,
-                              fontWeight: 600,
-                              lineHeight: 1.45,
-                              whiteSpace: "pre-wrap",
-                            }}
-                          >
-                            {renderFormatted(block.prompt)}
-                          </div>
-                          {flagged && (
-                            <div style={{ ...TS.caption, color: C.red, marginTop: 4 }}>
-                              This question needs an answer before submitting.
-                            </div>
-                          )}
-                        </div>
+                    <div key={block.id} id={`q-${block.id}`} style={{ scrollMarginTop: 24 }}>
+                      <div style={{ ...TS.body, fontSize: 15, lineHeight: 1.55, whiteSpace: "pre-wrap", margin: 0 }}>
+                        <span style={{ fontWeight: 700, color: answered ? "#1E8E4A" : C.text }}>
+                          {questionNumber[block.id] ?? "?"}.
+                        </span>{" "}
+                        <span style={{ fontWeight: 600 }}>{renderFormatted(block.prompt)}</span>
                       </div>
+                      {flagged && (
+                        <div style={{ ...TS.caption, color: C.red, marginTop: 4, marginBottom: 4 }}>
+                          This question needs an answer before submitting.
+                        </div>
+                      )}
 
-                      <div style={{ marginTop: 12 }}>
-                        {block.kind === "short" && (
-                          <input
+                      {block.kind === "short" && (
+                        <input
+                          className="els-qinput"
+                          value={typeof value === "string" ? value : ""}
+                          onChange={(e) => setAnswer(block.id, e.target.value)}
+                          placeholder="Type your answer…"
+                        />
+                      )}
+
+                      {block.kind === "long" && (
+                        <>
+                          <textarea
+                            className="els-qarea"
                             value={typeof value === "string" ? value : ""}
                             onChange={(e) => setAnswer(block.id, e.target.value)}
+                            rows={5}
                             placeholder="Type your answer…"
-                            style={inputStyle}
-                            onFocus={(e) => focusBorder(true, e)}
-                            onBlur={(e) => focusBorder(false, e)}
                           />
-                        )}
+                          {typeof value === "string" && value.length > 0 && (
+                            <div style={{ ...TS.caption, color: C.sub, textAlign: "right", marginTop: 6 }}>
+                              {value.length} character{value.length === 1 ? "" : "s"}
+                            </div>
+                          )}
+                        </>
+                      )}
 
-                        {block.kind === "long" && (
-                          <>
-                            <textarea
-                              value={typeof value === "string" ? value : ""}
-                              onChange={(e) => setAnswer(block.id, e.target.value)}
-                              rows={5}
-                              placeholder="Type your answer…"
-                              style={{ ...inputStyle, minHeight: 150, resize: "vertical", display: "block" }}
-                              onFocus={(e) => focusBorder(true, e)}
-                              onBlur={(e) => focusBorder(false, e)}
-                            />
-                            {typeof value === "string" && value.length > 0 && (
-                              <div style={{ ...TS.caption, color: C.sub, textAlign: "right", marginTop: 6 }}>
-                                {value.length} character{value.length === 1 ? "" : "s"}
-                              </div>
-                            )}
-                          </>
-                        )}
-
-                        {(block.kind === "single" || block.kind === "multi") && (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                            {block.options.map((opt) => {
-                              const selected =
-                                block.kind === "single" ? value === opt : Array.isArray(value) && value.includes(opt);
-                              return (
-                                <OptionRow
-                                  key={opt}
-                                  kind={block.kind as "single" | "multi"}
-                                  selected={Boolean(selected)}
-                                  label={opt}
-                                  onToggle={() =>
-                                    block.kind === "single" ? setAnswer(block.id, opt) : toggleMulti(block.id, opt)
-                                  }
-                                />
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
+                      {(block.kind === "single" || block.kind === "multi") && (
+                        <div style={{ display: "flex", flexDirection: "column", margin: "2px 0 0 14px" }}>
+                          {block.options.map((opt, oi) => {
+                            const selected =
+                              block.kind === "single" ? value === opt : Array.isArray(value) && value.includes(opt);
+                            return (
+                              <OptionRow
+                                key={opt}
+                                letter={String.fromCharCode(65 + oi)}
+                                selected={Boolean(selected)}
+                                label={opt}
+                                onToggle={() =>
+                                  block.kind === "single" ? setAnswer(block.id, opt) : toggleMulti(block.id, opt)
+                                }
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
                   );
-                })}
-              </div>
-            </div>
+                  })}
+                </div>
+              </section>
+            ))}
 
             {notice && (
               <div
@@ -1283,78 +1805,195 @@ export default function AssignmentTaker() {
               </div>
             )}
 
-            {/* ------------------------------ Nav bar ------------------------------ */}
-            <div style={{ display: "flex", gap: 10, marginTop: 18, alignItems: "center" }}>
-              {current > 0 ? (
-                <button
-                  onClick={() => setCurrent(current - 1)}
-                  style={{
-                    background: C.card,
-                    color: C.text,
-                    border: `1px solid ${C.sep}`,
-                    borderRadius: 12,
-                    padding: "12px 20px",
-                    fontSize: 14,
-                    fontWeight: 600,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                  }}
-                >
-                  Previous
-                </button>
-              ) : (
-                <div style={{ flex: 0 }} />
-              )}
-              <div style={{ flex: 1 }} />
-              {current < slides.length - 1 ? (
-                <button
-                  onClick={() => setCurrent(current + 1)}
-                  style={{
-                    background: C.blue,
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 12,
-                    padding: "12px 24px",
-                    fontSize: 14,
-                    fontWeight: 700,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                    boxShadow: "0 4px 14px rgba(0,122,255,0.28)",
-                  }}
-                >
-                  Next slide
-                </button>
-              ) : (
-                <button
-                  onClick={handleSubmit}
-                  disabled={submitting}
-                  style={{
-                    background: C.green,
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 12,
-                    padding: "12px 24px",
-                    fontSize: 14,
-                    fontWeight: 700,
-                    fontFamily: FONT,
-                    cursor: submitting ? "default" : "pointer",
-                    opacity: submitting ? 0.65 : 1,
-                    boxShadow: "0 4px 14px rgba(52,199,89,0.30)",
-                  }}
-                >
-                  {submitting ? "Submitting…" : "Submit assignment"}
-                </button>
-              )}
-            </div>
-
             {totalQuestions > 0 && (
-              <div style={{ ...TS.caption, color: C.sub, textAlign: "center", marginTop: 14 }}>
-                You can move between slides with the numbered buttons — answers are kept until you submit.
+              <div style={{ ...TS.caption, color: C.sub, textAlign: "center", marginTop: 22 }}>
+                Answers are saved as you scroll — submit when you are done.
+              </div>
+            )}
+            {totalQuestions === 0 && (
+              <div style={{ ...TS.caption, color: C.sub, textAlign: "center", marginTop: 22 }}>
+                This module is reading material — finish it to unlock the next module.
               </div>
             )}
           </>
         )}
+          </div>
+        </div>
       </div>
+
+      {/* The only chrome left: a pinned status bar along the bottom, like a
+          word processor's — back, contents, reading progress and the submit
+          action, all in reach without ever scrolling for them. */}
+      {(slides.length > 0 || alreadySubmitted) && (
+        <div
+          className="els-foot"
+          style={{
+            background: "rgba(255,255,255,0.94)",
+            backdropFilter: "saturate(180%) blur(18px)",
+            WebkitBackdropFilter: "saturate(180%) blur(18px)",
+            borderTop: `1px solid ${C.sep}`,
+            padding: `0 clamp(16px, 3vw, 28px) max(6px, env(safe-area-inset-bottom))`,
+          }}
+        >
+          {!alreadySubmitted && (
+            <div
+              style={{
+                height: 2,
+                background: `linear-gradient(to right, ${C.green} ${Math.max(0, Math.min(100, slides.length > 0 ? (visited.size / slides.length) * 100 : 0))}%, transparent 0%)`,
+              }}
+            />
+          )}
+          <div style={{ maxWidth: 848, margin: "0 auto", display: "flex", alignItems: "center", gap: 10, padding: "6px 0 8px" }}>
+            <button
+              onClick={() => navigate(-1)}
+              title="Back"
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 8,
+                border: "none",
+                background: "transparent",
+                color: C.blue,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+                flexShrink: 0,
+              }}
+            >
+              <IconChevronLeft />
+            </button>
+            {!alreadySubmitted && slides.length > 1 && (
+              <button
+                onClick={() => setOutlineOpen(true)}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  height: 34,
+                  padding: "0 13px",
+                  borderRadius: 8,
+                  border: `1px solid ${C.sep}`,
+                  background: C.card,
+                  color: C.text,
+                  fontFamily: FONT,
+                  fontSize: 13,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  flexShrink: 0,
+                }}
+              >
+                <span style={{ display: "inline-flex", flexDirection: "column", gap: 3 }}>
+                  <span style={{ width: 13, height: 2, background: "currentColor", borderRadius: 2 }} />
+                  <span style={{ width: 13, height: 2, background: "currentColor", borderRadius: 2 }} />
+                  <span style={{ width: 13, height: 2, background: "currentColor", borderRadius: 2 }} />
+                </span>
+                Contents
+              </button>
+            )}
+            {!alreadySubmitted && (
+              <div style={{ ...TS.caption, color: C.sub, minWidth: 0, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {totalQuestions > 0
+                  ? `${answeredCount} of ${totalQuestions} question${totalQuestions === 1 ? "" : "s"} answered`
+                  : "Reading module"}
+              </div>
+            )}
+            <div style={{ flex: 1 }} />
+            {!alreadySubmitted && (
+              <button
+                onClick={handleSubmit}
+                disabled={submitting}
+                style={{
+                  background: C.green,
+                  color: "#fff",
+                  border: "none",
+                  borderRadius: 6,
+                  padding: "10px 22px",
+                  fontSize: 14,
+                  fontWeight: 700,
+                  fontFamily: FONT,
+                  cursor: submitting ? "default" : "pointer",
+                  opacity: submitting ? 0.65 : 1,
+                  boxShadow: "0 4px 14px rgba(52,199,89,0.30)",
+                }}
+              >
+                {submitting
+                  ? "Submitting…"
+                  : totalQuestions === 0
+                  ? "Finish module"
+                  : "Submit assignment"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Contents drawer (opened from the footer's Contents button) */}
+      {outlineOpen && (
+        <div
+          onClick={() => setOutlineOpen(false)}
+          style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.38)", zIndex: 90 }}
+        />
+      )}
+      {outlineOpen && (
+        <nav
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            bottom: 0,
+            width: "min(320px, 86vw)",
+            background: "#fff",
+            zIndex: 100,
+            boxShadow: "0 0 44px rgba(0,0,0,0.2)",
+            overflowY: "auto",
+            display: "flex",
+            flexDirection: "column",
+            boxSizing: "border-box",
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "13px 12px 10px 16px",
+              borderBottom: `1px solid ${C.sep}`,
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ ...TS.headline, fontSize: 15 }}>Module contents</span>
+            <button
+              onClick={() => setOutlineOpen(false)}
+              title="Close"
+              style={{
+                width: 32,
+                height: 32,
+                borderRadius: 10,
+                border: "none",
+                background: "transparent",
+                color: C.sub,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "center",
+                cursor: "pointer",
+              }}
+            >
+              <IconCross />
+            </button>
+          </div>
+          <OutlineList
+            slides={slides}
+            current={current}
+            visited={visited}
+            answers={answers}
+            onPick={(i) => {
+              jumpToSlide(i);
+              setOutlineOpen(false);
+            }}
+          />
+        </nav>
+      )}
     </div>
   );
 }

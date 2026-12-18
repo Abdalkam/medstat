@@ -39,6 +39,50 @@ export interface FormCache {
   synced?: boolean;
 }
 
+/* ================= books / reading materials ================= */
+
+// Domain shape cached in the `books` table (v21 below) and returned by
+// bookDB.ts, which maps the snake_case fetch_books / create_book RPC rows to
+// this camelCase shape. Defined here — next to the other db.ts-owned types —
+// so the whole feature needs no extra module: only db.ts + bookDB.ts.
+
+export type MaterialType =
+  | "book"
+  | "reading_material"
+  | "presentation"
+  | "video"
+  | "other";
+
+export interface Book {
+  id: string;
+  tenantId: string;
+  /** The course this material is categorised under (courses.id). */
+  courseId: string;
+  title: string;
+  description?: string | null;
+  author?: string | null;
+  materialType: MaterialType;
+  /** Original file name — what the trainee sees / downloads as. */
+  fileName: string;
+  /** Cloud storage path of the bytes: {tenantId}/{bookId}/{safe_file_name}. */
+  filePath: string;
+  fileType?: string | null;
+  /** Size in bytes (bigint arrives as text from PostgREST — mapped to number). */
+  fileSize?: number | null;
+  /** Admin's "Allow downloads" switch: while false, trainees/trainers still SEE
+   *  the book on their course shelf, but downloading is blocked (UI + server). */
+  isAuthorised: boolean;
+  authorisedAt?: string | null;
+  authorisedBy?: string | null;
+  downloadCount?: number;
+  uploadedBy?: string | null;
+  createdAt: string;
+  updatedAt?: string;
+  deletedAt?: string | null;
+  /** true once the row came from the cloud (set on every syncBooks refresh). */
+  synced?: boolean;
+}
+
 export async function generateConsistentId(prefix: string, uniqueString: string): Promise<string> {
   const encoder = new TextEncoder();
   const data = encoder.encode(uniqueString.toLowerCase().trim());
@@ -66,6 +110,7 @@ export class MedstatDatabase extends Dexie {
   smsLogs!: Table<SmsLog, string>;
   allowedSpeakers!: Table<AllowedSpeaker, string>;
   formCache!: Table<FormCache, string>;
+  books!: Table<Book, string>;
   tombstones!: Table<Tombstone, string>;
 
   constructor() {
@@ -266,6 +311,43 @@ export class MedstatDatabase extends Dexie {
       }
     });
 
+    // v21 — Books / reading materials. bookDB.ts holds BOTH layers in one
+    // file: the cloud side (fetch_books / create_book / ... SECURITY DEFINER
+    // RPCs + the storage bucket) and the local cache on top of this table.
+    // The cached rows mirror what the
+    // fetch_books RPC returns for the signed-in user: admins get every live
+    // book of the tenant, trainees / trainers only the authorised books of
+    // their own courses. `synced: true` marks rows that came from the cloud
+    // (bookDB.ts's syncBooks sets it on every refresh).
+    //
+    // Books are NOT tracked in tombstones, on purpose: create / authorise /
+    // soft-delete all happen server-side through RPCs (they need the storage
+    // bucket anyway), so there is no local delete to retry against the cloud.
+    // Rows the cloud stops returning (soft-deleted, authorisation revoked, no
+    // longer in the user's course set) are dropped from the cache on the next
+    // syncBooks() run. New table only — no data migration needed.
+    this.version(21).stores({
+      users: "id,tenantId,email,username,role,createdAt,synced",
+      courses: "id,tenantId,name,createdAt",
+      materials: "id,courseId,title,fileType,presentationOrder,createdAt",
+      enrollments: "id,tenantId,courseId,userId,[userId+courseId],createdAt",
+      liveSessions: "id,courseId,trainerId,active,createdAt",
+      livePresentations: "id,courseId,materialId",
+      chatMessages: "id,courseId,userId,createdAt",
+      settings: "id,tenantId",
+      activeAttendances: "userId,courseId,[userId+courseId]",
+      raisedHands: "userId,courseId,[userId+courseId]",
+      assignments: "id,tenantId,courseId,trainerId",
+      assignmentFields: "id,assignmentId,type",
+      assignmentSubmissions: "id,assignmentId,userId",
+      schedules: "id,tenantId,courseId,trainerId,scheduledAt",
+      smsLogs: "id,tenant_id,phone,status,sentAt",
+      allowedSpeakers: "userId",
+      formCache: "id, tenant_id, status",
+      tombstones: "id, entityType, entityId, tenantId, status",
+      books: "id,tenantId,courseId,materialType,isAuthorised,createdAt,synced"
+    });
+
     this.users.hook('creating', (_primKey, obj, _transaction) => {
       if (!obj.createdAt) obj.createdAt = new Date().toISOString();
       if (!obj.assignedCourses) obj.assignedCourses = [];
@@ -274,6 +356,12 @@ export class MedstatDatabase extends Dexie {
 
     this.courses.hook('creating', (_primKey, obj, _transaction) => {
       if (!obj.createdAt) obj.createdAt = new Date().toISOString();
+    });
+
+    this.books.hook('creating', (_primKey, obj, _transaction) => {
+      if (!obj.createdAt) obj.createdAt = new Date().toISOString();
+      if (obj.isAuthorised === undefined) obj.isAuthorised = false;
+      if (obj.synced === undefined) obj.synced = false;
     });
   }
 }

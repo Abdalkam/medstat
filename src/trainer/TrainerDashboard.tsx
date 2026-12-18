@@ -8,9 +8,16 @@ import {
   pullEnrollmentsFromCloud,
   getCourseLearnerCounts,
 } from "../database/courseDB";
+// Course Books & Materials — shared section (books attached to your courses;
+// the admin's "Allow downloads" switch locks/unlocks downloads per book)
+import CourseBooks from "../library/CourseBooks";
+// Case Gallery — shared section (clinical cases: trainees upload a video +
+// clinical notes; the trainer's gallery reveals cases from his own
+// trainees only)
+import CaseGallery from "../library/CaseGallery";
 
 /* ------------------------------------------------------------------ */
-/*  TrainerDashboard — Microsoft Teams (Fluent 2) look                 */
+/*  TrainerDashboard — Material Design 3 (Android) look                 */
 /*                                                                     */
 /*  Instant-data strategy (offline-first, zero skeleton on re-visits): */
 /*   1. First paint reads localStorage synchronously — cached user,    */
@@ -88,76 +95,93 @@ const DANGER = "#B3261E";         // M3 error
 const DANGER_TINT = "#F9DEDC";    // errorContainer
 
 const FONT_STACK =
-  "'Roboto', 'Roboto Flex', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif";
+  "'Roboto', 'Roboto Flex', 'Segoe UI', -apple-system, BlinkMacSystemFont, 'Helvetica Neue', Arial, sans-serif";
 
 const TD_CSS = `
 .td-root { min-height:100vh; min-height:100dvh; width:100%; background:${CANVAS}; color:${TEXT};
   font-family:${FONT_STACK}; -webkit-text-size-adjust:100%; text-size-adjust:100%; }
 .td-root *, .td-root *::before, .td-root *::after { box-sizing:border-box; }
 
-/* ---------------- left app rail (Teams navigation) ---------------- */
-.td-rail { position:fixed; top:0; left:0; bottom:0; width:80px; background:${RAIL_BG};
-  display:flex; flex-direction:column; align-items:center; gap:4px; padding:10px 0 12px; z-index:40; }
+/* ---------------- left app rail (M3 navigation rail) ---------------- */
+.td-rail { position:fixed; top:0; left:0; bottom:0; width:92px; background:${RAIL_BG};
+  display:flex; flex-direction:column; align-items:center; gap:4px; padding:10px 0 12px;
+  z-index:40; overflow-y:auto; }
 /* Single brand anchor: the business logo + name live in the top app bar
    only. The left rail used to repeat the logo (double-logo report) — the
-   rail is now pure navigation, matching Microsoft Teams. */
-.td-railnav { display:flex; flex-direction:column; gap:4px; margin-top:10px; }
-.td-railbtn { position:relative; width:56px; height:56px; border:none; border-radius:999px;
-  background:transparent; color:${TEXT_2}; display:flex; align-items:center; justify-content:center;
-  cursor:pointer; transition:background .12s ease, color .12s ease; }
+   rail is now pure navigation, matching M3 navigation rails. */
+.td-railnav { display:flex; flex-direction:column; gap:2px; margin-top:10px; }
+.td-raildiv { width:56px; height:1px; background:${STROKE}; margin:10px 0 4px; flex-shrink:0; }
+/* Upload / Attendance / Schedule live in the rail (disabled until a course
+   card is selected); Live class and Assignment live on each course card. */
+.td-railactions { display:flex; flex-direction:column; gap:2px; }
+.td-railbtn { position:relative; width:64px; min-height:56px; border:none; border-radius:16px;
+  background:transparent; color:${TEXT_2}; display:flex; flex-direction:column; align-items:center;
+  justify-content:center; gap:3px; padding:5px 2px; cursor:pointer; font-family:inherit;
+  transition:background .12s ease, color .12s ease; }
+.td-raillabel { font-size:10.5px; font-weight:600; line-height:1.25; color:inherit; text-align:center; }
 .td-railbtn:hover { background:${PRESSED_BG}; color:${TEXT}; }
 .td-railbtn:active { background:${STROKE}; }
-.td-railbtn.active { background:${BRAND_TINT}; color:${BRAND}; }
-.td-railbtn.active::before { content:""; position:absolute; left:-10px; top:12px; width:3px; height:20px;
-  border-radius:2px; background:${BRAND}; }
+.td-railbtn:disabled { opacity:.38; cursor:default; }
+.td-railbtn:disabled:hover { background:transparent; color:${TEXT_2}; }
+.td-railbtn.active { background:transparent; color:${BRAND}; }
+.td-railbtn.active:hover { background:transparent; color:${BRAND}; }
+/* M3 active rail item: rounded tonal pill BEHIND the icon, label below.
+   The svg needs position:relative so it paints above the ::before pill. */
+.td-railbtn.active::before { content:""; position:absolute; left:50%; margin-left:-24px; top:4px;
+  width:48px; height:32px; border-radius:16px; background:${BRAND_TINT}; }
+.td-railbtn svg { position:relative; }
 .td-railbadge { position:absolute; top:3px; right:3px; min-width:17px; height:17px; border-radius:9px;
   background:${DANGER}; color:#fff; font-size:10.5px; font-weight:600; display:flex; align-items:center;
   justify-content:center; padding:0 4px; border:2px solid ${RAIL_BG}; box-sizing:content-box; }
 .td-railspacer { flex:1; }
 
 /* ---------------- top bar ---------------- */
-.td-main { margin-left:80px; display:flex; flex-direction:column; min-width:0; min-height:100dvh; }
+.td-main { margin-left:92px; display:flex; flex-direction:column; min-width:0; min-height:100dvh; }
 .td-bar { position:sticky; top:0; z-index:30; background:#fff; border-bottom:1px solid ${STROKE};
   box-shadow:0 1px 3px rgba(0,0,0,.04); }
 .td-bar-grid { display:grid; grid-template-columns:1fr auto; align-items:center;
   gap:14px; padding:8px clamp(12px,2.5vw,20px); }
 .td-brand { display:flex; align-items:center; gap:10px; min-width:0; }
-.td-logo { width:34px; height:34px; border-radius:6px; object-fit:contain; background:#fff;
+.td-logo { width:34px; height:34px; border-radius:12px; object-fit:contain; background:#fff;
   flex-shrink:0; }
 .td-logo-fallback { display:flex; align-items:center; justify-content:center; background:${BRAND};
   color:#fff; font-weight:600; font-size:15px; border:none; }
-.td-name { margin:0; font-size:15px; font-weight:600; color:${TEXT}; line-height:1.25;
-  overflow-wrap:break-word; }
+/* Business name (app-bar title). Weight 600 with zero tracking reads as
+   "congested" — a small positive letter-spacing opens the counters, the bump
+   to 16px matches M3 Title Medium, and nowrap+ellipsis keeps it on one line
+   next to the logo instead of wrapping into a cramped stack. */
+.td-name { margin:0; font-size:16px; font-weight:600; color:${TEXT}; line-height:1.3;
+  letter-spacing:.2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .td-phone { font-size:12px; color:${TEXT_3}; text-decoration:none; display:inline-flex;
   align-items:center; gap:5px; margin-top:1px; white-space:nowrap; }
 .td-phone:hover { color:${BRAND}; text-decoration:underline; }
 
-/* Search lives in the page body now (below the heading) — Fluent input style:
-   white surface, hairline border, brand border on focus. */
-.td-search { display:flex; align-items:center; gap:8px; background:#fff;
-  border:1px solid ${STROKE_2}; border-radius:6px; padding:6px 12px; color:${TEXT_3};
-  transition:border-color .12s; }
-.td-search:focus-within { border-color:${BRAND}; }
-/* Search shares the heading line: sits right after the count pill while the
-   refresh button keeps its auto margin, pinning it to the far right.
+/* Search lives in the page body now (below the heading) — M3 search bar:
+   tonal surface, fully rounded, primary ring on focus. */
+.td-search { display:flex; align-items:center; gap:8px; background:${PRESSED_BG};
+  border:none; border-radius:999px; padding:9px 16px; color:${TEXT_3};
+  transition:background .12s, box-shadow .12s; }
+.td-search:focus-within { background:#fff; box-shadow:inset 0 0 0 1.5px ${BRAND}; }
+/* Search shares the heading line: sits right after the count pill (or the
+   selected-course chip) as the trailing element.
    On small screens the search wraps onto its own full-width line. */
 .td-heading-search { width:min(320px,100%); min-width:0; }
 .td-search svg { flex-shrink:0; }
 .td-search input { flex:1; min-width:0; border:none; outline:none; background:transparent;
-  font:inherit; font-size:13.5px; color:${TEXT}; }
+  font:inherit; font-size:16px; color:${TEXT}; }
 .td-search input::placeholder { color:${PLACEHOLDER}; }
 
 .td-bar-actions { display:flex; align-items:center; justify-content:flex-end; gap:8px; }
 .td-chip { display:flex; align-items:center; gap:9px; background:transparent; border:none;
-  border-radius:6px; padding:4px 10px 4px 4px; max-width:230px; min-width:0; cursor:pointer;
+  border-radius:999px; padding:4px 10px 4px 4px; max-width:230px; min-width:0; cursor:pointer;
   font-family:inherit; transition:background .12s; }
 .td-chip:hover { background:${HOVER_BG}; }
-.td-avatar { position:relative; width:32px; height:32px; border-radius:5px; background:${BRAND};
+.td-avatar { position:relative; width:32px; height:32px; border-radius:999px; background:${BRAND};
   color:#fff; font-size:12.5px; font-weight:600; display:flex; align-items:center; justify-content:center;
   overflow:visible; flex-shrink:0; }
-.td-avatar > img, .td-avatar > span:first-child { width:100%; height:100%; border-radius:5px;
+.td-avatar > img, .td-avatar > span:first-child { width:100%; height:100%; border-radius:999px;
   overflow:hidden; display:flex; align-items:center; justify-content:center; }
-.td-avatar img { width:100%; height:100%; object-fit:cover; border-radius:5px; }
+.td-avatar img { width:100%; height:100%; object-fit:cover; border-radius:999px; }
 .td-presence { position:absolute; right:-2px; bottom:-2px; width:11px; height:11px; border-radius:50%;
   background:${PRESENCE_GREEN}; border:2px solid #fff; }
 .td-username { font-size:13px; font-weight:600; color:${TEXT}; }
@@ -168,24 +192,35 @@ const TD_CSS = `
 .td-body { flex:1; width:100%; max-width:1640px; margin:0 auto;
   padding:clamp(16px,3vw,28px) clamp(14px,3vw,28px) 56px; }
 .td-heading { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:2px 2px 18px; }
-.td-heading h2 { margin:0; font-size:clamp(19px,2.2vw,23px); font-weight:600; color:${TEXT}; }
-.td-count { background:#fff; border:1px solid ${STROKE}; border-radius:8px; padding:3px 10px;
-  font-size:12px; font-weight:600; color:${TEXT_3}; white-space:nowrap; }
-.td-refresh { margin-left:auto; width:32px; height:32px; border-radius:6px; border:none;
-  background:transparent; color:${TEXT_3}; display:flex; align-items:center; justify-content:center;
-  cursor:pointer; transition:background .12s, color .12s; }
-.td-refresh:hover { background:${HOVER_BG}; color:${BRAND}; }
-.td-refresh:disabled { opacity:.5; cursor:default; }
+.td-heading h2 { margin:0; font-size:clamp(20px,2.3vw,24px); font-weight:500; color:${TEXT}; }
+.td-count { background:#E8DEF8; border:none; border-radius:8px; padding:4px 12px;
+  font-size:12.5px; font-weight:600; color:#1D192B; white-space:nowrap; }
+/* Selected-course chip: names the course the rail actions act on. */
+.td-selchip { display:inline-flex; align-items:center; gap:2px; background:${BRAND_TINT}; color:${BRAND};
+  border-radius:999px; padding:4px 6px 4px 12px; font-size:12.5px; font-weight:600;
+  max-width:min(300px,100%); min-width:0; white-space:nowrap; }
+.td-selchip-name { overflow:hidden; text-overflow:ellipsis; min-width:0; }
+.td-selclear { width:22px; height:22px; border-radius:999px; border:none; background:transparent;
+  color:${BRAND}; display:flex; align-items:center; justify-content:center; cursor:pointer;
+  flex-shrink:0; padding:0; }
+.td-selclear:hover { background:rgba(103,80,164,.14); }
+.td-hint { font-size:12px; color:${TEXT_3}; white-space:nowrap; }
 
 .td-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));
   gap:clamp(14px,1.8vw,20px); }
 
-/* Cards: soft radius, gentle hover lift — Fluent 2 depth, no layout shift. */
-.td-card { background:#fff; border:1px solid ${STROKE}; border-radius:16px; overflow:hidden;
-  display:flex; flex-direction:column; min-width:0;
+/* M3 outlined cards: 12dp radius, elevation-1 hover lift, no layout shift. */
+.td-card { background:#fff; border:1px solid ${STROKE}; border-radius:12px; overflow:hidden;
+  display:flex; flex-direction:column; min-width:0; cursor:pointer;
   box-shadow:0 1px 2px rgba(0,0,0,.06); transition:box-shadow .18s ease, transform .18s ease; }
-.td-card:hover { transform:translateY(-2px);
-  box-shadow:0 8px 20px rgba(0,0,0,.10), 0 2px 6px rgba(0,0,0,.07); }
+.td-card:hover { transform:translateY(-1px);
+  box-shadow:0 2px 6px rgba(0,0,0,.10), 0 1px 2px rgba(0,0,0,.06); }
+/* Selected card (all actions now live in the rail): primary ring + check
+   badge on the media. An outline avoids the layout shift a 2px border adds. */
+.td-card.selected { outline:2px solid ${BRAND}; outline-offset:2px; }
+.td-check { position:absolute; top:10px; right:10px; width:26px; height:26px; border-radius:999px;
+  background:${BRAND}; color:#fff; display:flex; align-items:center; justify-content:center;
+  box-shadow:0 1px 4px rgba(0,0,0,.25); }
 
 .td-media { position:relative; width:100%; height:clamp(140px,20vw,180px); background:${BRAND_TINT}; }
 .td-media img { width:100%; height:100%; object-fit:cover; display:block; }
@@ -200,32 +235,34 @@ const TD_CSS = `
 .td-meta { display:flex; flex-wrap:wrap; gap:6px; margin-top:12px; }
 /* Pills wrap as whole units (container flex-wrap) — labels never break mid-word. */
 .td-metapill { display:inline-flex; align-items:center; gap:6px; font-size:12px; font-weight:600;
-  color:${TEXT_2}; background:${CANVAS}; border:1px solid ${STROKE}; border-radius:8px; padding:4px 10px;
+  color:${TEXT_2}; background:${RAIL_BG}; border:none; border-radius:999px; padding:5px 12px;
   white-space:nowrap; }
-/* Fluent accent-tint CTA — the one prominent action inside each card. */
-.td-schedbtn { align-self:flex-start; margin-top:14px; display:inline-flex; align-items:center; gap:7px;
-  padding:10px 16px; border-radius:999px; border:none; background:${BRAND_TINT}; color:${BRAND};
-  font-size:13px; font-weight:600; cursor:pointer; font-family:inherit; transition:background .12s;
-  white-space:nowrap; }
-.td-schedbtn:hover { background:#DCDCFA; }
-.td-schedbtn:active { background:#D1D1F2; }
+/* Per-card course actions (Live class + Assignment) — tonal pills matching the
+   strip buttons. They act on the card's own course, so no selection is needed. */
+.td-cardactions { display:flex; gap:8px; margin-top:14px; }
+.td-cardbtn { flex:1 1 0; display:inline-flex; align-items:center; justify-content:center; gap:6px;
+  min-width:0; height:36px; padding:0 12px; border-radius:999px; border:none;
+  background:${BRAND_TINT}; color:${BRAND}; font-size:12.5px; font-weight:600;
+  cursor:pointer; font-family:inherit; white-space:nowrap; transition:background .12s; }
+.td-cardbtn:hover { background:#DCCEF8; }
+.td-cardbtn:active { background:#D4C1F5; }
+.td-cardbtn svg { flex-shrink:0; }
+/* Section page (Course Books / Case Gallery opened from the rail) — replaces
+   the courses grid while open. A slim back bar returns to the grid. */
+.td-section { display:flex; flex-direction:column; min-width:0; }
+.td-section-backbar { display:flex; align-items:center; gap:8px; padding:2px 2px 16px; }
+.td-backbtn { display:inline-flex; align-items:center; gap:6px; height:36px; padding:0 14px 0 10px;
+  border:none; border-radius:999px; background:transparent; color:${TEXT_2}; font-size:13px;
+  font-weight:600; cursor:pointer; font-family:inherit; transition:background .12s, color .12s; }
+.td-backbtn:hover { background:${HOVER_BG}; color:${BRAND}; }
+.td-backbtn svg { flex-shrink:0; }
+.td-card:focus-visible, .td-railbtn:focus-visible, .td-chip:focus-visible,
+.td-close:focus-visible, .td-delbtn:focus-visible, .td-btn-primary:focus-visible,
+.td-stripbtn:focus-visible, .td-stripclose:focus-visible, .td-selclear:focus-visible,
+.td-cardbtn:focus-visible, .td-backbtn:focus-visible
+  { outline:2px solid ${BRAND}; outline-offset:2px; }
 
-.td-actions { display:flex; gap:8px; padding:12px 14px 14px; border-top:1px solid ${CANVAS}; }
-/* Fluent 2 secondary buttons: white surface, hairline border, grey hover. */
-.td-act { flex:1; display:flex; align-items:center; justify-content:center; gap:7px;
-  padding:10px 8px; border-radius:999px; border:1px solid ${STROKE_2}; background:#fff; color:${TEXT};
-  font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit; min-width:0;
-  transition:background .12s, border-color .12s; }
-.td-act svg { color:${BRAND}; flex-shrink:0; }
-.td-act:hover { background:${CANVAS}; }
-.td-act:active { background:${HOVER_BG}; }
-.td-act span { white-space:nowrap; }
-
-.td-iconbtn:focus-visible, .td-railbtn:focus-visible, .td-act:focus-visible, .td-schedbtn:focus-visible,
-.td-chip:focus-visible, .td-refresh:focus-visible, .td-close:focus-visible, .td-delbtn:focus-visible,
-.td-btn-primary:focus-visible { outline:2px solid ${BRAND}; outline-offset:2px; }
-
-/* ---------------- dialogs (Fluent panels) ---------------- */
+/* ---------------- dialogs (M3 panels) ---------------- */
 .td-overlay { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex;
   align-items:center; justify-content:center; z-index:1000; padding:20px;
   backdrop-filter:blur(2px); }
@@ -233,40 +270,42 @@ const TD_CSS = `
   max-height:88vh; max-height:88dvh; display:flex; flex-direction:column; overflow:hidden;
   box-shadow:0 32px 64px rgba(0,0,0,.24), 0 2px 21px rgba(0,0,0,.18); }
 .td-sheet-handle { display:none; }
-.td-dialog-head { padding:16px 16px 14px 22px; display:flex; align-items:flex-start;
-  justify-content:space-between; gap:12px; border-bottom:1px solid ${STROKE}; }
-.td-dialog-title { margin:0; font-size:19px; font-weight:600; color:${TEXT}; }
+.td-dialog-head { padding:24px 24px 8px; display:flex; align-items:flex-start;
+  justify-content:space-between; gap:12px; border-bottom:none; }
+.td-dialog-title { margin:0; font-size:21px; font-weight:600; color:${TEXT}; }
 .td-dialog-sub { margin:3px 0 0; font-size:12.5px; color:${TEXT_3}; }
 .td-dialog-body { padding:18px 22px 24px; overflow-y:auto; }
-/* Fluent overlay scrollbar inside dialogs. */
+/* Overlay scrollbar inside dialogs. */
 .td-dialog-body::-webkit-scrollbar { width:10px; }
 .td-dialog-body::-webkit-scrollbar-track { background:transparent; }
 .td-dialog-body::-webkit-scrollbar-thumb { background:#C8C8C8; border-radius:5px;
   border:2px solid #fff; }
 .td-dialog-body::-webkit-scrollbar-thumb:hover { background:#B4B4B4; }
-.td-close { width:34px; height:34px; border-radius:5px; border:none; background:transparent;
+.td-close { width:40px; height:40px; border-radius:999px; border:none; background:transparent;
   color:${TEXT_2}; display:flex; align-items:center; justify-content:center; cursor:pointer;
   flex-shrink:0; transition:background .12s; }
 .td-close:hover { background:${PRESSED_BG}; }
 
-.td-field { width:100%; padding:10px 14px; border:1px solid ${STROKE_2}; border-bottom-color:${TEXT_3};
-  border-radius:8px; font-size:14px; font-family:inherit; color:${TEXT}; outline:none; background:#fff;
-  margin-bottom:12px; transition:border-color .12s; }
-.td-field:focus { border-color:${BRAND}; border-bottom-width:2px; padding-bottom:7px; }
+/* M3 outlined text field: 4dp radius, 16px text (no mobile zoom), primary
+   ring on focus — replaces the old Fluent underline emphasis. */
+.td-field { width:100%; padding:12px 16px; border:1px solid ${STROKE_2}; border-radius:4px;
+  font-size:16px; font-family:inherit; color:${TEXT}; outline:none; background:#fff;
+  margin-bottom:12px; transition:border-color .12s, box-shadow .12s; }
+.td-field:focus { border-color:${BRAND}; box-shadow:inset 0 0 0 1px ${BRAND}; }
 .td-field::placeholder { color:${PLACEHOLDER}; }
 .td-label { font-size:13px; font-weight:600; color:${TEXT_2}; margin:2px 0 6px; display:block; }
-.td-btn-primary { width:100%; padding:12px 18px; border:none; border-radius:999px; background:${BRAND};
-  color:#fff; font-size:14px; font-weight:600; font-family:inherit; cursor:pointer;
+.td-btn-primary { width:100%; height:48px; padding:0 18px; border:none; border-radius:999px; background:${BRAND};
+  color:#fff; font-size:15px; font-weight:600; font-family:inherit; cursor:pointer;
   margin-top:4px; transition:background .12s; }
 .td-btn-primary:hover { background:${BRAND_HOVER}; }
 .td-btn-primary:active { background:${BRAND_PRESSED}; }
 .td-btn-primary:disabled { background:${HOVER_BG}; color:${STROKE_2}; cursor:default; }
 .td-upcoming { margin:20px 0 10px; font-size:13px; font-weight:600; color:${TEXT_2}; }
 
-.td-listitem { display:flex; align-items:center; gap:12px; padding:8px 10px; border-radius:6px;
+.td-listitem { display:flex; align-items:center; gap:12px; padding:8px 10px; border-radius:12px;
   transition:background .12s; }
 .td-listitem:hover { background:${HOVER_BG}; }
-.td-lavatar { width:36px; height:36px; border-radius:5px; background:${BRAND_TINT}; color:${BRAND};
+.td-lavatar { width:36px; height:36px; border-radius:999px; background:${BRAND_TINT}; color:${BRAND};
   font-weight:600; font-size:14px; display:flex; align-items:center; justify-content:center;
   overflow:hidden; flex-shrink:0; }
 .td-lavatar img { width:100%; height:100%; object-fit:cover; }
@@ -277,18 +316,18 @@ const TD_CSS = `
   overflow-wrap:break-word; }
 
 .td-schedrow { display:flex; align-items:center; gap:12px; background:#fff; border:1px solid ${STROKE};
-  border-radius:8px; padding:10px 12px; }
-.td-datesq { width:46px; border-radius:6px; background:${BRAND_TINT}; text-align:center;
+  border-radius:12px; padding:10px 12px; }
+.td-datesq { width:46px; border-radius:12px; background:${BRAND_TINT}; text-align:center;
   padding:6px 0 5px; flex-shrink:0; }
 .td-datesq b { display:block; font-size:17px; font-weight:600; color:${BRAND}; line-height:1.1; }
 .td-datesq span { font-size:10px; font-weight:600; color:${BRAND}; text-transform:uppercase;
   letter-spacing:.4px; }
 .td-delbtn { border:none; background:transparent; color:${DANGER}; font-size:13px; font-weight:600;
-  padding:6px 12px; border-radius:5px; cursor:pointer; font-family:inherit; flex-shrink:0;
+  padding:8px 14px; border-radius:999px; cursor:pointer; font-family:inherit; flex-shrink:0;
   transition:background .12s; }
 .td-delbtn:hover { background:${DANGER_TINT}; }
 
-.td-empty { background:#fff; border:1px solid ${STROKE}; border-radius:10px; padding:52px 28px;
+.td-empty { background:#fff; border:1px solid ${STROKE}; border-radius:12px; padding:52px 28px;
   text-align:center; }
 .td-emptyicon { width:72px; height:72px; border-radius:50%; background:${BRAND_TINT}; color:${BRAND};
   display:flex; align-items:center; justify-content:center; margin:0 auto 16px; }
@@ -297,9 +336,31 @@ const TD_CSS = `
 .td-emptysmall { text-align:center; color:${TEXT_3}; padding:24px 0; font-size:13.5px; margin:0; }
 .td-nomatch { text-align:center; color:${TEXT_3}; font-size:14px; padding:36px 0; margin:0;
   background:#fff; border:1px dashed ${STROKE_2}; border-radius:10px; }
-.td-skel { border-radius:8px; background:linear-gradient(100deg,#EEEEEE 40%,#F7F7F7 50%,#EEEEEE 60%);
+.td-skel { border-radius:12px; background:linear-gradient(100deg,#ECE6F1 40%,#F8F5FC 50%,#ECE6F1 60%);
   background-size:200% 100%; animation:td-shimmer 1.3s infinite linear; }
 @keyframes td-shimmer { to { background-position:-200% 0; } }
+
+/* ---------------- mobile contextual action strip ----------------
+   Phones collapse the rail into a bottom nav, so the rail-only course
+   actions reappear here as a strip above the nav while a course is
+   selected — the Android contextual-action-bar pattern. */
+.td-actionstrip { position:fixed; left:0; right:0; bottom:calc(58px + env(safe-area-inset-bottom));
+  z-index:41; display:none; align-items:center; gap:8px; padding:10px 12px; background:#fff;
+  border-top:1px solid ${STROKE}; box-shadow:0 -4px 16px rgba(0,0,0,.08); overflow-x:auto;
+  -webkit-overflow-scrolling:touch; scrollbar-width:none; }
+.td-actionstrip::-webkit-scrollbar { display:none; }
+.td-stripcourse { flex:0 1 auto; min-width:0; display:inline-flex; align-items:center; height:36px;
+  padding:0 12px; border-radius:999px; background:${RAIL_BG}; color:${TEXT_2}; font-size:12px;
+  font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:140px; }
+.td-stripbtn { flex:0 0 auto; display:inline-flex; align-items:center; height:36px; padding:0 14px;
+  border-radius:999px; border:none; background:${BRAND_TINT}; color:${BRAND}; font-size:12px;
+  font-weight:600; cursor:pointer; font-family:inherit; white-space:nowrap; }
+.td-stripbtn:hover { background:#DCCEF8; }
+.td-stripbtn:active { background:#D4C1F5; }
+.td-stripclose { flex:0 0 auto; width:36px; height:36px; border-radius:999px; border:none;
+  background:transparent; color:${TEXT_2}; display:flex; align-items:center; justify-content:center;
+  cursor:pointer; margin-left:2px; }
+.td-stripclose:hover { background:${HOVER_BG}; }
 
 /* ---------------- responsive ---------------- */
 @media (max-width:760px){
@@ -312,7 +373,10 @@ const TD_CSS = `
     border-top:1px solid ${STROKE}; box-shadow:0 -1px 4px rgba(0,0,0,.06); }
   .td-railspacer { display:none; }
   .td-railnav { flex-direction:row; margin-top:0; }
-  .td-railbtn.active::before { left:14px; top:auto; bottom:-4px; width:20px; height:3px; }
+  /* Rail actions move into the contextual strip above this bar. */
+  .td-railactions, .td-raildiv { display:none; }
+  .td-actionstrip { display:flex; }
+  .td-main.strip-open { padding-bottom:calc(132px + env(safe-area-inset-bottom)); }
   .td-logo { width:30px; height:30px; }
   .td-name { font-size:14px; }
   .td-bar-grid { gap:10px; }
@@ -322,16 +386,9 @@ const TD_CSS = `
 }
 @media (max-width:640px){
   .td-overlay { align-items:flex-end; padding:0; }
-  .td-dialog { max-width:100%; border-radius:8px 8px 0 0; max-height:92dvh; }
+  .td-dialog { max-width:100%; border-radius:28px 28px 0 0; max-height:92dvh; }
   .td-sheet-handle { display:block; width:36px; height:4px; border-radius:2px;
     background:${STROKE_2}; margin:10px auto 0; }
-  .td-dialog-head { border-bottom:none; padding-bottom:8px; }
-}
-@media (max-width:560px){
-  /* 4 labels in one row overflow below ~560px ("Assignments" needs ~113px
-     per button) — reflow into a 2×2 grid with taller touch targets. */
-  .td-actions { flex-wrap:wrap; }
-  .td-act { flex:1 1 40%; padding:11px 8px; }
 }
 @media (max-width:380px){
   /* Small Androids / iPhone SE: tighten the brand lockup so the business
@@ -346,25 +403,20 @@ const TD_CSS = `
   .td-bar { position:static; }
   .td-search { padding:4px 10px; }
   .td-rail { height:48px; }
+  .td-actionstrip { bottom:48px; }
   .td-main { padding-bottom:56px; }
+  .td-main.strip-open { padding-bottom:110px; }
   .td-body { padding:12px 14px 20px; }
 }
-/* Wide layout — three balanced bands: media (~1/3) | body (flexible, but
-   guaranteed ≥260px) | action rail (fixed 176px). The old 560px grid track
-   let the two fixed columns starve the body down to a ~25px sliver (title
-   wrapping one word per line), so the track now reserves 760px and the body
-   carries a hard min-width. Action buttons keep their natural height
-   (flex:0 0 auto) instead of stretching into tall slabs. */
+/* Wide layout — two balanced bands: media (~2/5) | body (guaranteed ≥260px).
+   Live class + Assignment are per-card buttons, so the old fixed 176px action
+   column is gone and the track shrank to match. */
 @media (min-width:1150px){
-  .td-grid { grid-template-columns:repeat(auto-fill,minmax(min(760px,100%),1fr)); }
+  .td-grid { grid-template-columns:repeat(auto-fill,minmax(min(560px,100%),1fr)); }
   .td-card { flex-direction:row; align-items:stretch; }
   .td-media { width:clamp(200px,18vw,250px); height:auto; min-height:216px; flex-shrink:0; }
   .td-cardbody { flex:1 1 0; min-width:260px; justify-content:center; padding:20px 24px; }
   .td-cardtitle { font-size:17px; }
-  .td-actions { flex-direction:column; width:176px; flex-shrink:0;
-    justify-content:center; gap:7px; padding:14px 16px; border-top:none;
-    border-left:1px solid ${CANVAS}; }
-  .td-act { flex:0 0 auto; justify-content:flex-start; padding:9px 12px; }
 }
 `;
 
@@ -422,6 +474,17 @@ export default function TrainerDashboard() {
   const [pendingForms, setPendingForms] = useState<number>(() => readJSON<number>(FORMS_CACHE, 0));
   const [loading, setLoading] = useState<boolean>(() => courses.length === 0);
   const [query, setQuery] = useState("");
+  /* The rail's course actions (Upload / Attendance / Schedule) operate on
+     ONE course — the card the trainer clicks. (Live class and Assignment are
+     per-card buttons, so they don't need a selection.) Null until a card is
+     selected; the chip by the heading names the target. */
+  const [activeCourseId, setActiveCourseId] = useState<string | null>(null);
+
+  /* Course Books & Case Gallery open as their own page (hiding the courses
+     grid) when their rail button is clicked — mirrors UserDashboard's
+     sectionView. null = courses grid; "books" / "cases" = that section's
+     page. They only mount (and fetch) while open. */
+  const [sectionView, setSectionView] = useState<"books" | "cases" | null>(null);
 
   const [attendanceCourse, setAttendanceCourse] = useState<Course | null>(null);
   const [assignedLearners, setAssignedLearners] = useState<Array<{ id: string; username: string; phone: string; profilePic: string }>>([]);
@@ -556,6 +619,7 @@ export default function TrainerDashboard() {
   const visibleCourses = q
     ? courses.filter((c) => (c.name || "").toLowerCase().includes(q) || (c.description || "").toLowerCase().includes(q))
     : courses;
+  const activeCourse = courses.find((c) => c.id === activeCourseId) ?? null;
 
   async function openAttendance(course: Course) {
     setAttendanceCourse(course);
@@ -615,25 +679,85 @@ export default function TrainerDashboard() {
     <div className="td-root">
       <style>{TD_CSS}</style>
 
-      {/* -------- left app rail -------- */}
+      {/* -------- left app rail --------
+          Navigation + the course actions that still need a selected course
+          (Upload / Attendance / Schedule). Live class and Assignment live on
+          each course card; Books and Cases open their own page here. */}
       <aside className="td-rail">
         <nav className="td-railnav" aria-label="Main navigation">
           <button className="td-railbtn" onClick={() => navigate("/forms")} title="Forms" aria-label="Forms">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
+            <span className="td-raillabel">Forms</span>
             {pendingForms > 0 && <span className="td-railbadge">{pendingForms > 99 ? "99+" : pendingForms}</span>}
+          </button>
+          <button
+            className={`td-railbtn${sectionView === "books" ? " active" : ""}`}
+            onClick={() => setSectionView((v) => (v === "books" ? null : "books"))}
+            title="Course books & materials"
+            aria-label="Course books and materials"
+            aria-pressed={sectionView === "books"}
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
+            <span className="td-raillabel">Books</span>
+          </button>
+          <button
+            className={`td-railbtn${sectionView === "cases" ? " active" : ""}`}
+            onClick={() => setSectionView((v) => (v === "cases" ? null : "cases"))}
+            title="Case Gallery"
+            aria-label="Case gallery"
+            aria-pressed={sectionView === "cases"}
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18" /><line x1="7" y1="2" x2="7" y2="22" /><line x1="17" y1="2" x2="17" y2="22" /><line x1="2" y1="12" x2="22" y2="12" /><line x1="2" y1="7" x2="7" y2="7" /><line x1="2" y1="17" x2="7" y2="17" /><line x1="17" y1="17" x2="22" y2="17" /><line x1="17" y1="7" x2="22" y2="7" /></svg>
+            <span className="td-raillabel">Cases</span>
           </button>
           <button className="td-railbtn" onClick={() => navigate("/trainer/settings")} title="Settings" aria-label="Settings">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+            <span className="td-raillabel">Settings</span>
           </button>
         </nav>
+
+        <div className="td-raildiv" role="separator" aria-hidden="true" />
+        <div className="td-railactions" aria-label="Course actions">
+          <button
+            className="td-railbtn"
+            disabled={!activeCourse}
+            onClick={() => activeCourse && navigate(`/trainer/upload/${activeCourse.id}`)}
+            title={activeCourse ? `Upload materials — ${activeCourse.name}` : "Select a course first"}
+            aria-label="Upload materials"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>
+            <span className="td-raillabel">Upload</span>
+          </button>
+          <button
+            className="td-railbtn"
+            disabled={!activeCourse}
+            onClick={() => activeCourse && openAttendance(activeCourse)}
+            title={activeCourse ? `Attendance — ${activeCourse.name}` : "Select a course first"}
+            aria-label="Attendance"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
+            <span className="td-raillabel">Attendance</span>
+          </button>
+          <button
+            className="td-railbtn"
+            disabled={!activeCourse}
+            onClick={() => activeCourse && setScheduleCourse(activeCourse)}
+            title={activeCourse ? `Schedule sessions — ${activeCourse.name}` : "Select a course first"}
+            aria-label="Schedule sessions"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2" /><line x1="16" y1="2" x2="16" y2="6" /><line x1="8" y1="2" x2="8" y2="6" /><line x1="3" y1="10" x2="21" y2="10" /></svg>
+            <span className="td-raillabel">Schedule</span>
+          </button>
+        </div>
         <div className="td-railspacer" />
         <button className="td-railbtn" onClick={handleLogout} title="Log out" aria-label="Log out">
           <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" y1="12" x2="9" y2="12" /></svg>
+          <span className="td-raillabel">Log out</span>
         </button>
       </aside>
 
       {/* -------- top bar + content -------- */}
-      <div className="td-main">
+      <div className={activeCourse && !sectionView ? "td-main strip-open" : "td-main"}>
         <header className="td-bar">
           <div className="td-bar-grid">
             <div className="td-brand">
@@ -670,11 +794,25 @@ export default function TrainerDashboard() {
         </header>
 
         <main className="td-body">
+          {sectionView === null ? (
+          <>
           <div className="td-heading">
             <h2>My courses</h2>
             {!loading && (
               <span className="td-count">
                 {q ? `${visibleCourses.length} of ${courses.length}` : `${courses.length} assigned`}
+              </span>
+            )}
+            {!loading && courses.length > 0 && !activeCourse && (
+              <span className="td-hint">Select a course to unlock the rail actions</span>
+            )}
+            {activeCourse && (
+              <span className="td-selchip" title={activeCourse.name}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+                <span className="td-selchip-name">{activeCourse.name}</span>
+                <button className="td-selclear" onClick={() => setActiveCourseId(null)} title="Clear selection" aria-label="Clear course selection">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+                </button>
               </span>
             )}
             {courses.length > 0 && (
@@ -686,9 +824,6 @@ export default function TrainerDashboard() {
                 />
               </div>
             )}
-            <button className="td-refresh" onClick={() => fetchCourses()} disabled={loading} title="Refresh from cloud" aria-label="Refresh">
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" /><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" /></svg>
-            </button>
           </div>
 
           {loading && (
@@ -718,13 +853,33 @@ export default function TrainerDashboard() {
                 const learnerCount = (course.id && courseStats[course.id]) || 0;
                 const start = course.startDate ? new Date(course.startDate) : null;
                 const startValid = start ? !isNaN(start.getTime()) : false;
+                const selected = course.id === activeCourseId;
+                const toggleSelect = () => setActiveCourseId(selected ? null : course.id ?? null);
                 return (
-                  <div className="td-card" key={course.id}>
+                  <div
+                    className={`td-card${selected ? " selected" : ""}`}
+                    key={course.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={selected}
+                    onClick={toggleSelect}
+                    onKeyDown={(e) => {
+                      /* Only toggle when the card itself has focus — let the
+                         per-card buttons handle their own Enter/Space. */
+                      if (e.currentTarget !== e.target) return;
+                      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleSelect(); }
+                    }}
+                  >
                     <div className="td-media">
                       {course.logo ? (
                         <img src={course.logo} alt={course.name} loading="lazy" decoding="async" />
                       ) : (
                         <div className="td-media-fallback">{(course.name || "C").charAt(0).toUpperCase()}</div>
+                      )}
+                      {selected && (
+                        <span className="td-check" aria-hidden="true">
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+                        </span>
                       )}
                     </div>
 
@@ -743,37 +898,79 @@ export default function TrainerDashboard() {
                           </span>
                         )}
                       </div>
-                      <button className="td-schedbtn" onClick={() => setScheduleCourse(course)}>
-                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2" /><line x1="16" y1="2" x2="16" y2="6" /><line x1="8" y1="2" x2="8" y2="6" /><line x1="3" y1="10" x2="21" y2="10" /></svg>
-                        Schedule session
-                      </button>
-                    </div>
-
-                    <div className="td-actions">
-                      <button className="td-act" onClick={() => navigate(`/trainer/live/${course.id}`)}>
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polygon points="23 7 16 12 23 17 23 7" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>
-                        <span>Live</span>
-                      </button>
-                      <button className="td-act" onClick={() => navigate(`/trainer/upload/${course.id}`)}>
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" y1="3" x2="12" y2="15" /></svg>
-                        <span>Upload</span>
-                      </button>
-                      <button className="td-act" onClick={() => navigate(`/trainer/assignments/${course.id}`)}>
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
-                        <span>Assignments</span>
-                      </button>
-                      <button className="td-act" onClick={() => openAttendance(course)}>
-                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
-                        <span>Attendance</span>
-                      </button>
+                      <div className="td-cardactions">
+                        <button
+                          className="td-cardbtn"
+                          onClick={(e) => { e.stopPropagation(); navigate(`/trainer/live/${course.id}`); }}
+                          title={`Live class — ${course.name}`}
+                          aria-label={`Start live class for ${course.name}`}
+                        >
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><polygon points="23 7 16 12 23 17 23 7" /><rect x="1" y="5" width="15" height="14" rx="2" ry="2" /></svg>
+                          Live class
+                        </button>
+                        <button
+                          className="td-cardbtn"
+                          onClick={(e) => { e.stopPropagation(); navigate(`/trainer/assignments/${course.id}`); }}
+                          title={`Assignments — ${course.name}`}
+                          aria-label={`Assignments for ${course.name}`}
+                        >
+                          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><polyline points="14 2 14 8 20 8" /><line x1="16" y1="13" x2="8" y2="13" /><line x1="16" y1="17" x2="8" y2="17" /></svg>
+                          Assignment
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
               })}
             </div>
           )}
+
+          </>
+          ) : (
+            <section className="td-section">
+              <div className="td-section-backbar">
+                <button className="td-backbtn" onClick={() => setSectionView(null)} aria-label="Back to courses">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
+                  Back to courses
+                </button>
+              </div>
+              {sectionView === "books" ? (
+                <CourseBooks
+                  tenantId={currentUser?.tenantId}
+                  username={currentUser?.username}
+                  role={currentUser?.role}
+                  courses={courses.map((c) => ({ id: c.id ?? "", name: c.name ?? "" }))}
+                  theme="purple"
+                />
+              ) : (
+                <CaseGallery
+                  mode="trainer"
+                  tenantId={currentUser?.tenantId}
+                  userId={currentUser?.id}
+                  username={currentUser?.username}
+                  courses={courses.map((c) => ({ id: c.id ?? "", name: c.name ?? "" }))}
+                  theme="purple"
+                />
+              )}
+            </section>
+          )}
         </main>
       </div>
+
+      {/* -------- mobile contextual action strip --------
+          Phones collapse the rail into a bottom nav, so the rail-only
+          course actions reappear here while a course is selected. */}
+      {activeCourse && !sectionView && (
+        <div className="td-actionstrip" role="toolbar" aria-label={`Course actions — ${activeCourse.name}`}>
+          <span className="td-stripcourse">{activeCourse.name}</span>
+          <button className="td-stripbtn" onClick={() => navigate(`/trainer/upload/${activeCourse.id}`)}>Upload</button>
+          <button className="td-stripbtn" onClick={() => openAttendance(activeCourse)}>Attendance</button>
+          <button className="td-stripbtn" onClick={() => setScheduleCourse(activeCourse)}>Schedule</button>
+          <button className="td-stripclose" onClick={() => setActiveCourseId(null)} title="Clear selection" aria-label="Clear course selection">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+          </button>
+        </div>
+      )}
 
       {/* -------- attendance dialog -------- */}
       {attendanceCourse && (
@@ -835,7 +1032,7 @@ export default function TrainerDashboard() {
               </button>
             </div>
             <div className="td-dialog-body">
-              <div style={{ background: CANVAS, borderRadius: 8, padding: 16, marginBottom: 20 }}>
+              <div style={{ background: RAIL_BG, borderRadius: 12, padding: 16, marginBottom: 20 }}>
                 <input
                   className="td-field" type="text" placeholder="Session title"
                   value={newScheduleTitle} onChange={(e) => setNewScheduleTitle(e.target.value)}

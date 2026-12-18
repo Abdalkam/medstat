@@ -34,11 +34,36 @@ const TS = {
 
 const SHADOW = "0 1px 2px rgba(0,0,0,0.04), 0 12px 32px rgba(0,0,0,0.06)";
 
-/* ================================= types ================================== */
+/* ============================ auto-mark engine ============================= */
+/* Everything between ENGINE:BEGIN and ENGINE:END is pure logic — no React, no
+   supabase — so it can be lifted out and unit-tested as-is. It reads the answer
+   key the trainer authored in AssignmentBuilder (block.answer + block.autoMark,
+   stored inside content jsonb) and marks a submission's answers.
+
+   Submission answers jsonb layout:
+     { [questionId]: answer,                       // the trainee's raw answer
+       _auto?:  { [qid]: { mark, reason, at } },   // system marks (persisted on save)
+       _marks?: { [qid]: "tick" | "cross" } }      // trainer marks (override _auto)
+   A question's effective mark = trainer mark if present, else the auto mark. */
+
+/* ENGINE:BEGIN */
 
 type QuestionKind = "short" | "long" | "single" | "multi";
 type Mark = "tick" | "cross";
 type AnswerValue = string | string[];
+
+/* How a text answer is compared with the accepted answers. */
+type TextMatchMode = "exact" | "contains" | "keywords";
+
+/* The trainer's answer key for one question (authored in the builder). */
+interface AnswerKeyEntry {
+  singleCorrect?: string;
+  multiCorrect?: string[];
+  accepted?: string[];
+  matchMode?: TextMatchMode;
+  minKeywords?: number;
+  feedback?: string;
+}
 
 interface QuestionBlock {
   id: string;
@@ -46,7 +71,312 @@ interface QuestionBlock {
   kind: QuestionKind;
   options: string[];
   required: boolean;
+  /** true = system auto-marks; false = trainer marks by hand. */
+  autoMark: boolean;
+  /** Per-question weight. */
+  marks: number;
+  /** The answer key (trainer-authored). */
+  answer?: AnswerKeyEntry;
 }
+
+interface AutoMarkResult {
+  marked: boolean;
+  mark?: Mark;
+  reason?: string;
+}
+
+/* One persisted auto result: which mark the system gave and why. */
+interface AutoMarkRecord {
+  mark: Mark;
+  reason: string;
+  at?: string;
+}
+type AutoMap = Record<string, AutoMarkRecord>;
+type MarkMap = Record<string, Mark>;
+
+/* The answers blob: { [questionId]: answer } plus the two control maps under
+   reserved keys. TypeScript requires every named property to be assignable to
+   the index signature, so the signature has to admit the control maps too —
+   use rawAnswerOf() for a typed read of a trainee's answer. */
+interface SubmissionAnswers {
+  [qid: string]: AnswerValue | AutoMap | MarkMap | undefined;
+  _auto?: AutoMap;
+  _marks?: MarkMap;
+}
+
+/* Typed read of ONE trainee's answer (never the control maps). */
+function rawAnswerOf(
+  answers: SubmissionAnswers | null | undefined,
+  qid: string
+): AnswerValue | undefined {
+  const v = answers?.[qid];
+  return typeof v === "string" || Array.isArray(v) ? v : undefined;
+}
+
+/* Lower-case, collapse whitespace, trim. All comparisons go through this so
+   casing and stray spaces never cause a false "wrong". */
+function norm(s: string): string {
+  return String(s ?? "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/* Split text into lower-case alphanumeric word tokens (order-independent). */
+function tokens(s: string): Set<string> {
+  return new Set(
+    String(s ?? "")
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter(Boolean)
+  );
+}
+
+/* An accepted entry is "mentioned" when every word of it appears in the
+   answer's token set — so "atrial enlargement" matches a sentence containing
+   both words anywhere. */
+function entryMatchesTokens(entry: string, textTokens: Set<string>): boolean {
+  const et = tokens(entry);
+  if (et.size === 0) return false;
+  for (const w of et) {
+    if (!textTokens.has(w)) return false;
+  }
+  return true;
+}
+
+function isAnswered(v: AnswerValue | undefined): boolean {
+  if (Array.isArray(v)) return v.length > 0;
+  return typeof v === "string" && v.trim().length > 0;
+}
+
+function answerToText(v: AnswerValue | undefined): string {
+  if (Array.isArray(v)) return v.join(", ");
+  return typeof v === "string" ? v : "";
+}
+
+/**
+ * Auto-mark one question against its answer key.
+ * Returns { marked: false } when the question is not auto-marked (the trainer
+ * kept it) or the key is incomplete — in both cases the trainer marks it.
+ */
+function autoMarkQuestion(q: QuestionBlock, answer: AnswerValue | undefined): AutoMarkResult {
+  const entry = q.answer;
+  if (!q.autoMark) return { marked: false, reason: "Trainer marks this question" };
+  if (!entry) return { marked: false, reason: "No answer key set — trainer marks" };
+
+  if (q.kind === "single") {
+    const correct = entry.singleCorrect;
+    if (!correct) return { marked: false, reason: "No correct option set — trainer marks" };
+    const chosen = Array.isArray(answer) ? answer[0] : answer;
+    if (!isAnswered(chosen)) return { marked: true, mark: "cross", reason: "No answer given" };
+    const ok = typeof chosen === "string" && norm(chosen) === norm(correct);
+    return {
+      marked: true,
+      mark: ok ? "tick" : "cross",
+      reason: ok ? "Correct option selected" : "Wrong option selected",
+    };
+  }
+
+  if (q.kind === "multi") {
+    const correct = (entry.multiCorrect ?? []).map(norm).filter(Boolean);
+    if (correct.length === 0) return { marked: false, reason: "No correct options set — trainer marks" };
+    const chosen = (Array.isArray(answer) ? answer : answer != null ? [answer] : [])
+      .map((s) => norm(String(s)))
+      .filter(Boolean);
+    if (chosen.length === 0) return { marked: true, mark: "cross", reason: "No answer given" };
+    const chosenSet = new Set(chosen);
+    const correctSet = new Set(correct);
+    const allCorrect = correct.every((c) => chosenSet.has(c));
+    const noExtra = chosen.every((c) => correctSet.has(c));
+    const ok = allCorrect && noExtra;
+    return {
+      marked: true,
+      mark: ok ? "tick" : "cross",
+      reason: ok
+        ? "All correct options selected, none extra"
+        : "Selection incomplete or includes a wrong option",
+    };
+  }
+
+  // short / long (text)
+  const accepted = (entry.accepted ?? []).filter(Boolean);
+  if (accepted.length === 0) return { marked: false, reason: "No accepted answers set — trainer marks" };
+  const text = typeof answer === "string" ? answer : Array.isArray(answer) ? answer.join(" ") : "";
+  const nText = norm(text);
+  if (!nText) return { marked: true, mark: "cross", reason: "No answer given" };
+
+  const mode: TextMatchMode = entry.matchMode ?? "keywords";
+
+  if (mode === "exact") {
+    const ok = accepted.some((a) => norm(a) === nText);
+    return { marked: true, mark: ok ? "tick" : "cross", reason: ok ? "Exact match" : "No exact match" };
+  }
+
+  if (mode === "contains") {
+    const hit = accepted.find((a) => nText.includes(norm(a)));
+    return {
+      marked: true,
+      mark: hit ? "tick" : "cross",
+      reason: hit ? `Contains "${hit}"` : "Required phrase missing",
+    };
+  }
+
+  // keywords: count how many accepted entries are mentioned in the answer;
+  // tick when at least minKeywords of them are (default: all of them).
+  const textTokens = tokens(text);
+  const hits = accepted.filter((a) => entryMatchesTokens(a, textTokens));
+  const min = Math.max(1, entry.minKeywords ?? accepted.length);
+  const ok = hits.length >= min;
+  return {
+    marked: true,
+    mark: ok ? "tick" : "cross",
+    reason: ok
+      ? `${hits.length} keyword(s) matched`
+      : `Only ${hits.length}/${min} required keywords matched`,
+  };
+}
+
+/** Trainer override wins; otherwise the stored/system mark applies. */
+function effectiveMark(qid: string, answers: SubmissionAnswers | null | undefined): Mark | null {
+  const a = answers ?? ({} as SubmissionAnswers);
+  const manual = a._marks?.[qid];
+  if (manual === "tick" || manual === "cross") return manual;
+  const auto = a._auto?.[qid];
+  if (auto?.mark === "tick" || auto?.mark === "cross") return auto.mark;
+  return null;
+}
+
+/** Compute the auto results for every auto-markable question. */
+function buildAutoMarks(questions: QuestionBlock[], answers: SubmissionAnswers): AutoMap {
+  const out: AutoMap = {};
+  const at = new Date().toISOString();
+  for (const q of questions) {
+    const res = autoMarkQuestion(q, rawAnswerOf(answers, q.id));
+    if (res.marked && res.mark) {
+      out[q.id] = { mark: res.mark, reason: res.reason ?? "", at };
+    }
+  }
+  return out;
+}
+
+/** The auto result for a question: prefer what was stored on the submission
+ *  (answers._auto); if missing (submission predates auto-marking), compute it
+ *  on the fly from the answer key. undefined = not auto-marked. */
+function autoOf(
+  q: QuestionBlock,
+  answer: AnswerValue | undefined,
+  stored: { mark: Mark; reason: string } | undefined
+): { mark: Mark; reason: string } | undefined {
+  if (stored) return stored;
+  if (!q.autoMark || !q.answer) return undefined;
+  const r = autoMarkQuestion(q, answer);
+  if (r.marked && r.mark) return { mark: r.mark, reason: r.reason ?? "" };
+  return undefined;
+}
+
+/** Weighted score over the TOTAL weight (ungraded questions count as wrong),
+ *  matching the original "ticks / total" semantics but with per-question marks. */
+function computeScore(
+  questions: QuestionBlock[],
+  answers: SubmissionAnswers | null | undefined
+): { score: number; ticks: number; total: number; gradedWeight: number; totalWeight: number } {
+  if (questions.length === 0) {
+    return { score: 0, ticks: 0, total: 0, gradedWeight: 0, totalWeight: 0 };
+  }
+  let ticks = 0;
+  let gradedWeight = 0;
+  let totalWeight = 0;
+  let tickWeight = 0;
+  for (const q of questions) {
+    const w = q.marks > 0 ? q.marks : 1;
+    totalWeight += w;
+    const m = effectiveMark(q.id, answers);
+    if (m) {
+      gradedWeight += w;
+      if (m === "tick") {
+        ticks += 1;
+        tickWeight += w;
+      }
+    }
+  }
+  const score = totalWeight > 0 ? Math.round((tickWeight / totalWeight) * 100) : 0;
+  return { score, ticks, total: questions.length, gradedWeight, totalWeight };
+}
+
+/** Every question has an effective mark (auto or trainer). */
+function isFullyGraded(questions: QuestionBlock[], answers: SubmissionAnswers | null | undefined): boolean {
+  if (questions.length === 0) return true;
+  return questions.every((q) => effectiveMark(q.id, answers) != null);
+}
+
+/** Strip the internal control keys, leaving only { questionId: answer }. */
+function rawAnswers(answers: any): Record<string, AnswerValue> {
+  const out: Record<string, AnswerValue> = {};
+  if (!answers || typeof answers !== "object") return out;
+  for (const [k, v] of Object.entries(answers)) {
+    if (k === "_auto" || k === "_marks") continue;
+    out[k] = v as AnswerValue;
+  }
+  return out;
+}
+
+/** Tolerant read of one raw question block (from content jsonb). */
+function normalizeQuestion(raw: any): QuestionBlock | null {
+  if (!raw || typeof raw !== "object" || raw.type !== "question") return null;
+  const kind: QuestionKind = (["short", "long", "single", "multi"] as QuestionKind[]).includes(raw.kind)
+    ? raw.kind
+    : "long";
+  const answerRaw = raw.answer && typeof raw.answer === "object" ? raw.answer : {};
+  const answer: AnswerKeyEntry = {};
+  if (typeof answerRaw.singleCorrect === "string" && answerRaw.singleCorrect) answer.singleCorrect = answerRaw.singleCorrect;
+  if (Array.isArray(answerRaw.multiCorrect)) {
+    const list = answerRaw.multiCorrect.map(String).filter(Boolean);
+    if (list.length) answer.multiCorrect = list;
+  }
+  if (Array.isArray(answerRaw.accepted)) {
+    const list = answerRaw.accepted.map(String).filter(Boolean);
+    if (list.length) answer.accepted = list;
+  }
+  if (answerRaw.matchMode === "exact" || answerRaw.matchMode === "contains" || answerRaw.matchMode === "keywords") {
+    answer.matchMode = answerRaw.matchMode;
+  }
+  if (typeof answerRaw.minKeywords === "number" && answerRaw.minKeywords > 0) answer.minKeywords = answerRaw.minKeywords;
+  if (typeof answerRaw.feedback === "string" && answerRaw.feedback) answer.feedback = answerRaw.feedback;
+  return {
+    id: typeof raw.id === "string" && raw.id ? raw.id : `q-${Math.random().toString(36).slice(2)}`,
+    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
+    kind,
+    options: Array.isArray(raw.options) ? raw.options.map(String) : [],
+    required: raw.required !== false,
+    autoMark: typeof raw.autoMark === "boolean" ? raw.autoMark : kind === "single" || kind === "multi",
+    marks: typeof raw.marks === "number" && raw.marks > 0 ? raw.marks : 1,
+    answer: Object.keys(answer).length ? answer : undefined,
+  };
+}
+
+/** Flatten all question blocks out of the content (preserving slide order). */
+function parseQuestions(content: any): QuestionBlock[] {
+  const slides: any[] = content && Array.isArray(content.slides) ? content.slides : [];
+  return slides.flatMap((s: any) => {
+    const blocks: any[] = Array.isArray(s?.blocks) ? s.blocks : [];
+    return blocks
+      .map(normalizeQuestion)
+      .filter((b: QuestionBlock | null): b is QuestionBlock => b !== null);
+  });
+}
+
+/* ENGINE:END */
+
+/* PostgREST hides a missing (or role-invisible) column behind a cryptic
+   "Could not find the 'x' column ... in the schema cache" message — point
+   the trainer at the SQL file that adds the grading columns. */
+function schemaHint(msg: string): string {
+  return /could not find the .* column/i.test(msg)
+    ? `${msg} — run setup_submissions.sql (it adds the missing columns).`
+    : msg;
+}
+
+/* ================================= types ================================== */
 
 interface AssignmentRow {
   id: string;
@@ -59,7 +389,7 @@ interface AssignmentRow {
 interface SubRow {
   id: string;
   user_id: string | null;
-  answers: any; // jsonb: { [questionId]: answer, _marks?: { [questionId]: "tick" | "cross" } }
+  answers: any; // jsonb: { [qid]: answer, _auto?, _marks? }
   submitted_at: string | null;
   graded_at: string | null;
   grade: number | null;
@@ -78,38 +408,6 @@ function readTenantId(u: any): string | null {
   return null;
 }
 
-function normalizeQuestion(raw: any): QuestionBlock | null {
-  if (!raw || typeof raw !== "object" || raw.type !== "question") return null;
-  return {
-    id: typeof raw.id === "string" ? raw.id : `b-${Math.random()}`,
-    prompt: typeof raw.prompt === "string" ? raw.prompt : "",
-    kind: (["short", "long", "single", "multi"] as QuestionKind[]).includes(raw.kind)
-      ? raw.kind
-      : "long",
-    options: Array.isArray(raw.options) ? raw.options.map(String) : [],
-    required: raw.required !== false,
-  };
-}
-
-function parseQuestions(content: AssignmentRow["content"]): QuestionBlock[] {
-  const slides = content && Array.isArray(content.slides) ? content.slides : [];
-  return slides.flatMap((s) =>
-    (Array.isArray(s?.blocks) ? s.blocks : [])
-      .map(normalizeQuestion)
-      .filter((b): b is QuestionBlock => b !== null)
-  );
-}
-
-function isAnswered(v: AnswerValue | undefined): boolean {
-  if (Array.isArray(v)) return v.length > 0;
-  return typeof v === "string" && v.trim().length > 0;
-}
-
-function answerToText(v: AnswerValue | undefined): string {
-  if (Array.isArray(v)) return v.join(", ");
-  return typeof v === "string" ? v : "";
-}
-
 function formatDateTime(iso: string | null): string {
   if (!iso) return "—";
   try {
@@ -122,12 +420,6 @@ function formatDateTime(iso: string | null): string {
   } catch {
     return iso;
   }
-}
-
-function scoreOf(marks: Record<string, Mark>, total: number): number {
-  if (total <= 0) return 0;
-  const ticks = Object.values(marks).filter((m) => m === "tick").length;
-  return Math.round((ticks / total) * 100);
 }
 
 function extractMarks(answers: any): Record<string, Mark> {
@@ -165,6 +457,12 @@ const IconClock = () => (
   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7v5l3 2" />
+  </svg>
+);
+
+const IconBolt = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" />
   </svg>
 );
 
@@ -223,6 +521,78 @@ function MarkButton({
     >
       {kind === "tick" ? <IconCheck /> : <IconCross />}
     </button>
+  );
+}
+
+/* Badge shown on questions the system already graded. */
+function AutoBadge({ mark, reason }: { mark: Mark; reason?: string }) {
+  const tick = mark === "tick";
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 6,
+        background: tick ? "rgba(52,199,89,0.12)" : "rgba(255,59,48,0.10)",
+        color: tick ? C.green : C.red,
+        borderRadius: 8,
+        padding: "5px 10px",
+        fontSize: 12,
+        fontWeight: 700,
+        fontFamily: FONT,
+        whiteSpace: "nowrap",
+      }}
+      title={reason}
+    >
+      <IconBolt />
+      Auto · {tick ? "Correct" : "Incorrect"}
+    </span>
+  );
+}
+
+/* Compact override control for auto-marked questions: leaving it empty keeps
+   the system's result; choosing one replaces it. */
+function OverrideControl({
+  override,
+  onSet,
+}: {
+  override: Mark | undefined;
+  onSet: (m: Mark | undefined) => void;
+}) {
+  const btn = (kind: Mark) => {
+    const active = override === kind;
+    const color = kind === "tick" ? C.green : C.red;
+    return (
+      <button
+        type="button"
+        onClick={() => onSet(active ? undefined : kind)}
+        title={kind === "tick" ? "Override as correct" : "Override as incorrect"}
+        style={{
+          padding: "5px 10px",
+          borderRadius: 8,
+          border: `1.5px solid ${active ? color : C.sep}`,
+          background: active ? color : "transparent",
+          color: active ? "#fff" : color,
+          fontSize: 12,
+          fontWeight: 700,
+          fontFamily: FONT,
+          cursor: "pointer",
+          display: "inline-flex",
+          alignItems: "center",
+          gap: 4,
+        }}
+      >
+        {kind === "tick" ? <IconCheck /> : <IconCross />}
+        {kind === "tick" ? "Correct" : "Wrong"}
+      </button>
+    );
+  };
+  return (
+    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+      <span style={{ ...TS.caption, color: C.sub }}>Override:</span>
+      {btn("cross")}
+      {btn("tick")}
+    </div>
   );
 }
 
@@ -314,6 +684,8 @@ export default function TrainerSubmissions() {
   const [names, setNames] = useState<Record<string, string>>({});
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  /* Trainer marks ONLY — for auto questions these are overrides of the
+     system's result; for the rest they are the plain tick/cross marks. */
   const [marksBySub, setMarksBySub] = useState<Record<string, Record<string, Mark>>>({});
   const [saving, setSaving] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
@@ -422,7 +794,7 @@ export default function TrainerSubmissions() {
         if (cancelled) return;
         setNames(found);
       } catch (e: any) {
-        if (!cancelled) setErr(String(e?.message ?? "Failed to load submissions."));
+        if (!cancelled) setErr(schemaHint(String(e?.message ?? "Failed to load submissions.")));
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -442,7 +814,17 @@ export default function TrainerSubmissions() {
 
   const marks = selected ? marksBySub[selected.id] ?? {} : {};
   const totalQ = questions.length;
-  const liveScore = scoreOf(marks, totalQ);
+
+  /* The answers as they currently stand: raw answers + stored auto results +
+     the trainer's marks (which override auto results). */
+  const liveAnswers: SubmissionAnswers = selected
+    ? { ...(selected.answers ?? {}), _marks: marks }
+    : {};
+
+  const breakdown = computeScore(questions, liveAnswers);
+  const liveScore = breakdown.score;
+  const needsMarkCount = questions.filter((q) => effectiveMark(q.id, liveAnswers) == null).length;
+  const fullyGraded = totalQ === 0 || needsMarkCount === 0;
   const passmark = assignment?.passmark ?? 0;
   const willPass = totalQ > 0 && liveScore >= passmark;
 
@@ -471,14 +853,39 @@ export default function TrainerSubmissions() {
     });
   }
 
+  /** Set/clear an override on an auto-marked question. */
+  function setOverride(qid: string, m: Mark | undefined) {
+    if (!selected) return;
+    setMarksBySub((prev) => {
+      const cur = { ...(prev[selected.id] ?? {}) };
+      if (m == null) delete cur[qid];
+      else cur[qid] = m;
+      return { ...prev, [selected.id]: cur };
+    });
+  }
+
   async function saveGrading() {
     if (!selected) return;
     setSaving(true);
     setSaveErr(null);
     const m = marksBySub[selected.id] ?? {};
-    const score = scoreOf(m, totalQ);
-    const gradedAt = new Date().toISOString();
-    const merged = { ...(selected.answers ?? {}), _marks: m };
+    // Persist the auto results too — recompute from the key so submissions made
+    // before a key existed (or before auto-marking) self-heal; stored results
+    // win so their timestamps are kept.
+    const base = rawAnswers(selected.answers);
+    const computedAuto = buildAutoMarks(questions, base);
+    const existingAuto = (selected.answers as SubmissionAnswers)?._auto ?? {};
+    const merged: SubmissionAnswers = {
+      ...base,
+      _auto: { ...computedAuto, ...existingAuto },
+      _marks: m,
+    };
+    // A module with no questions is pure reading material — nothing to mark,
+    // so saving records it as fully completed (100) instead of a zero score.
+    const score = questions.length === 0 ? 100 : computeScore(questions, merged).score;
+    // graded_at — and therefore the trainee's next module — only lands once
+    // EVERY question has an effective mark (auto or trainer).
+    const gradedAt = isFullyGraded(questions, merged) ? new Date().toISOString() : null;
 
     let error: any = (
       await supabase
@@ -498,7 +905,7 @@ export default function TrainerSubmissions() {
     }
     setSaving(false);
     if (error) {
-      setSaveErr(String(error.message ?? "Could not save the grading."));
+      setSaveErr(schemaHint(String(error.message ?? "Could not save the grading.")));
       return;
     }
     setSubs((prev) =>
@@ -519,7 +926,7 @@ export default function TrainerSubmissions() {
       .eq("id", selected.id);
     setSaving(false);
     if (error) {
-      setSaveErr(String(error.message ?? "Could not undo the grading."));
+      setSaveErr(schemaHint(String(error.message ?? "Could not undo the grading.")));
       return;
     }
     setSubs((prev) =>
@@ -628,7 +1035,8 @@ export default function TrainerSubmissions() {
             >
               <div style={{ ...TS.headline, fontSize: 18 }}>No submissions yet</div>
               <div style={{ ...TS.body, color: C.sub, marginTop: 6 }}>
-                When trainees submit this module, their answers appear here for marking.
+                When trainees submit this module, their answers appear here. Questions the trainer
+                set to auto-mark are already graded when you open them — you only mark the rest.
               </div>
             </div>
           ) : (
@@ -740,7 +1148,8 @@ export default function TrainerSubmissions() {
             >
               <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                 <div style={{ ...TS.headline, fontSize: 16 }}>
-                  {Object.values(marks).filter((m) => m === "tick").length} of {totalQ} questions marked correct
+                  {breakdown.ticks} of {totalQ} correct
+                  {needsMarkCount > 0 ? ` · ${needsMarkCount} still need${needsMarkCount === 1 ? "s" : ""} your mark` : " · all marked"}
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
                   <span style={{ fontSize: 22, fontWeight: 800, color: willPass ? C.green : C.orange }}>
@@ -764,7 +1173,8 @@ export default function TrainerSubmissions() {
               </div>
               {passmark > 0 && (
                 <div style={{ ...TS.caption, color: C.sub, marginTop: 6 }}>
-                  Pass mark {passmark}% — tick the correct answers, cross the wrong ones, then save.
+                  Pass mark {passmark}%. Auto-marked questions (⚡) are already graded — mark the
+                  rest, then save. The next module unlocks once everything is graded.
                 </div>
               )}
             </div>
@@ -811,7 +1221,10 @@ export default function TrainerSubmissions() {
               >
                 {questions.map((q, i) => {
                   const value = ((selected.answers ?? {}) as Record<string, AnswerValue>)[q.id];
-                  const mark = marks[q.id] ?? null;
+                  const storedAuto = (selected.answers as SubmissionAnswers)?._auto?.[q.id];
+                  const auto = autoOf(q, value, storedAuto);
+                  const override = marks[q.id] ?? null;
+                  const mark = effectiveMark(q.id, liveAnswers);
                   return (
                     <div
                       key={q.id}
@@ -845,11 +1258,40 @@ export default function TrainerSubmissions() {
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ ...TS.headline, fontSize: 15, marginBottom: 8 }}>{q.prompt}</div>
                           <AnswerView q={q} value={value} />
+
+                          {/* Model answer / marking note (trainer only) */}
+                          {q.answer?.feedback && (
+                            <div
+                              style={{
+                                marginTop: 10,
+                                background: C.bg,
+                                border: `1px solid ${C.sep}`,
+                                borderRadius: 10,
+                                padding: "9px 12px",
+                              }}
+                            >
+                              <div style={{ ...TS.micro, color: C.sub, marginBottom: 4 }}>Model answer</div>
+                              <div style={{ ...TS.body, color: C.text, whiteSpace: "pre-wrap" }}>{q.answer.feedback}</div>
+                            </div>
+                          )}
+
+                          {auto ? (
+                            /* Auto-marked: system result + optional override */
+                            <div style={{ marginTop: 10, display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                              <AutoBadge mark={auto.mark} reason={auto.reason} />
+                              <OverrideControl override={override ?? undefined} onSet={(m) => setOverride(q.id, m)} />
+                            </div>
+                          ) : null}
                         </div>
-                        <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
-                          <MarkButton kind="cross" active={mark === "cross"} onClick={() => toggleMark(q.id, "cross")} />
-                          <MarkButton kind="tick" active={mark === "tick"} onClick={() => toggleMark(q.id, "tick")} />
-                        </div>
+                        {/* Manual questions keep the big tick/cross pair. */}
+                        {!auto && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8, flexShrink: 0 }}>
+                            <div style={{ display: "flex", gap: 8 }}>
+                              <MarkButton kind="cross" active={mark === "cross"} onClick={() => toggleMark(q.id, "cross")} />
+                              <MarkButton kind="tick" active={mark === "tick"} onClick={() => toggleMark(q.id, "tick")} />
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
                   );
@@ -874,6 +1316,25 @@ export default function TrainerSubmissions() {
               </div>
             )}
 
+            {needsMarkCount > 0 && (
+              <div
+                style={{
+                  background: "rgba(255,159,10,0.12)",
+                  border: "1px solid rgba(255,159,10,0.35)",
+                  color: "#8a5300",
+                  borderRadius: 12,
+                  padding: "12px 16px",
+                  fontSize: 14,
+                  fontWeight: 600,
+                  marginBottom: 12,
+                }}
+              >
+                {needsMarkCount} question{needsMarkCount === 1 ? "" : "s"} still need{needsMarkCount === 1 ? "s" : ""} your mark.
+                Saving now keeps your progress; the submission stays "To mark" until every question
+                is graded.
+              </div>
+            )}
+
             {/* Actions */}
             <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
               <button
@@ -895,7 +1356,13 @@ export default function TrainerSubmissions() {
                   boxShadow: "0 4px 14px rgba(0,122,255,0.28)",
                 }}
               >
-                {saving ? "Saving…" : selected.graded_at ? `Update grading · ${liveScore}%` : `Save grading · ${totalQ > 0 ? `${liveScore}%` : ""}`}
+                {saving
+                  ? "Saving…"
+                  : fullyGraded
+                  ? selected.graded_at
+                    ? `Update grading · ${liveScore}%`
+                    : `Save grading · ${totalQ > 0 ? `${liveScore}%` : ""}`
+                  : `Save progress · ${totalQ > 0 ? `${liveScore}%` : ""}`}
               </button>
               {selected.graded_at && (
                 <button
@@ -918,7 +1385,9 @@ export default function TrainerSubmissions() {
               )}
             </div>
             <div style={{ ...TS.caption, color: C.sub, textAlign: "center", marginTop: 12 }}>
-              Saving marks the submission as reviewed — the trainee's next module unlocks automatically.
+              {fullyGraded
+                ? "All questions are graded — saving marks the submission as reviewed and the trainee's next module unlocks automatically."
+                : "Auto-marked questions are already graded. Mark the remaining ones, then save to finish."}
             </div>
           </>
         )}
