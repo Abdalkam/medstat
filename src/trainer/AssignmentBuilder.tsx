@@ -234,21 +234,66 @@ function formatBytes(n: number): string {
 function mediaUrl(path: string): string {
   return supabase.storage.from(MEDIA_BUCKET).getPublicUrl(path).data.publicUrl;
 }
-/* Rich-text document support. New text blocks store sanitized HTML in the
-   existing `text` field, so the Supabase JSONB schema stays unchanged. */
+/* Rich-text HTML support shared by the trainer editor and trainee reader.
+   The assignment JSON shape is unchanged: sanitized HTML remains in each
+   text block's existing `text` field. Only a conservative formatting
+   allowlist is retained; scripts, event handlers, URLs in CSS and unsafe
+   elements are discarded. */
 const RICH_TAGS = new Set([
   "P", "BR", "DIV", "SPAN", "STRONG", "B", "EM", "I", "U", "S",
   "H1", "H2", "H3", "H4", "UL", "OL", "LI", "BLOCKQUOTE",
-  "TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "HR", "A", "FONT",
+  "TABLE", "THEAD", "TBODY", "TFOOT", "TR", "TH", "TD", "COLGROUP", "COL", "CAPTION",
+  "HR", "A", "FONT", "IMG",
 ]);
+
 const RICH_STYLES = new Set([
-  "text-align", "color", "font-size", "font-weight", "font-style",
-  "text-decoration", "margin-left",
+  "text-align", "color", "background-color", "background", "font-size", "font-weight",
+  "font-style", "font-family", "text-decoration", "text-decoration-line",
+  "margin-left", "margin-right", "margin-top", "margin-bottom",
+  "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+  "border", "border-top", "border-right", "border-bottom", "border-left",
+  "border-collapse", "border-spacing", "border-top-width", "border-right-width",
+  "border-bottom-width", "border-left-width", "border-top-style", "border-right-style",
+  "border-bottom-style", "border-left-style", "border-top-color", "border-right-color",
+  "border-bottom-color", "border-left-color", "width", "min-width", "max-width",
+  "height", "min-height", "max-height", "vertical-align", "table-layout",
+  "white-space", "line-height", "list-style-type", "letter-spacing", "text-indent",
+  "word-break", "overflow-wrap", "page-break-before", "page-break-after", "break-inside",
 ]);
+
+function safeRichStyleValue(prop: string, raw: string): string | null {
+  const value = raw.trim();
+  if (!value || /url\s*\(|expression\s*\(|javascript:|@import/i.test(value)) return null;
+  const color = /^(#[0-9a-f]{3,8}|rgba?\([\d\s.,%/]+\)|hsla?\([\d\s.,%deg+-]+\)|[a-z]+)$/i;
+  const length = /^(0|auto|\d+(?:\.\d+)?(?:px|pt|pc|in|cm|mm|em|rem|%))$/i;
+  const border = /^(?:(?:0|\d+(?:\.\d+)?(?:px|pt|pc|in|cm|mm|em|rem))\s+)?(?:none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)(?:\s+(?:#[0-9a-f]{3,8}|rgba?\([\d\s.,%/]+\)|[a-z]+))?$/i;
+  if (prop === "color" || prop === "background-color" || prop === "background" || prop.endsWith("-color")) return color.test(value) ? value : null;
+  if (["width", "min-width", "max-width", "height", "min-height", "max-height", "padding", "padding-top", "padding-right", "padding-bottom", "padding-left", "margin-left", "margin-right", "margin-top", "margin-bottom", "border-spacing"].includes(prop)) {
+    return value.split(/\s+/).length <= 2 && value.split(/\s+/).every((part) => length.test(part)) ? value : null;
+  }
+  if (prop === "font-size") return /^\d+(?:\.\d+)?(?:px|pt|pc|em|rem|%)$/i.test(value) ? value : null;
+  if (prop === "text-align") return /^(left|right|center|justify|start|end)$/i.test(value) ? value : null;
+  if (prop === "font-weight") return /^(normal|bold|bolder|lighter|[1-9]00)$/i.test(value) ? value : null;
+  if (prop === "font-style") return /^(normal|italic|oblique)$/i.test(value) ? value : null;
+  if (prop === "text-decoration" || prop === "text-decoration-line") return /^(none|underline|overline|line-through)(\s+(underline|overline|line-through))*$/i.test(value) ? value : null;
+  if (prop.startsWith("border") && prop.endsWith("-style")) return /^(none|hidden|dotted|dashed|solid|double|groove|ridge|inset|outset)$/i.test(value) ? value : null;
+  if (prop.startsWith("border") && prop.endsWith("-width")) return length.test(value) ? value : null;
+  if (prop === "border" || /^border-(top|right|bottom|left)$/.test(prop)) return border.test(value) ? value : null;
+  if (prop === "border-collapse") return /^(collapse|separate)$/i.test(value) ? value : null;
+  if (prop === "vertical-align") return /^(top|middle|bottom|baseline|sub|super|text-top|text-bottom)$/i.test(value) ? value : null;
+  if (prop === "table-layout") return /^(auto|fixed)$/i.test(value) ? value : null;
+  if (prop === "white-space") return /^(normal|nowrap|pre|pre-wrap|pre-line|break-spaces)$/i.test(value) ? value : null;
+  if (prop === "line-height") return /^(normal|\d+(?:\.\d+)?(?:px|pt|em|rem|%)?)$/i.test(value) ? value : null;
+  if (prop === "list-style-type") return /^(disc|circle|square|decimal|decimal-leading-zero|lower-alpha|upper-alpha|lower-roman|upper-roman|none)$/i.test(value) ? value : null;
+  if (prop === "font-family") return value.length <= 120 && /^[\w\s,'"-]+$/.test(value) ? value : null;
+  return null;
+}
+
 function sanitizeRichHtml(input: string): string {
   if (!input) return "";
   if (typeof DOMParser === "undefined") return input.replace(/<[^>]*>/g, "");
   const parsed = new DOMParser().parseFromString(input, "text/html");
+  const escapeAttr = (value: string) => value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
   const clean = (node: Node): string => {
     if (node.nodeType === Node.TEXT_NODE) {
       return (node.textContent ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -256,41 +301,65 @@ function sanitizeRichHtml(input: string): string {
     if (node.nodeType !== Node.ELEMENT_NODE) return "";
     const el = node as HTMLElement;
     const tag = el.tagName.toUpperCase();
+    // Never retain active or embedded content, even by unwrapping it.
+    if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "SVG", "MATH", "FORM", "INPUT", "BUTTON", "VIDEO", "AUDIO"].includes(tag)) return "";
     const children = Array.from(el.childNodes).map(clean).join("");
     if (!RICH_TAGS.has(tag)) return children;
     let attrs = "";
-    // Chromium's execCommand("fontSize") emits legacy <font size="1..7">.
-    // Convert that representation to durable CSS so the size survives saving
-    // and is rendered consistently by the trainee reader.
     if (tag === "FONT") {
       const legacySize = Number(el.getAttribute("size") || 3);
       const pxByLegacySize: Record<number, number> = { 1: 10, 2: 10, 3: 12, 4: 14, 5: 18, 6: 24, 7: 32 };
-      attrs += ` style="font-size:${pxByLegacySize[legacySize] ?? 12}px"`;
+      if (!el.style.getPropertyValue("font-size")) el.style.setProperty("font-size", `${pxByLegacySize[legacySize] ?? 12}px`);
     }
     if (tag === "A") {
       const href = el.getAttribute("href") ?? "";
-      if (/^(https?:|mailto:)/i.test(href)) attrs += ` href="${href.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}" target="_blank" rel="noopener noreferrer"`;
+      if (/^(https?:|mailto:)/i.test(href)) attrs += ` href="${escapeAttr(href)}" target="_blank" rel="noopener noreferrer"`;
+    }
+    if (tag === "TH" || tag === "TD" || tag === "COL") {
+      const widthAttr = el.getAttribute("width");
+      if (widthAttr && /^(\d{1,4}(?:\.\d+)?%?|auto)$/i.test(widthAttr)) attrs += ` width="${escapeAttr(widthAttr)}"`;
+    }
+    if (tag === "TH" || tag === "TD") {
+      for (const attr of ["colspan", "rowspan"]) {
+        const n = Number(el.getAttribute(attr));
+        if (Number.isInteger(n) && n >= 1 && n <= 100) attrs += ` ${attr}="${n}"`;
+      }
+      if (tag === "TH" && /^(row|col|rowgroup|colgroup)$/i.test(el.getAttribute("scope") || "")) attrs += ` scope="${el.getAttribute("scope")!.toLowerCase()}"`;
+    }
+    if (tag === "COL" && el.getAttribute("span")) {
+      const n = Number(el.getAttribute("span"));
+      if (Number.isInteger(n) && n >= 1 && n <= 100) attrs += ` span="${n}"`;
+    }
+    if (tag === "TABLE") {
+      const width = el.getAttribute("width");
+      if (width && /^(\d{1,4}%?|auto)$/i.test(width)) attrs += ` width="${escapeAttr(width)}"`;
+    }
+    if (tag === "IMG") {
+      const src = el.getAttribute("src") || "";
+      // Preserve pasted raster images; never allow SVG, javascript or file URLs.
+      if (/^(https?:\/\/|data:image\/(?:png|jpeg|gif|webp);base64,)/i.test(src)) {
+        attrs += ` src="${escapeAttr(src)}"`;
+        const alt = el.getAttribute("alt");
+        if (alt) attrs += ` alt="${escapeAttr(alt.slice(0, 500))}"`;
+        for (const dim of ["width", "height"]) {
+          const raw = el.getAttribute(dim) || el.style?.getPropertyValue(dim) || "";
+          if (/^\d{1,4}(?:px|%)?$/i.test(raw)) attrs += ` ${dim}="${escapeAttr(raw)}"`;
+        }
+      } else return "";
     }
     const styles: string[] = [];
     for (const prop of RICH_STYLES) {
-      const value = el.style?.getPropertyValue(prop);
-      if (!value) continue;
-      if (prop === "color" && !/^(#[0-9a-f]{3,8}|rgb[a]?\([\d\s.,%]+\)|[a-z]+)$/i.test(value.trim())) continue;
-      if (prop === "font-size" && !/^\d+(\.\d+)?(px|pt|em|rem|%)$/.test(value.trim())) continue;
-      if (prop === "margin-left" && !/^\d+(\.\d+)?(px|pt|em|rem)$/.test(value.trim())) continue;
-      if (prop === "text-align" && !/^(left|right|center|justify)$/.test(value.trim())) continue;
-      if (prop === "font-weight" && !/^(normal|bold|[1-9]00)$/.test(value.trim())) continue;
-      if (prop === "font-style" && !/^(normal|italic|oblique)$/.test(value.trim())) continue;
-      if (prop === "text-decoration" && !/^(none|underline|line-through)$/.test(value.trim())) continue;
-      styles.push(`${prop}:${value.trim()}`);
+      const value = safeRichStyleValue(prop, el.style?.getPropertyValue(prop) || "");
+      if (value) styles.push(`${prop}:${value}`);
     }
-    if (styles.length) attrs += ` style="${styles.join(";")}"`;
-    if (tag === "BR" || tag === "HR") return `<${tag.toLowerCase()}${attrs}/>`;
+    if (styles.length) attrs += ` style="${escapeAttr(styles.join(";"))}"`;
+    if (["BR", "HR", "COL", "IMG"].includes(tag)) return `<${tag.toLowerCase()}${attrs}/>`;
     const outputTag = tag === "FONT" ? "span" : tag.toLowerCase();
     return `<${outputTag}${attrs}>${children}</${outputTag}>`;
   };
   return Array.from(parsed.body.childNodes).map(clean).join("");
 }
+
 function toEditorHtml(value: string): string {
   if (!value) return "";
   if (/<(p|div|br|span|strong|b|em|i|u|s|a|h[1-6]|ul|ol|li|table|blockquote|hr)\b/i.test(value)) {
@@ -761,6 +830,45 @@ function RichTextField({
       data-rich-editor="true"
       data-placeholder={placeholder || "Start typing your document…"}
       onFocus={(e) => onFocus?.(e.currentTarget)}
+      onPaste={(e) => {
+        e.preventDefault();
+        const clipboard = e.clipboardData;
+        const html = clipboard.getData("text/html");
+        const plain = clipboard.getData("text/plain");
+        const insert = (markup: string) => {
+          if (!markup) return;
+          document.execCommand("insertHTML", false, markup);
+          const el = ref.current;
+          if (el) {
+            const cleaned = sanitizeRichHtml(el.innerHTML);
+            if (el.innerHTML !== cleaned) el.innerHTML = cleaned;
+            lastValue.current = cleaned;
+            onChange(cleaned);
+          }
+        };
+        const imageFiles = Array.from(clipboard.items || [])
+          .filter((item) => item.kind === "file" && /^image\/(png|jpeg|gif|webp)$/i.test(item.type))
+          .map((item) => item.getAsFile()).filter((file): file is File => !!file && file.size <= 5 * 1024 * 1024);
+        if (html || imageFiles.length) {
+          // Prefer the rich clipboard payload. Also recover raster images
+          // exposed as clipboard files by PowerPoint and other applications.
+          void (async () => {
+            const dataUrls = await Promise.all(imageFiles.map((file) => new Promise<string>((resolve) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+              reader.onerror = () => resolve("");
+              reader.readAsDataURL(file);
+            })));
+            const embeddedImages = dataUrls.filter(Boolean).map((src) => `<img src="${src}" style="max-width:100%;height:auto;"/>`).join("");
+            insert(sanitizeRichHtml(html || "") + embeddedImages);
+          })();
+          return;
+        }
+        if (plain) {
+          const escaped = plain.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          insert(escaped.split(/\r?\n/).map((line) => line ? `<p>${line}</p>` : "<p><br/></p>").join(""));
+        }
+      }}
       onInput={(e) => {
         const html = sanitizeRichHtml(e.currentTarget.innerHTML);
         lastValue.current = html;
@@ -1533,6 +1641,9 @@ export default function AssignmentBuilder() {
   const allQuestions = slides.flatMap((s) =>
     s.blocks.filter((b): b is QuestionBlock => b.type === "question")
   );
+  const questionCount = allQuestions.length;
+  const autoCount = allQuestions.filter((q) => q.autoMark).length;
+  const manualCount = questionCount - autoCount;
   const autoMissingKey = allQuestions.filter(
     (q) =>
       q.autoMark &&
@@ -1788,6 +1899,10 @@ export default function AssignmentBuilder() {
           <div style={{ ...TS.micro, color: C.sub, padding: "0 8px", marginBottom: 9 }}>Module settings</div>
           <div style={{ padding: "0 4px", display: "flex", flexDirection: "column", gap: 9 }}>
             <div>
+              <FieldLabel>Module title</FieldLabel>
+              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Module title" style={{ ...inputStyle, fontSize: 12, padding: "9px 10px" }} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
+            </div>
+            <div>
               <FieldLabel>Description</FieldLabel>
               <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={2} placeholder="What will trainees learn?" style={{ ...inputStyle, fontSize: 12, padding: "9px 10px", resize: "vertical" }} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
             </div>
@@ -1898,6 +2013,24 @@ export default function AssignmentBuilder() {
           </div>
         </div>
         <div style={{ padding: "24px clamp(18px, 3vw, 42px) 96px" }}>
+        <div style={{ ...TS.micro, color: C.sub, marginBottom: 6, maxWidth: 816, marginLeft: "auto", marginRight: "auto" }}>
+          {assignmentId ? "Editing module" : "New module"}
+        </div>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 22 }}>
+          <h1 style={{ ...TS.title, fontSize: 26, margin: 0, color: "#202124" }}>{title || "Untitled document"}</h1>
+          <span style={{ ...TS.caption, color: C.sub }}>
+            {slides.length} page{slides.length === 1 ? "" : "s"} · {questionCount} question{questionCount === 1 ? "" : "s"}
+            {questionCount > 0 && (
+              <>
+                {" · "}
+                <span style={{ color: C.green, fontWeight: 700 }}>{autoCount} auto</span>
+                {" / "}
+                <span style={{ color: C.blue, fontWeight: 700 }}>{manualCount} you mark</span>
+              </>
+            )}
+          </span>
+        </div>
+
         {loadErr && (
           <div style={{ background: "rgba(255,59,48,0.10)", border: "1px solid rgba(255,59,48,0.35)", color: C.red, borderRadius: 12, padding: "12px 16px", fontSize: 14, fontWeight: 600, marginBottom: 16 }}>
             {loadErr}
@@ -1958,24 +2091,12 @@ export default function AssignmentBuilder() {
                     <MiniIconBtn title="Delete page" danger onClick={() => removeSlide(si)}><IconTrash /></MiniIconBtn>
                   </div>
 
-                  {si === 0 && (
-                    <input
-                      value={title}
-                      onChange={(e) => setTitle(e.target.value)}
-                      placeholder="Document title"
-                      aria-label="Document title"
-                      style={{ ...inputStyle, display: "block", width: "100%", margin: "0 0 24px", border: "none", borderBottom: "1px solid #e6e8eb", borderRadius: 0, background: "transparent", boxShadow: "none", fontSize: 32, lineHeight: 1.2, fontWeight: 700, padding: "0 0 12px", color: "#202124", boxSizing: "border-box" }}
-                      onFocus={(e) => focusBorder(true, e)}
-                      onBlur={(e) => focusBorder(false, e)}
-                    />
-                  )}
-
                   <input
                     value={slide.title}
                     onChange={(e) => setSlide(si, (s) => ({ ...s, title: e.target.value }))}
                     placeholder={`Page ${si + 1} heading`}
                     aria-label={`Page ${si + 1} heading`}
-                    style={{ ...inputStyle, marginBottom: 22, border: "none", borderBottom: "1px solid #e6e8eb", borderRadius: 0, background: "transparent", boxShadow: "none", fontSize: 25, fontWeight: 650, padding: "8px 0", color: "#202124" }}
+                    style={{ ...inputStyle, marginBottom: 22, border: "none", borderBottom: "1px solid #e6e8eb", borderRadius: 0, background: "transparent", fontSize: 28, fontWeight: 700, padding: "8px 0", color: "#202124" }}
                     onFocus={(e) => focusBorder(true, e)}
                     onBlur={(e) => focusBorder(false, e)}
                   />
@@ -2374,4 +2495,3 @@ export default function AssignmentBuilder() {
     </div>
   );
 }
-

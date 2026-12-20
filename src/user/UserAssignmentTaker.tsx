@@ -246,14 +246,37 @@ function newId(): string {
 const MARKUP_RE = /(\*\*([^*]+)\*\*)|(__([^_]+)__)|(\*([^*]+)\*)/g;
 
 const TRAINEE_RICH_TAGS = new Set([
-  "P", "BR", "DIV", "SPAN", "STRONG", "B", "EM", "I", "U", "S",
-  "H1", "H2", "H3", "H4", "UL", "OL", "LI", "BLOCKQUOTE",
-  "TABLE", "THEAD", "TBODY", "TR", "TH", "TD", "HR", "A", "FONT",
+  "P", "BR", "DIV", "SPAN", "FONT", "STRONG", "B", "EM", "I", "U", "S", "STRIKE",
+  "SUB", "SUP", "SMALL", "BIG", "MARK", "ABBR", "CITE", "CODE", "PRE", "Q",
+  "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL", "LI", "DL", "DT", "DD",
+  "BLOCKQUOTE", "ADDRESS", "CENTER", "TABLE", "CAPTION", "COLGROUP", "COL", "THEAD",
+  "TBODY", "TFOOT", "TR", "TH", "TD", "HR", "A", "IMG",
 ]);
+
+/* Word's HTML export relies heavily on inline CSS. Keep presentation properties
+   that affect the appearance/layout, while excluding URLs, executable CSS and
+   browser behaviors. */
 const TRAINEE_RICH_STYLES = new Set([
-  "text-align", "color", "font-size", "font-weight", "font-style",
-  "text-decoration", "margin-left",
+  "font-family", "font-size", "font-weight", "font-style", "font-variant",
+  "font-stretch", "font-kerning", "color", "background", "background-color",
+  "text-align", "text-align-last", "text-indent", "text-decoration",
+  "text-decoration-line", "text-decoration-color", "text-decoration-style",
+  "text-transform", "letter-spacing", "word-spacing", "line-height",
+  "white-space", "vertical-align", "direction", "unicode-bidi",
+  "margin", "margin-top", "margin-right", "margin-bottom", "margin-left",
+  "padding", "padding-top", "padding-right", "padding-bottom", "padding-left",
+  "border", "border-top", "border-right", "border-bottom", "border-left",
+  "border-color", "border-style", "border-width", "border-collapse",
+  "border-spacing", "width", "min-width", "max-width", "height", "min-height",
+  "max-height", "table-layout", "vertical-align", "list-style-type",
+  "list-style-position", "page-break-before", "page-break-after", "break-before",
+  "break-after", "float", "clear", "display", "overflow-wrap", "word-break",
 ]);
+
+const SAFE_STYLE_VALUE = (value: string) =>
+  value.length <= 500 &&
+  !/(url\s*\(|expression\s*\(|javascript:|vbscript:|behavior\s*:|@import)/i.test(value);
+
 function sanitizeAssignmentHtml(input: string): string {
   if (!input) return "";
   if (typeof DOMParser === "undefined") return input.replace(/<[^>]*>/g, "");
@@ -265,58 +288,196 @@ function sanitizeAssignmentHtml(input: string): string {
     if (node.nodeType !== Node.ELEMENT_NODE) return "";
     const el = node as HTMLElement;
     const tag = el.tagName.toUpperCase();
+
+    // Never expose the contents of executable/embedded elements as document text.
+    if (["SCRIPT", "STYLE", "IFRAME", "OBJECT", "EMBED", "FORM", "INPUT", "BUTTON", "LINK", "META"].includes(tag)) return "";
+
     const children = Array.from(el.childNodes).map(clean).join("");
     if (!TRAINEE_RICH_TAGS.has(tag)) return children;
-    let attrs = "";
-    if (tag === "FONT") {
-      const legacySize = Number(el.getAttribute("size") || 3);
-      const pxByLegacySize: Record<number, number> = { 1: 10, 2: 10, 3: 12, 4: 14, 5: 18, 6: 24, 7: 32 };
-      attrs += ` style="font-size:${pxByLegacySize[legacySize] ?? 12}px"`;
-    }
+
+    const attrs: string[] = [];
+    const addAttr = (name: string, value: string) => {
+      attrs.push(`${name}="${value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;")}"`);
+    };
+
     if (tag === "A") {
       const href = el.getAttribute("href") ?? "";
-      if (/^(https?:|mailto:)/i.test(href)) attrs += ` href="${href.replace(/&/g, "&amp;").replace(/"/g, "&quot;")}" target="_blank" rel="noopener noreferrer"`;
+      if (/^(https?:|mailto:|tel:)/i.test(href)) {
+        addAttr("href", href);
+        attrs.push('target="_blank"', 'rel="noopener noreferrer"');
+      }
     }
+    if (tag === "IMG") {
+      const src = el.getAttribute("src") ?? "";
+      if (/^(https?:|blob:|data:image\/(png|jpeg|gif|webp);base64,)/i.test(src)) addAttr("src", src);
+      const alt = el.getAttribute("alt");
+      if (alt) addAttr("alt", alt);
+    }
+
+    // Retain Word table geometry and semantic attributes.
+    for (const name of ["colspan", "rowspan", "scope", "width", "height", "align", "valign", "dir", "lang", "title"]) {
+      const value = el.getAttribute(name);
+      if (value && /^[\w\s.,%#()-]{1,120}$/.test(value)) addAttr(name, value);
+    }
+
     const styles: string[] = [];
-    for (const prop of TRAINEE_RICH_STYLES) {
-      const value = el.style?.getPropertyValue(prop);
-      if (!value) continue;
-      if (prop === "color" && !/^(#[0-9a-f]{3,8}|rgb[a]?\([\d\s.,%]+\)|[a-z]+)$/i.test(value.trim())) continue;
-      if (prop === "font-size" && !/^\d+(\.\d+)?(px|pt|em|rem|%)$/.test(value.trim())) continue;
-      if (prop === "margin-left" && !/^\d+(\.\d+)?(px|pt|em|rem)$/.test(value.trim())) continue;
-      if (prop === "text-align" && !/^(left|right|center|justify)$/.test(value.trim())) continue;
-      if (prop === "font-weight" && !/^(normal|bold|[1-9]00)$/.test(value.trim())) continue;
-      if (prop === "font-style" && !/^(normal|italic|oblique)$/.test(value.trim())) continue;
-      if (prop === "text-decoration" && !/^(none|underline|line-through)$/.test(value.trim())) continue;
-      styles.push(`${prop}:${value.trim()}`);
+    const style = el.style;
+    for (let i = 0; i < style.length; i++) {
+      const prop = style.item(i).toLowerCase();
+      if (!TRAINEE_RICH_STYLES.has(prop)) continue;
+      const value = style.getPropertyValue(prop).trim();
+      if (!value || !SAFE_STYLE_VALUE(value)) continue;
+      styles.push(`${prop}:${value}`);
     }
-    if (styles.length) attrs += ` style="${styles.join(";")}"`;
-    if (tag === "BR" || tag === "HR") return `<${tag.toLowerCase()}${attrs}/>`;
-    const outputTag = tag === "FONT" ? "span" : tag.toLowerCase();
-    return `<${outputTag}${attrs}>${children}</${outputTag}>`;
+
+    // Legacy Word <font> elements may carry formatting as attributes.
+    if (tag === "FONT") {
+      const face = el.getAttribute("face");
+      const color = el.getAttribute("color");
+      const size = el.getAttribute("size");
+      if (face && /^[\w\s,'"-]{1,100}$/.test(face)) styles.push(`font-family:${face}`);
+      if (color && /^(#[0-9a-f]{3,8}|[a-z]{1,20})$/i.test(color)) styles.push(`color:${color}`);
+      if (size && /^[1-7]$/.test(size)) styles.push(`font-size:${["", "8pt", "10pt", "12pt", "14pt", "18pt", "24pt", "36pt"][Number(size)]}`);
+    }
+    if (styles.length) addAttr("style", styles.join(";"));
+
+    const attrText = attrs.length ? ` ${attrs.join(" ")}` : "";
+    if (["BR", "HR", "IMG", "COL"].includes(tag)) return `<${tag.toLowerCase()}${attrText}/>`;
+    return `<${tag.toLowerCase()}${attrText}>${children}</${tag.toLowerCase()}>`;
   };
   return Array.from(parsed.body.childNodes).map(clean).join("");
 }
 
+function decodeDocumentEntities(value: string): string {
+  if (!value || typeof document === "undefined") return value;
+  const textarea = document.createElement("textarea");
+  // Decode repeatedly because some importers double-encode entities.
+  let decoded = value;
+  for (let i = 0; i < 3; i++) {
+    textarea.innerHTML = decoded;
+    const next = textarea.value;
+    if (next === decoded) break;
+    decoded = next;
+  }
+  return decoded
+    .replace(/\u00a0/g, " ")
+    .replace(/[\u200b\u200c\u200d\ufeff]/g, "");
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function inlineMarkdownToHtml(value: string): string {
+  let html = escapeHtml(value);
+  html = html.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/__(.+?)__/g, "<u>$1</u>");
+  html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
+  return html;
+}
+
+/* Convert common plain-text/Markdown exports into semantic document HTML.
+   Word-derived content sometimes arrives as one word per line, with Markdown
+   heading rules and HTML entities left visible. Rejoin wrapped lines while
+   retaining real paragraph, heading and numbered-list boundaries. */
+function plainDocumentToHtml(source: string): string {
+  const normalized = decodeDocumentEntities(source)
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\t ]+$/gm, "");
+  const lines = normalized.split("\n");
+  const output: string[] = [];
+  let paragraph: string[] = [];
+  let listItems: string[] = [];
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    const content = paragraph.join(" ").replace(/\s+/g, " ").trim();
+    if (content) output.push(`<p>${inlineMarkdownToHtml(content)}</p>`);
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    const unordered = listItems.every((item) => item.startsWith("__UL__"));
+    const tag = unordered ? "ul" : "ol";
+    output.push(`<${tag}>${listItems.map((item) => `<li>${inlineMarkdownToHtml(item.replace(/^__UL__/, ""))}</li>`).join("")}</${tag}>`);
+    listItems = [];
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i].trim();
+    if (!raw) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+
+    // Markdown underline headings: Heading followed by ===== or ------.
+    if (/^(={2,}|-{3,})$/.test(raw)) {
+      const heading = paragraph.join(" ").trim();
+      paragraph = [];
+      flushList();
+      if (heading) output.push(`<h2>${inlineMarkdownToHtml(heading.replace(/^#{1,6}\s*/, ""))}</h2>`);
+      continue;
+    }
+
+    // ATX headings.
+    const atx = raw.match(/^(#{1,6})\s+(.+)$/);
+    if (atx) {
+      flushParagraph();
+      flushList();
+      const level = Math.min(6, atx[1].length);
+      output.push(`<h${level}>${inlineMarkdownToHtml(atx[2])}</h${level}>`);
+      continue;
+    }
+
+    // Numbered objectives often arrive as **1. &#x20;** text.
+    const numbered = raw.match(/^\s*(?:\*\*)?\s*(\d{1,3})[.)]\s*(?:\*\*)?\s*(.*)$/);
+    if (numbered) {
+      flushParagraph();
+      listItems.push(numbered[2].replace(/\s+/g, " ").trim());
+      continue;
+    }
+
+    const bullet = raw.match(/^[-*•]\s+(.+)$/);
+    if (bullet) {
+      flushParagraph();
+      // Keep ordered and unordered lists separate and semantically correct.
+      if (listItems.length && (listItems[0].startsWith("__UL__"))) {
+        listItems.push(`__UL__${bullet[1]}`);
+      } else {
+        flushList();
+        listItems.push(`__UL__${bullet[1]}`);
+      }
+      continue;
+    }
+
+    // Continuation lines belong to the preceding list item or paragraph.
+    if (listItems.length) {
+      listItems[listItems.length - 1] += ` ${raw}`;
+    } else {
+      paragraph.push(raw);
+    }
+  }
+  flushParagraph();
+  flushList();
+
+  return output.join("");
+}
+
 function renderFormatted(text: string): React.ReactNode[] {
   if (!text) return [];
-  if (/<(p|div|br|strong|b|em|i|u|h[1-6]|ul|ol|li|table|blockquote)\b/i.test(text)) {
-    return [<span key="rich" dangerouslySetInnerHTML={{ __html: sanitizeAssignmentHtml(text) }} />];
+  const decoded = decodeDocumentEntities(text);
+  if (/<\/?[a-z][\w:-]*(?:\s[^>]*)?>/i.test(decoded)) {
+    return [<span key="rich" dangerouslySetInnerHTML={{ __html: sanitizeAssignmentHtml(decoded) }} />];
   }
-  const nodes: React.ReactNode[] = [];
-  let last = 0;
-  let key = 0;
-  MARKUP_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = MARKUP_RE.exec(text)) !== null) {
-    if (m.index > last) nodes.push(text.slice(last, m.index));
-    if (m[1]) nodes.push(<b key={key++}>{m[2]}</b>);
-    else if (m[3]) nodes.push(<u key={key++}>{m[4]}</u>);
-    else nodes.push(<i key={key++}>{m[6]}</i>);
-    last = m.index + m[0].length;
-  }
-  if (last < text.length) nodes.push(text.slice(last));
-  return nodes;
+  const html = plainDocumentToHtml(decoded);
+  return [<span key="document" dangerouslySetInnerHTML={{ __html: sanitizeAssignmentHtml(html) }} />];
 }
 
 function readLocalBusiness(): BusinessInfo | null {
@@ -709,7 +870,6 @@ export default function AssignmentTaker() {
   const [submission, setSubmission] = useState<SubmissionRow | null>(null);
 
   const [answers, setAnswers] = useState<AnswerMap>({});
-  const [current, setCurrent] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [showMissing, setShowMissing] = useState(false);
@@ -900,7 +1060,6 @@ export default function AssignmentTaker() {
     if (missingRequired.length > 0) {
       const first = missingRequired[0];
       const n = missingRequired.length;
-      setCurrent(first.slideIndex);
       setShowMissing(true);
       setNotice(
         n === 1
@@ -1043,19 +1202,37 @@ export default function AssignmentTaker() {
       <TakerAppBar business={business} userName={userName} onBack={() => navigate(-1)} />
 
       <div style={{ padding: "26px clamp(18px, 4vw, 44px) 80px", background: "#eef1f5", minHeight: "calc(100vh - 60px)" }}>
-        {/* ----------------------------- Title card ----------------------------- */}
-        <div style={{ ...CARD, padding: "22px 28px", margin: "0 auto 22px", maxWidth: 816, borderRadius: 6, boxShadow: "0 2px 10px rgba(20,35,60,.06)" }}>
-          <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignment module</div>
-          <h1 style={{ ...TS.title, fontSize: 24, margin: 0, marginBottom: 6 }}>{assignment.title || "Untitled module"}</h1>
-          {assignment.description && (
-            <div style={{ ...TS.body, color: C.sub }}>{assignment.description}</div>
-          )}
-          {assignment.passmark > 0 && totalQuestions > 0 && (
-            <div style={{ ...TS.caption, color: C.sub, marginTop: 8 }}>
-              Pass mark: {assignment.passmark}%
-            </div>
-          )}
-        </div>
+        <style>{`
+          /* Only supply fallbacks. Do not impose a new typography or spacing system
+             over formatting carried by Word's inline styles. */
+          .assignment-document { overflow-wrap: anywhere; }
+          .assignment-document .assignment-text-block { min-width: 0; }
+          .assignment-document .assignment-text-block p { margin: 0 0 0.85em; }
+          .assignment-document .assignment-text-block p:last-child { margin-bottom: 0; }
+          .assignment-document .assignment-text-block h1,
+          .assignment-document .assignment-text-block h2,
+          .assignment-document .assignment-text-block h3,
+          .assignment-document .assignment-text-block h4 { margin: 1.1em 0 .55em; line-height: 1.25; }
+          .assignment-document .assignment-text-block ol,
+          .assignment-document .assignment-text-block ul { margin: .45em 0 .9em; padding-left: 2em; }
+          .assignment-document .assignment-text-block li { margin: .25em 0; }
+          .assignment-document img { max-width: 100%; height: auto; }
+          .assignment-document table { max-width: 100%; }
+          .assignment-document a { overflow-wrap: anywhere; }
+          @media (max-width: 640px) {
+            .assignment-document { overflow-x: auto; }
+          }
+        `}</style>
+        {alreadySubmitted && (
+          <div style={{ ...CARD, padding: "22px 28px", margin: "0 auto 22px", maxWidth: 816, borderRadius: 6, boxShadow: "0 2px 10px rgba(20,35,60,.06)" }}>
+            <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignment module</div>
+            <h1 style={{ ...TS.title, fontSize: 24, margin: 0, marginBottom: 6 }}>{assignment.title || "Untitled module"}</h1>
+            {assignment.description && <div style={{ ...TS.body, color: C.sub }}>{assignment.description}</div>}
+            {assignment.passmark > 0 && totalQuestions > 0 && (
+              <div style={{ ...TS.caption, color: C.sub, marginTop: 8 }}>Pass mark: {assignment.passmark}%</div>
+            )}
+          </div>
+        )}
 
         {alreadySubmitted ? (
           /* --------------------------- Completed view --------------------------- */
@@ -1193,206 +1370,127 @@ export default function AssignmentTaker() {
           </div>
         ) : (
           <>
-            {/* ----------------- Slide navigation: numbered chips ----------------- */}
-            <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 6, marginBottom: 14 }}>
-              {slides.map((s, i) => {
-                const active = i === current;
-                return (
-                  <button
-                    key={s.id}
-                    onClick={() => setCurrent(i)}
-                    title={`Slide ${i + 1}${s.title ? `: ${s.title}` : ""}`}
-                    style={{
-                      width: 40,
-                      height: 40,
-                      borderRadius: 12,
-                      flexShrink: 0,
-                      border: active ? "none" : `1px solid ${C.sep}`,
-                      background: active ? C.blue : C.card,
-                      color: active ? "#fff" : C.text,
-                      fontSize: 15,
-                      fontWeight: 700,
-                      fontFamily: FONT,
-                      cursor: "pointer",
-                      boxShadow: active ? "0 4px 14px rgba(0,122,255,0.28)" : "none",
-                    }}
-                  >
-                    {i + 1}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* --- Thin progress bar: colour shows completion, no percentage --- */}
+            {/* Each slide is displayed as its own document page. The module
+                heading is integrated into the first page rather than shown
+                as a separate card. */}
             {totalQuestions > 0 && (
-              <div style={{ marginBottom: 18 }}>
+              <div style={{ maxWidth: 816, margin: "0 auto 18px" }}>
                 <div style={{ marginBottom: 6 }}>
                   <span style={{ ...TS.caption, color: C.sub }}>
                     {answeredCount} of {totalQuestions} question{totalQuestions === 1 ? "" : "s"} answered
                   </span>
                 </div>
-                <div
-                  style={{
-                    height: 6,
-                    borderRadius: 3,
-                    background: answeredCount === 0 ? "rgba(255,59,48,0.22)" : C.sep,
-                    overflow: "hidden",
-                  }}
-                >
-                  <div
-                    style={{
-                      height: "100%",
-                      width: `${pct}%`,
-                      borderRadius: 3,
-                      background: pct >= 100 ? C.green : C.orange,
-                      transition: "width .25s ease",
-                    }}
-                  />
+                <div style={{ height: 6, borderRadius: 3, background: answeredCount === 0 ? "rgba(255,59,48,0.22)" : C.sep, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${pct}%`, borderRadius: 3, background: pct >= 100 ? C.green : C.orange, transition: "width .25s ease" }} />
                 </div>
               </div>
             )}
 
-            {/* ------------------------------ Slide ------------------------------ */}
-            <div style={{ background: "#fff", border: "1px solid #d8dce3", borderRadius: 4, boxShadow: "0 5px 22px rgba(20,35,60,.09)", width: "min(100%, 816px)", minHeight: 1056, boxSizing: "border-box", padding: "76px clamp(28px, 7vw, 82px)", margin: "0 auto" }}>
-              <div style={{ ...TS.micro, color: C.sub, marginBottom: 12 }}>DOCUMENT PAGE {current + 1} OF {slides.length}</div>
-              {slides[current].title && (
-                <h2 style={{ ...TS.title, margin: "0 0 14px" }}>{slides[current].title}</h2>
-              )}
+            <div style={{ display: "flex", flexDirection: "column", gap: 28 }}>
+              {slides.map((slide, slideIndex) => (
+                <section
+                  key={slide.id}
+                  className="assignment-document"
+                  style={{
+                    background: "#fff",
+                    border: "1px solid #d8dce3",
+                    borderRadius: 4,
+                    boxShadow: "0 5px 22px rgba(20,35,60,.09)",
+                    width: "min(100%, 816px)",
+                    minHeight: 320,
+                    boxSizing: "border-box",
+                    padding: "clamp(30px, 6vw, 76px) clamp(24px, 7vw, 82px)",
+                    margin: "0 auto",
+                  }}
+                >
+                  {slideIndex === 0 && (
+                    <div style={{ marginBottom: 30, paddingBottom: 22, borderBottom: `1px solid ${C.sep}` }}>
+                      <div style={{ ...TS.micro, color: C.sub, marginBottom: 8 }}>Assignment module</div>
+                      <h1 style={{ ...TS.title, fontSize: 25, lineHeight: 1.25, margin: "0 0 8px" }}>
+                        {assignment.title || "Untitled module"}
+                      </h1>
+                      {assignment.description && (
+                        <div style={{ ...TS.body, color: C.sub, lineHeight: 1.6 }}>{assignment.description}</div>
+                      )}
+                      {assignment.passmark > 0 && totalQuestions > 0 && (
+                        <div style={{ ...TS.caption, color: C.sub, marginTop: 10 }}>Pass mark: {assignment.passmark}%</div>
+                      )}
+                    </div>
+                  )}
 
-              <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-                {slides[current].blocks.map((block) => {
-                  if (block.type === "text") {
-                    return (
-                      <div
-                        key={block.id}
-                        style={{
-                          ...TS.body,
-                          fontSize: 15.5,
-                          lineHeight: 1.55,
-                          margin: 0,
-                          whiteSpace: "pre-wrap",
-                          textAlign: block.align,
-                        }}
-                      >
-                        {renderFormatted(block.text)}
-                      </div>
-                    );
-                  }
-                  if (block.type === "media") {
-                    return <MediaView key={block.id} block={block} />;
-                  }
+                  <div style={{ ...TS.micro, color: C.sub, marginBottom: 14, letterSpacing: 1 }}>Slide {slideIndex + 1} of {slides.length}</div>
+                  {slide.title && <h2 style={{ ...TS.title, fontSize: 22, lineHeight: 1.3, margin: "0 0 22px", color: "#172033" }}>{slide.title}</h2>}
 
-                  // question
-                  const value = answers[block.id];
-                  const answered = isAnswered(value);
-                  const flagged = showMissing && block.required && !answered;
-                  return (
-                    <div
-                      key={block.id}
-                      id={`q-${block.id}`}
-                      style={{
-                        background: flagged ? "rgba(255,59,48,0.045)" : C.bg,
-                        border: flagged ? "1.5px solid rgba(255,59,48,0.5)" : `1px solid ${C.sep}`,
-                        borderRadius: 14,
-                        padding: 16,
-                        scrollMarginTop: 84,
-                        transition: "border-color .2s, background .2s",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                        <span
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    {slide.blocks.map((block) => {
+                      if (block.type === "text") {
+                        return (
+                          <div
+                            key={block.id}
+                            className="assignment-text-block"
+                            style={{ textAlign: block.align }}
+                          >
+                            {renderFormatted(block.text)}
+                          </div>
+                        );
+                      }
+                      if (block.type === "media") return <MediaView key={block.id} block={block} />;
+
+                      const value = answers[block.id];
+                      const answered = isAnswered(value);
+                      const flagged = showMissing && block.required && !answered;
+                      return (
+                        <div
+                          key={block.id}
+                          id={`q-${block.id}`}
                           style={{
-                            width: 26,
-                            height: 26,
-                            borderRadius: 999,
-                            background: answered ? "rgba(52,199,89,0.16)" : "rgba(0,122,255,0.12)",
-                            color: answered ? "#1E8E4A" : C.blue,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            fontSize: 13,
-                            fontWeight: 800,
-                            flexShrink: 0,
-                            marginTop: 1,
+                            background: flagged ? "rgba(255,59,48,0.045)" : C.bg,
+                            border: flagged ? "1.5px solid rgba(255,59,48,0.5)" : `1px solid ${C.sep}`,
+                            borderRadius: 14,
+                            padding: 16,
+                            scrollMarginTop: 84,
+                            transition: "border-color .2s, background .2s",
                           }}
                         >
-                          {answered ? <IconCheck /> : questionNumber[block.id] ?? "?"}
-                        </span>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div
-                            style={{
-                              ...TS.body,
-                              fontSize: 15.5,
-                              fontWeight: 600,
-                              lineHeight: 1.45,
-                              whiteSpace: "pre-wrap",
-                            }}
-                          >
-                            {renderFormatted(block.prompt)}
-                          </div>
-                          {flagged && (
-                            <div style={{ ...TS.caption, color: C.red, marginTop: 4 }}>
-                              This question needs an answer before submitting.
+                          <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+                            <span style={{ width: 26, height: 26, borderRadius: 999, background: answered ? "rgba(52,199,89,0.16)" : "rgba(0,122,255,0.12)", color: answered ? "#1E8E4A" : C.blue, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 800, flexShrink: 0, marginTop: 1 }}>
+                              {answered ? <IconCheck /> : questionNumber[block.id] ?? "?"}
+                            </span>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <div style={{ ...TS.body, fontSize: 15.5, fontWeight: 600, lineHeight: 1.45, whiteSpace: "pre-wrap" }}>
+                                {renderFormatted(block.prompt)}
+                              </div>
+                              {flagged && <div style={{ ...TS.caption, color: C.red, marginTop: 4 }}>This question needs an answer before submitting.</div>}
                             </div>
-                          )}
-                        </div>
-                      </div>
+                          </div>
 
-                      <div style={{ marginTop: 12 }}>
-                        {block.kind === "short" && (
-                          <input
-                            value={typeof value === "string" ? value : ""}
-                            onChange={(e) => setAnswer(block.id, e.target.value)}
-                            placeholder="Type your answer…"
-                            style={inputStyle}
-                            onFocus={(e) => focusBorder(true, e)}
-                            onBlur={(e) => focusBorder(false, e)}
-                          />
-                        )}
-
-                        {block.kind === "long" && (
-                          <>
-                            <textarea
-                              value={typeof value === "string" ? value : ""}
-                              onChange={(e) => setAnswer(block.id, e.target.value)}
-                              rows={5}
-                              placeholder="Type your answer…"
-                              style={{ ...inputStyle, minHeight: 150, resize: "vertical", display: "block" }}
-                              onFocus={(e) => focusBorder(true, e)}
-                              onBlur={(e) => focusBorder(false, e)}
-                            />
-                            {typeof value === "string" && value.length > 0 && (
-                              <div style={{ ...TS.caption, color: C.sub, textAlign: "right", marginTop: 6 }}>
-                                {value.length} character{value.length === 1 ? "" : "s"}
+                          <div style={{ marginTop: 12 }}>
+                            {block.kind === "short" && (
+                              <input value={typeof value === "string" ? value : ""} onChange={(e) => setAnswer(block.id, e.target.value)} placeholder="Type your answer…" style={inputStyle} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
+                            )}
+                            {block.kind === "long" && (
+                              <>
+                                <textarea value={typeof value === "string" ? value : ""} onChange={(e) => setAnswer(block.id, e.target.value)} rows={5} placeholder="Type your answer…" style={{ ...inputStyle, minHeight: 150, resize: "vertical", display: "block" }} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
+                                {typeof value === "string" && value.length > 0 && (
+                                  <div style={{ ...TS.caption, color: C.sub, textAlign: "right", marginTop: 6 }}>{value.length} character{value.length === 1 ? "" : "s"}</div>
+                                )}
+                              </>
+                            )}
+                            {(block.kind === "single" || block.kind === "multi") && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                                {block.options.map((opt) => {
+                                  const selected = block.kind === "single" ? value === opt : Array.isArray(value) && value.includes(opt);
+                                  return <OptionRow key={opt} kind={block.kind as "single" | "multi"} selected={Boolean(selected)} label={opt} onToggle={() => block.kind === "single" ? setAnswer(block.id, opt) : toggleMulti(block.id, opt)} />;
+                                })}
                               </div>
                             )}
-                          </>
-                        )}
-
-                        {(block.kind === "single" || block.kind === "multi") && (
-                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                            {block.options.map((opt) => {
-                              const selected =
-                                block.kind === "single" ? value === opt : Array.isArray(value) && value.includes(opt);
-                              return (
-                                <OptionRow
-                                  key={opt}
-                                  kind={block.kind as "single" | "multi"}
-                                  selected={Boolean(selected)}
-                                  label={opt}
-                                  onToggle={() =>
-                                    block.kind === "single" ? setAnswer(block.id, opt) : toggleMulti(block.id, opt)
-                                  }
-                                />
-                              );
-                            })}
                           </div>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
             </div>
 
             {notice && (
@@ -1412,77 +1510,31 @@ export default function AssignmentTaker() {
               </div>
             )}
 
-            {/* ------------------------------ Nav bar ------------------------------ */}
-            <div style={{ display: "flex", gap: 10, marginTop: 18, alignItems: "center" }}>
-              {current > 0 ? (
-                <button
-                  onClick={() => setCurrent(current - 1)}
-                  style={{
-                    background: C.card,
-                    color: C.text,
-                    border: `1px solid ${C.sep}`,
-                    borderRadius: 12,
-                    padding: "12px 20px",
-                    fontSize: 14,
-                    fontWeight: 600,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                  }}
-                >
-                  Previous
-                </button>
-              ) : (
-                <div style={{ flex: 0 }} />
-              )}
-              <div style={{ flex: 1 }} />
-              {current < slides.length - 1 ? (
-                <button
-                  onClick={() => setCurrent(current + 1)}
-                  style={{
-                    background: C.blue,
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 12,
-                    padding: "12px 24px",
-                    fontSize: 14,
-                    fontWeight: 700,
-                    fontFamily: FONT,
-                    cursor: "pointer",
-                    boxShadow: "0 4px 14px rgba(0,122,255,0.28)",
-                  }}
-                >
-                  Next slide
-                </button>
-              ) : (
-                <button
-                  onClick={handleSubmit}
-                  disabled={submitting}
-                  style={{
-                    background: C.green,
-                    color: "#fff",
-                    border: "none",
-                    borderRadius: 12,
-                    padding: "12px 24px",
-                    fontSize: 14,
-                    fontWeight: 700,
-                    fontFamily: FONT,
-                    cursor: submitting ? "default" : "pointer",
-                    opacity: submitting ? 0.65 : 1,
-                    boxShadow: "0 4px 14px rgba(52,199,89,0.30)",
-                  }}
-                >
-                  {submitting
-                    ? "Submitting…"
-                    : totalQuestions === 0
-                    ? "Finish module"
-                    : "Submit assignment"}
-                </button>
-              )}
+            <div style={{ maxWidth: 816, margin: "22px auto 0", display: "flex", justifyContent: "flex-end" }}>
+              <button
+                onClick={handleSubmit}
+                disabled={submitting}
+                style={{
+                  background: C.green,
+                  color: "#fff",
+                  border: "none",
+                  borderRadius: 12,
+                  padding: "13px 26px",
+                  fontSize: 14,
+                  fontWeight: 700,
+                  fontFamily: FONT,
+                  cursor: submitting ? "default" : "pointer",
+                  opacity: submitting ? 0.65 : 1,
+                  boxShadow: "0 4px 14px rgba(52,199,89,0.30)",
+                }}
+              >
+                {submitting ? "Submitting…" : totalQuestions === 0 ? "Finish module" : "Submit assignment"}
+              </button>
             </div>
 
             {totalQuestions > 0 && (
               <div style={{ ...TS.caption, color: C.sub, textAlign: "center", marginTop: 14 }}>
-                You can move between slides with the numbered buttons — answers are kept until you submit.
+                All slides are shown above. Your answers are kept until you submit.
               </div>
             )}
             {totalQuestions === 0 && (
