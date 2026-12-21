@@ -1551,15 +1551,24 @@ const IconChevronLeft = () => (
   </svg>
 );
 
-const IconCheck = () => (
-  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+/* size is the drawn width in px; the defaults are the ones the option rows
+   and the mark pills use, the completed view asks for a larger one. */
+const IconCheck = ({ size = 18 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
     <path d="M20 6L9 17l-5-5" />
   </svg>
 );
 
-const IconCross = () => (
-  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
+const IconCross = ({ size = 12 }: { size?: number }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round" strokeLinejoin="round">
     <path d="M18 6L6 18M6 6l12 12" />
+  </svg>
+);
+
+const IconClock = () => (
+  <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="12" cy="12" r="9" />
+    <path d="M12 7v5l3 2" />
   </svg>
 );
 
@@ -1762,23 +1771,89 @@ function OptionRow({
   );
 }
 
-/* Small pill telling the trainee whether a question can be skipped. */
-function ScopeTag({ module }: { module: boolean }) {
+/* ------------------------------ completed view ------------------------------ */
+
+/* Every block on this page sits in a column of this width, centred: the
+   module heading, the progress bar and the submit button before completion,
+   and the three cards after it. */
+const CONTENT_MAX = 816;
+
+/* One recipe for the cards of the completed view, so the module card, the
+   result card and the answers card share their corners, shadow and inner
+   padding instead of each going its own way. The side padding shrinks on a
+   phone so the text keeps most of the width. */
+const RESULT_CARD: React.CSSProperties = {
+  ...CARD,
+  padding: "22px clamp(18px, 3.2vw, 26px)",
+};
+
+/* One tint per outcome, used for the icon disc, the score badge and the mark
+   pill. The text colours are darker than the hue of the tint so the small
+   labels stay readable on it. */
+const TONE = {
+  green: { soft: "rgba(52,199,89,0.14)", line: "rgba(52,199,89,0.55)", text: "#1B7A40" },
+  red: { soft: "rgba(255,59,48,0.10)", line: "rgba(255,59,48,0.50)", text: "#D70015" },
+  orange: { soft: "rgba(255,159,10,0.16)", line: "rgba(255,159,10,0.45)", text: "#8a5300" },
+};
+type Tone = keyof typeof TONE;
+
+/* The outcome, at the end of the result card's title row: the score in large
+   type with the result in words under it, or just the words when there is no
+   score. It stays on the title row where there is room and drops to its own
+   line, still at the right edge, once the row wraps on a phone. */
+function ResultBadge({ tone, label, score }: { tone: Tone; label: string; score: number | null }) {
+  const t = TONE[tone];
+  return (
+    <div
+      style={{
+        flex: "0 0 auto",
+        marginLeft: "auto",
+        minWidth: 132,
+        boxSizing: "border-box",
+        padding: score != null ? "12px 22px 13px" : "10px 20px",
+        borderRadius: 14,
+        background: t.soft,
+        border: `1px solid ${t.line}`,
+        color: t.text,
+        textAlign: "center",
+        fontFamily: FONT,
+        whiteSpace: "nowrap",
+      }}
+    >
+      {score != null && (
+        <div style={{ fontSize: 30, fontWeight: 800, lineHeight: 1.1, letterSpacing: -0.6 }}>{score}%</div>
+      )}
+      <div style={{ fontSize: score != null ? 13 : 15, fontWeight: 700, lineHeight: 1.3, marginTop: score != null ? 3 : 0 }}>
+        {label}
+      </div>
+    </div>
+  );
+}
+
+/* Correct / incorrect pill at the end of a reviewed answer's "Question n" line. */
+function MarkPill({ mark, auto, reason }: EffectiveMark) {
+  const t = TONE[mark === "tick" ? "green" : "red"];
   return (
     <span
+      title={auto ? reason || "Marked automatically from the answer key" : undefined}
       style={{
         display: "inline-flex",
         alignItems: "center",
+        gap: 5,
+        marginLeft: "auto",
+        flexShrink: 0,
+        padding: "5px 11px",
         borderRadius: 999,
-        padding: "3px 9px",
-        fontSize: 11.5,
+        fontSize: 12,
         fontWeight: 700,
         whiteSpace: "nowrap",
-        background: module ? "rgba(255,159,10,0.16)" : "rgba(142,142,147,0.12)",
-        color: module ? "#8a5300" : C.sub,
+        background: t.soft,
+        color: t.text,
       }}
     >
-      {module ? "Module question · required" : "Slide question · optional"}
+      {mark === "tick" ? <IconCheck /> : <IconCross />}
+      {mark === "tick" ? "Correct" : "Incorrect"}
+      {auto ? " · auto" : ""}
     </span>
   );
 }
@@ -2158,7 +2233,7 @@ export default function AssignmentTaker() {
   /* Module heading: shown once above the sheets, so a sheet holds only what
      the trainer put on that page. */
   const moduleHeading = (
-    <div style={{ maxWidth: 816, margin: "0 auto 18px" }}>
+    <div style={{ maxWidth: CONTENT_MAX, margin: "0 auto 18px" }}>
       <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignment module</div>
       <h1 style={{ ...TS.title, fontFamily: FONT, fontSize: 25, lineHeight: 1.25, margin: "0 0 8px" }}>
         {assignment.title || "Untitled module"}
@@ -2173,7 +2248,7 @@ export default function AssignmentTaker() {
   );
 
   const progress = totalQuestions > 0 && (
-    <div style={{ maxWidth: 816, margin: moduleHeading ? "0 auto 22px" : undefined }}>
+    <div style={{ maxWidth: CONTENT_MAX, margin: moduleHeading ? "0 auto 22px" : undefined }}>
       <div style={{ marginBottom: 6, display: "flex", flexDirection: "column", gap: 3 }}>
         <span style={{ ...TS.caption, color: C.sub }}>
           {answeredCount} of {totalQuestions} question{totalQuestions === 1 ? "" : "s"} answered
@@ -2194,6 +2269,149 @@ export default function AssignmentTaker() {
       </div>
     </div>
   );
+
+  /* -------------------------------- completed ------------------------------- */
+
+  const submittedAt = formatDateTime(submission?.submitted_at ?? null);
+  const markedAt = formatDateTime(submission?.graded_at ?? null);
+  /* Of the answers that carry a mark, how many there are and how many are right. */
+  const markedCount = questions.filter(({ q }) => marks[q.id]).length;
+  const correctCount = questions.filter(({ q }) => marks[q.id]?.mark === "tick").length;
+
+  const statusTitle = readingModule && graded ? "Completed" : graded ? "Reviewed" : "Submitted";
+  const statusTone: Tone = !graded ? "orange" : failed ? "red" : "green";
+
+  /* One line of facts under the title of the module card and of the result card. */
+  const moduleMeta = [
+    totalQuestions > 0 ? `${totalQuestions} question${totalQuestions === 1 ? "" : "s"}` : "Reading material",
+    assignment.passmark > 0 && totalQuestions > 0 ? `Pass mark ${assignment.passmark}%` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const resultMeta = !graded
+    ? "Your trainer marks your answers next — your marks will appear here automatically."
+    : readingModule
+    ? "Reading module — it counts as completed automatically, nothing to mark."
+    : [
+        markedCount > 0 ? `${correctCount} of ${markedCount} question${markedCount === 1 ? "" : "s"} correct` : null,
+        passmark > 0 ? `Pass mark ${passmark}%` : null,
+        markedAt ? `Marked ${markedAt}` : null,
+      ]
+      .filter(Boolean)
+      .join(" · ");
+
+  const moduleCard = (
+    <div style={RESULT_CARD}>
+      <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignment module</div>
+      <h1 style={{ ...TS.title, fontFamily: FONT, fontSize: 24, lineHeight: 1.25, margin: "0 0 6px" }}>
+        {assignment.title || "Untitled module"}
+      </h1>
+      {assignment.description && (
+        <div style={{ ...TS.body, color: C.sub, lineHeight: 1.6 }}>{assignment.description}</div>
+      )}
+      {moduleMeta && <div style={{ ...TS.caption, color: C.sub, marginTop: 8 }}>{moduleMeta}</div>}
+    </div>
+  );
+
+  /* Icon, title and date at the start of the row, the outcome at the end of
+     it. On a phone the outcome drops to its own line instead of squeezing
+     the date. */
+  const resultCard = (
+    <div style={RESULT_CARD}>
+      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: "16px 18px" }}>
+        <div style={{ flex: "1 1 300px", minWidth: 0, display: "flex", alignItems: "center", gap: 16 }}>
+          <div
+            style={{
+              width: 56,
+              height: 56,
+              borderRadius: 999,
+              background: TONE[statusTone].soft,
+              color: TONE[statusTone].text,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              flexShrink: 0,
+            }}
+          >
+            {!graded ? <IconClock /> : failed ? <IconCross size={26} /> : <IconCheck size={26} />}
+          </div>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ ...TS.title, lineHeight: 1.2, marginBottom: 3 }}>{statusTitle}</div>
+            {submittedAt && <div style={{ ...TS.caption, color: C.sub }}>Submitted {submittedAt}</div>}
+          </div>
+        </div>
+        {!graded && <ResultBadge tone="orange" label="Waiting for marking" score={null} />}
+        {graded && !readingModule && (
+          <ResultBadge
+            tone={statusTone}
+            score={gradeVal}
+            label={passmark > 0 ? (passed ? "Passed" : "Below pass mark") : "Marked"}
+          />
+        )}
+      </div>
+      <div style={{ borderTop: `1px solid ${C.sep}`, margin: "16px 0 14px" }} />
+      <div style={{ ...TS.caption, color: C.sub, lineHeight: 1.6 }}>{resultMeta}</div>
+    </div>
+  );
+
+  const answersCard =
+    questions.length > 0 ? (
+      <div style={RESULT_CARD}>
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "4px 12px", marginBottom: 14 }}>
+          <div style={TS.headline}>{graded ? "Your answers and marks" : "Your answers"}</div>
+          {graded && markedCount > 0 && (
+            <div style={{ ...TS.caption, color: C.sub, marginLeft: "auto" }}>
+              {correctCount} of {markedCount} correct
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {questions.map(({ q }, i) => {
+            const eff = graded ? marks[q.id] ?? null : null;
+            const dodged = !isAnswered(answers[q.id]);
+            /* The stripe down the left edge carries the verdict at a glance. */
+            const stripe = eff?.mark === "tick" ? C.green : eff?.mark === "cross" ? C.red : null;
+            return (
+              <div
+                key={q.id}
+                style={{
+                  position: "relative",
+                  overflow: "hidden",
+                  background: C.bg,
+                  border: `1px solid ${C.sep}`,
+                  borderRadius: 12,
+                  padding: "13px 17px 14px 14px",
+                  fontFamily: FONT,
+                }}
+              >
+                {/* A layer of its own inside the border, so the corners stay
+                    round; a thick left border would notch into the thin top
+                    and bottom borders at the corners. */}
+                {stripe && <div style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 4, background: stripe }} />}
+                <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 6 }}>
+                  <div style={{ ...TS.caption, color: C.sub }}>Question {i + 1}</div>
+                  {eff && <MarkPill {...eff} />}
+                </div>
+                {/* overflowWrap lets an unbroken string (a reference code, a URL)
+                    wrap instead of being cut off: the row clips its content. */}
+                <div style={{ ...TS.body, fontSize: 15.5, fontWeight: 600, lineHeight: 1.45, whiteSpace: "pre-wrap", overflowWrap: "break-word" }}>
+                  {renderFormatted(q.prompt)}
+                </div>
+                <div style={{ ...TS.micro, color: C.sub, marginTop: 10 }}>Your answer</div>
+                <div style={{ ...TS.body, color: dodged ? C.sub : C.text, whiteSpace: "pre-wrap", overflowWrap: "break-word", marginTop: 3 }}>
+                  {dodged
+                    ? !isModuleQuestion(q)
+                      ? "Skipped — slide question, no answer given"
+                      : "No answer"
+                    : answerToText(answers[q.id])}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
 
   return (
     <div style={{ width: "100%", minHeight: "100vh", background: C.bg, fontFamily: FONT, color: C.text }}>
@@ -2223,154 +2441,20 @@ export default function AssignmentTaker() {
           }
         `}</style>
 
-        {alreadySubmitted && (
-          <div style={{ ...CARD, padding: "22px 28px", margin: "0 auto 22px", maxWidth: 816, borderRadius: 6, boxShadow: "0 2px 10px rgba(20,35,60,.06)", fontFamily: FONT }}>
-            <div style={{ ...TS.micro, color: C.sub, marginBottom: 6 }}>Assignment module</div>
-            <h1 style={{ ...TS.title, fontSize: 24, margin: 0, marginBottom: 6 }}>{assignment.title || "Untitled module"}</h1>
-            {assignment.description && <div style={{ ...TS.body, color: C.sub }}>{assignment.description}</div>}
-            {assignment.passmark > 0 && totalQuestions > 0 && (
-              <div style={{ ...TS.caption, color: C.sub, marginTop: 8 }}>Pass mark: {assignment.passmark}%</div>
-            )}
-          </div>
-        )}
-
         {alreadySubmitted ? (
-          /* --------------------------- Completed view --------------------------- */
-          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div style={{ ...CARD, padding: "28px 24px", textAlign: "center" }}>
-              <div
-                style={{
-                  width: 64,
-                  height: 64,
-                  borderRadius: 999,
-                  background: failed
-                    ? "rgba(255,59,48,0.10)"
-                    : graded
-                    ? "rgba(52,199,89,0.14)"
-                    : "rgba(255,159,10,0.14)",
-                  color: failed ? C.red : graded ? C.green : C.orange,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  margin: "0 auto 14px",
-                }}
-              >
-                <IconCheck />
-              </div>
-              <div style={{ ...TS.headline, fontSize: 18, marginBottom: 4 }}>
-                {readingModule && graded ? "Completed" : graded ? "Reviewed" : "Submitted"}
-              </div>
-              <div style={{ ...TS.caption, color: C.sub }}>
-                {formatDateTime(submission?.submitted_at ?? null)}
-              </div>
-              {graded && readingModule ? (
-                <div style={{ ...TS.caption, color: C.sub, marginTop: 12 }}>
-                  Reading module — it counts as completed automatically, nothing to mark.
-                </div>
-              ) : graded ? (
-                <div
-                  style={{
-                    display: "inline-block",
-                    marginTop: 14,
-                    padding: "8px 18px",
-                    borderRadius: 999,
-                    fontWeight: 800,
-                    fontSize: 15,
-                    background: failed ? "rgba(255,59,48,0.10)" : "rgba(52,199,89,0.14)",
-                    color: failed ? C.red : "#1E8E4A",
-                  }}
-                >
-                  {passmark > 0 ? (passed ? "Passed" : "Below pass mark") : "Marked"}
-                  {gradeVal != null ? ` · ${gradeVal}%` : ""}
-                  {passmark > 0 ? ` · pass mark ${passmark}%` : ""}
-                </div>
-              ) : (
-                <div style={{ ...TS.caption, color: C.sub, marginTop: 12 }}>
-                  Waiting for your trainer to mark your answers — your marks will appear here
-                  automatically.
-                </div>
-              )}
-            </div>
+          /* --------------------------- Completed view ---------------------------
+             Three cards of one width, one corner style and one inner padding,
+             an equal distance apart. */
+          <div style={{ display: "flex", flexDirection: "column", gap: 16, width: "100%", maxWidth: CONTENT_MAX, margin: "0 auto" }}>
+            {moduleCard}
+            {resultCard}
 
             {/* Answer review with the trainer's tick/cross marks. Question
                 modules only — a reading module has nothing to review. */}
-            {questions.length > 0 && (
-            <div style={{ ...CARD, padding: "20px 22px" }}>
-              <div style={{ ...TS.headline, marginBottom: 14 }}>
-                {graded ? "Your answers and marks" : "Your answers"}
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {questions.map(({ q }, i) => {
-                  const eff = graded ? marks[q.id] ?? null : null;
-                  const dodged = !isAnswered(answers[q.id]);
-                  return (
-                    <div
-                      key={q.id}
-                      style={{
-                        background: C.bg,
-                        border:
-                          eff?.mark === "tick"
-                            ? "1px solid rgba(52,199,89,0.45)"
-                            : eff?.mark === "cross"
-                            ? "1px solid rgba(255,59,48,0.45)"
-                            : `1px solid ${C.sep}`,
-                        borderRadius: 12,
-                        padding: "13px 15px",
-                        fontFamily: FONT,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ ...TS.caption, color: C.sub, marginBottom: 4 }}>
-                            Question {i + 1}
-                          </div>
-                          <div style={{ ...TS.body, fontWeight: 600, marginBottom: 6 }}>
-                            {renderFormatted(q.prompt)}
-                          </div>
-                        </div>
-                        {eff && (
-                          <span
-                            title={
-                              eff.auto
-                                ? eff.reason || "Marked automatically from the answer key"
-                                : undefined
-                            }
-                            style={{
-                              display: "inline-flex",
-                              alignItems: "center",
-                              gap: 5,
-                              flexShrink: 0,
-                              borderRadius: 999,
-                              padding: "5px 11px",
-                              fontSize: 12,
-                              fontWeight: 700,
-                              whiteSpace: "nowrap",
-                              background: eff.mark === "tick" ? "rgba(52,199,89,0.16)" : "rgba(255,59,48,0.10)",
-                              color: eff.mark === "tick" ? "#1E8E4A" : C.red,
-                            }}
-                          >
-                            {eff.mark === "tick" ? <IconCheck /> : <IconCross />}
-                            {eff.mark === "tick" ? "Correct" : "Incorrect"}
-                            {eff.auto ? " · auto" : ""}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ ...TS.body, color: dodged ? C.sub : C.blue, whiteSpace: "pre-wrap" }}>
-                        {dodged
-                          ? !isModuleQuestion(q)
-                            ? "Skipped — slide question, no answer given"
-                            : "No answer"
-                          : answerToText(answers[q.id])}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-            )}
+            {answersCard}
           </div>
         ) : slides.length === 0 ? (
-          <div style={{ ...CARD, padding: "48px 24px", textAlign: "center" }}>
+          <div style={{ ...CARD, maxWidth: CONTENT_MAX, margin: "0 auto", padding: "48px 24px", textAlign: "center" }}>
             <div style={{ ...TS.headline, marginBottom: 6 }}>Nothing to do here yet</div>
             <div style={{ ...TS.body, color: C.sub }}>This module has no slides published.</div>
           </div>
@@ -2438,25 +2522,26 @@ export default function AssignmentTaker() {
                               id={`q-${block.id}`}
                               style={{
                                 fontFamily: FONT,
-                                background: flagged ? "rgba(255,59,48,0.045)" : C.bg,
-                                border: flagged ? "1.5px solid rgba(255,59,48,0.5)" : `1px solid ${C.sep}`,
-                                borderRadius: 14,
-                                padding: 16,
-                                transition: "border-color .2s, background .2s, opacity .2s",
-                                opacity: isSkipped ? 0.72 : 1,
+                                background: "#FFFFFF",
+                                border: flagged ? "1.5px solid rgba(255,59,48,0.55)" : "1px solid #D9E1EC",
+                                borderLeft: flagged ? "4px solid #FF3B30" : "4px solid #007AFF",
+                                borderRadius: 12,
+                                padding: "20px clamp(16px, 2.8vw, 26px)",
+                                boxShadow: "0 2px 10px rgba(25,45,75,0.045)",
+                                transition: "border-color .2s, box-shadow .2s, opacity .2s",
+                                opacity: isSkipped ? 0.68 : 1,
                               }}
                             >
-                              <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
-                                <span style={{ width: 26, height: 26, borderRadius: 999, background: answered ? "rgba(52,199,89,0.16)" : "rgba(0,122,255,0.12)", color: answered ? "#1E8E4A" : C.blue, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 13, fontWeight: 800, flexShrink: 0, marginTop: 1 }}>
+                              <div style={{ display: "flex", alignItems: "flex-start", gap: 14 }}>
+                                <div style={{ width: 34, height: 34, borderRadius: 9, background: answered ? "#E8F5EC" : "#EAF2FF", color: answered ? "#18864B" : "#075CC7", display: "flex", alignItems: "center", justifyContent: "center", fontSize: 14, fontWeight: 800, flexShrink: 0 }}>
                                   {answered ? <IconCheck /> : questionNumber[block.id] ?? "?"}
-                                </span>
+                                </div>
                                 <div style={{ flex: 1, minWidth: 0 }}>
-                                  <div style={{ ...TS.body, fontSize: 15.5, fontWeight: 600, lineHeight: 1.45, whiteSpace: "pre-wrap" }}>
+                                  <div style={{ ...TS.body, fontSize: 16, fontWeight: 650, lineHeight: 1.55, whiteSpace: "pre-wrap", color: "#202938" }}>
                                     {renderFormatted(block.prompt)}
                                   </div>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 7 }}>
-                                    <ScopeTag module={moduleQuestion} />
-                                    {flagged && <span style={{ ...TS.caption, fontSize: 12, color: C.red, fontWeight: 600 }}>Needs an answer before you can submit.</span>}
+                                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginTop: 9 }}>
+                                    {flagged && <span style={{ ...TS.caption, fontSize: 12, color: C.red, fontWeight: 600 }}>Please answer this question before submitting.</span>}
                                     {!moduleQuestion && !answered && (
                                       <button
                                         type="button"
@@ -2488,7 +2573,7 @@ export default function AssignmentTaker() {
                                   Skipped — it's a slide question, so you can submit without it. You can still answer it before submitting.
                                 </div>
                               ) : (
-                                <div style={{ marginTop: 12 }}>
+                                <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid #EDF0F5" }}>
                                   {block.kind === "short" && (
                                     <input value={typeof value === "string" ? value : ""} onChange={(e) => setAnswer(block.id, e.target.value)} placeholder="Type your answer…" style={inputStyle} onFocus={(e) => focusBorder(true, e)} onBlur={(e) => focusBorder(false, e)} />
                                   )}
@@ -2520,7 +2605,7 @@ export default function AssignmentTaker() {
               })}
             </div>
 
-            <div className="assignment-no-print" style={{ maxWidth: 816, margin: "22px auto 0", display: "flex", justifyContent: "flex-end" }}>
+            <div className="assignment-no-print" style={{ maxWidth: CONTENT_MAX, margin: "22px auto 0", display: "flex", justifyContent: "flex-end" }}>
               <button
                 onClick={handleSubmit}
                 disabled={submitting}
@@ -2547,7 +2632,7 @@ export default function AssignmentTaker() {
                 className="assignment-no-print"
                 role="alert"
                 style={{
-                  maxWidth: 816,
+                  maxWidth: CONTENT_MAX,
                   margin: "16px auto 0",
                   background: "rgba(255,159,10,0.12)",
                   border: "1px solid rgba(255,159,10,0.35)",
@@ -2562,7 +2647,7 @@ export default function AssignmentTaker() {
               </div>
             )}
 
-            <div className="assignment-no-print" style={{ maxWidth: 816, ...TS.caption, color: C.sub, textAlign: "center", margin: "14px auto 0", fontFamily: FONT }}>
+            <div className="assignment-no-print" style={{ maxWidth: CONTENT_MAX, ...TS.caption, color: C.sub, textAlign: "center", margin: "14px auto 0", fontFamily: FONT }}>
               {missingModule.length > 0
                 ? `${missingModule.length} module question${missingModule.length === 1 ? "" : "s"} still to answer before you can submit.`
                 : totalQuestions === 0
@@ -2577,3 +2662,5 @@ export default function AssignmentTaker() {
     </div>
   );
 }
+
+
