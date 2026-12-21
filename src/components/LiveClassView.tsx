@@ -3,30 +3,30 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // LIVE CLASS CONTENT VIEW
 //
-// Renders only the presented material. No document title bars, file-name
-// headers, download links, or unnecessary navigation controls.
+// Renders only the presented material.
 //
 // Supported:
-//   PDF                    → Inline PDF viewer with synchronized page
-//   Images                 → Responsive contained image
-//   Video                  → Native video player
-//   Audio                  → Native audio player
+//   PDF                       → Inline PDF viewer with synchronized page
+//   Images                    → Responsive contained image
+//   Video                     → Native video player
+//   Audio                     → Native audio player
 //   Word / PowerPoint / Excel → Microsoft Office web viewer
-//   Unsupported files      → Teams-style screen-share fallback
+//   Unsupported files         → Screen-share fallback
 //
-// SCREEN-SHARE CONTAINMENT:
-//   - The root is position:relative and overflow:hidden.
-//   - The screen-share pane is position:absolute with inset:0.
-//   - The video is independently contained within the pane.
+// STABILITY IMPROVEMENTS:
+//   - No moving loading bar.
+//   - No pulsing screen-share indicator.
+//   - No unnecessary component rerenders when material is unchanged.
+//   - PDF viewer updates only when its material or page changes.
+//   - Screen-share video remains contained within its pane.
 //   - Video tracks are cloned for local display and cleaned up.
-//   - The shared screen cannot expand the classroom flex layout.
 //
 // BACKWARD COMPATIBILITY:
-//   Existing props material and page are unchanged.
+//   Existing material and page props remain unchanged.
 //   Screen-share props remain optional.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
 import type { CourseMaterial } from "../types";
 
@@ -190,9 +190,7 @@ function Placeholder({
               : "#FFFFFF",
             fontSize: 13.5,
             fontWeight: 600,
-            cursor: shareAction.busy
-              ? "default"
-              : "pointer",
+            cursor: shareAction.busy ? "default" : "pointer",
             boxShadow: shareAction.busy
               ? "none"
               : "0 1px 2px rgba(11,87,208,0.25), 0 2px 6px rgba(11,87,208,0.18)",
@@ -208,7 +206,7 @@ function Placeholder({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// LINEAR PROGRESS
+// STATIC LOADING INDICATOR
 // ─────────────────────────────────────────────────────────────────────────────
 
 function LinearProgress() {
@@ -217,7 +215,7 @@ function LinearProgress() {
       role="progressbar"
       aria-label="Loading material"
       style={{
-        height: 4,
+        height: 3,
         background: C.surfaceVariant,
         borderRadius: 2,
         overflow: "hidden",
@@ -230,8 +228,6 @@ function LinearProgress() {
           height: "100%",
           borderRadius: 2,
           background: C.primary,
-          animation:
-            "lcvSlide 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite",
         }}
       />
     </div>
@@ -275,8 +271,6 @@ function PdfPane({
       try {
         let base = url;
 
-        // Convert offline data URLs to Blob URLs so the PDF page
-        // fragment and toolbar settings can be applied.
         if (url.startsWith("data:")) {
           const response = await fetch(url);
 
@@ -303,7 +297,10 @@ function PdfPane({
           `${base}#page=${safePage}&toolbar=0&navpanes=0`
         );
       } catch (error) {
-        console.error("[LiveClassView] PDF preparation failed:", error);
+        console.error(
+          "[LiveClassView] PDF preparation failed:",
+          error
+        );
 
         if (alive) {
           setLoading(false);
@@ -429,14 +426,11 @@ function ScreenSharePane({
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Bind only cloned video tracks.
-  // Audio remains managed by Daily in the parent classroom.
   useEffect(() => {
     const el = videoRef.current;
 
     if (!el) return;
 
-    let videoOnlyStream: MediaStream | null = null;
     let clonedTracks: MediaStreamTrack[] = [];
 
     if (stream) {
@@ -445,13 +439,11 @@ function ScreenSharePane({
           .getVideoTracks()
           .map((track) => track.clone());
 
-        videoOnlyStream = new MediaStream(clonedTracks);
+        const videoOnlyStream = new MediaStream(clonedTracks);
 
         el.srcObject = videoOnlyStream;
 
         el.play().catch((error) => {
-          // Autoplay can be blocked by browser policy.
-          // The browser may retry after user interaction.
           console.warn(
             "[LiveClassView] Screen-share autoplay:",
             error
@@ -471,11 +463,7 @@ function ScreenSharePane({
         el.srcObject = null;
       }
 
-      clonedTracks.forEach((track) => {
-        track.stop();
-      });
-
-      videoOnlyStream = null;
+      clonedTracks.forEach((track) => track.stop());
     };
   }, [stream]);
 
@@ -537,7 +525,8 @@ function ScreenSharePane({
         }}
       />
 
-      {/* LIVE INDICATOR */}
+      {/* STATIC LIVE INDICATOR */}
+
       <div
         style={{
           position: "absolute",
@@ -564,7 +553,6 @@ function ScreenSharePane({
             height: 7,
             borderRadius: "50%",
             background: "#34C759",
-            animation: "lcvPulse 1.6s ease infinite",
           }}
         />
         Screen share
@@ -681,7 +669,7 @@ const stopPillStyle: CSSProperties = {
 // MAIN COMPONENT
 // ─────────────────────────────────────────────────────────────────────────────
 
-export default function LiveClassView({
+function LiveClassView({
   material,
   page = 1,
   screenShareStream = null,
@@ -733,19 +721,10 @@ export default function LiveClassView({
         boxSizing: "border-box",
       }}
     >
-      {/* Scoped animation and screen-share containment safeguards */}
+      {/* CONTAINMENT SAFEGUARDS */}
+
       <style>
         {`
-          @keyframes lcvSlide {
-            0% { margin-left: -40%; }
-            100% { margin-left: 100%; }
-          }
-
-          @keyframes lcvPulse {
-            0%, 100% { opacity: 1; }
-            50% { opacity: 0.35; }
-          }
-
           .live-class-content {
             contain: layout paint;
           }
@@ -787,9 +766,7 @@ export default function LiveClassView({
         `}
       </style>
 
-      {/* ──────────────────────────────────────────────────────────────────
-          SCREEN SHARE FALLBACK
-         ────────────────────────────────────────────────────────────────── */}
+      {/* SCREEN SHARE FALLBACK */}
 
       {showScreenShare ? (
         <ScreenSharePane
@@ -799,19 +776,11 @@ export default function LiveClassView({
           shareBusy={shareBusy}
         />
       ) : kind === "pdf" && m ? (
-        /* ────────────────────────────────────────────────────────────────
-           PDF
-           ──────────────────────────────────────────────────────────────── */
-
         <PdfPane
           material={m}
           page={page}
         />
       ) : kind === "image" && m ? (
-        /* ────────────────────────────────────────────────────────────────
-           IMAGE
-           ──────────────────────────────────────────────────────────────── */
-
         mediaHasUrl ? (
           <div
             style={{
@@ -847,10 +816,6 @@ export default function LiveClassView({
           />
         )
       ) : kind === "video" && m ? (
-        /* ────────────────────────────────────────────────────────────────
-           VIDEO
-           ──────────────────────────────────────────────────────────────── */
-
         mediaHasUrl ? (
           <div
             style={{
@@ -886,10 +851,6 @@ export default function LiveClassView({
           />
         )
       ) : kind === "audio" && m ? (
-        /* ────────────────────────────────────────────────────────────────
-           AUDIO
-           ──────────────────────────────────────────────────────────────── */
-
         mediaHasUrl ? (
           <div
             style={{
@@ -938,16 +899,8 @@ export default function LiveClassView({
           />
         )
       ) : kind === "office" && m ? (
-        /* ────────────────────────────────────────────────────────────────
-           WORD / POWERPOINT / EXCEL
-           ──────────────────────────────────────────────────────────────── */
-
         <OfficePane material={m} />
       ) : (
-        /* ────────────────────────────────────────────────────────────────
-           EMPTY CLASSROOM
-           ──────────────────────────────────────────────────────────────── */
-
         <Placeholder
           icon={<PageIcon />}
           message={
@@ -958,15 +911,7 @@ export default function LiveClassView({
         />
       )}
 
-      {/* ──────────────────────────────────────────────────────────────────
-          HOST-ONLY STOP SHARING CONTROL
-
-          Displayed only when:
-          1. Current material uses screen-share fallback.
-          2. Current participant is the host.
-          3. A screen-share stream exists.
-          4. Parent provided onStopShare.
-         ────────────────────────────────────────────────────────────────── */}
+      {/* HOST-ONLY STOP SHARING CONTROL */}
 
       {isHost &&
         showScreenShare &&
@@ -1001,3 +946,29 @@ export default function LiveClassView({
     </div>
   );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// MEMOIZATION
+// Ignore parent polling rerenders when displayed content is unchanged.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export default memo(
+  LiveClassView,
+  (previous, next) => {
+    const previousMaterial = previous.material;
+    const nextMaterial = next.material;
+
+    return (
+      previous.page === next.page &&
+      previousMaterial?.id === nextMaterial?.id &&
+      previousMaterial?.fileUrl === nextMaterial?.fileUrl &&
+      previousMaterial?.fileType === nextMaterial?.fileType &&
+      previousMaterial?.fileName === nextMaterial?.fileName &&
+      previous.screenShareStream === next.screenShareStream &&
+      previous.isHost === next.isHost &&
+      previous.shareBusy === next.shareBusy &&
+      previous.onRequestShare === next.onRequestShare &&
+      previous.onStopShare === next.onStopShare
+    );
+  }
+);
