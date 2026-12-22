@@ -2768,61 +2768,111 @@ app.post(
     "/api/settings/upsert",
     requireAuth,
     async (req: Request, res: Response) => {
-        const { _auth } = req.body;
+        const auth = req.body._auth;
+        const tenantId = auth?.tenantId;
+
+        if (!tenantId) {
+            return res.status(403).json({
+                error: "Authenticated tenant not found",
+            });
+        }
 
         const {
-            id,
-            tenant_id,
             business_name,
             address,
             logo,
             login_background,
+            startup_image,
             phone,
             email,
             website,
         } = req.body;
 
+        const settingsValues = {
+            business_name,
+            address,
+            logo,
+            login_background,
+            startup_image,
+            phone,
+            email,
+            website,
+            updated_at: new Date().toISOString(),
+        };
+
         try {
-            const settingsId =
-                id || tenant_id || "main";
+            // Update existing settings for this authenticated tenant.
+            const { data: updated, error: updateError } =
+                await supabase
+                    .from("settings")
+                    .update(settingsValues)
+                    .eq("tenant_id", tenantId)
+                    .select()
+                    .maybeSingle();
 
-            const { data, error } = await supabase
-                .from("settings")
-                .upsert(
-                    {
-                        id: settingsId,
-                        tenant_id:
-                            tenant_id || _auth.tenantId,
-                        business_name,
-                        address,
-                        logo,
-                        login_background,
-                        phone,
-                        email,
-                        website,
-                    },
-                    {
-                        onConflict: "id",
-                    }
-                )
-                .select()
-                .single();
-
-            if (error) {
+            if (updateError) {
                 return res.status(400).json({
-                    error: error.message,
+                    error: updateError.message,
                 });
             }
 
-            res.json({ settings: data });
+            if (updated) {
+                return res.json({
+                    settings: updated,
+                });
+            }
+
+            // Insert only when this tenant has no settings row.
+            const { data: inserted, error: insertError } =
+                await supabase
+                    .from("settings")
+                    .insert({
+                        id: randomUUID(),
+                        tenant_id: tenantId,
+                        ...settingsValues,
+                    })
+                    .select()
+                    .single();
+
+            if (!insertError) {
+                return res.json({
+                    settings: inserted,
+                });
+            }
+
+            // Handle a simultaneous insert safely.
+            if (insertError.code === "23505") {
+                const { data: retried, error: retryError } =
+                    await supabase
+                        .from("settings")
+                        .update(settingsValues)
+                        .eq("tenant_id", tenantId)
+                        .select()
+                        .maybeSingle();
+
+                if (!retryError && retried) {
+                    return res.json({
+                        settings: retried,
+                    });
+                }
+
+                return res.status(400).json({
+                    error: retryError?.message || insertError.message,
+                });
+            }
+
+            return res.status(400).json({
+                error: insertError.message,
+            });
         } catch (error: any) {
-            res.status(500).json({
-                error: error.message,
+            console.error("Settings save failed:", error);
+
+            return res.status(500).json({
+                error: error.message || "Failed to save settings",
             });
         }
     }
 );
-
 app.get(
     "/api/settings/get",
     requireAuth,
