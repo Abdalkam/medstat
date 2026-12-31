@@ -470,6 +470,222 @@ app.get("/api/health", (req: Request, res: Response) => {
 // ==========================================
 
 app.post(
+    "/api/recover-daily-room",
+    requireAuth,
+    async (req: Request, res: Response) => {
+        const auth = req.body?._auth;
+        const courseId = String(req.body?.courseId || "").trim();
+        const failedRoomUrl = String(req.body?.failedRoomUrl || "").trim();
+
+        const uuidPattern =
+            /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+        if (!auth?.userId || !auth?.tenantId) {
+            return res.status(401).json({ error: "Invalid authentication context." });
+        }
+
+        if (!uuidPattern.test(courseId)) {
+            return res.status(400).json({ error: "A valid course ID is required." });
+        }
+
+        let failedUrl: URL;
+        try {
+            failedUrl = new URL(failedRoomUrl);
+        } catch {
+            return res.status(400).json({ error: "A valid failed room URL is required." });
+        }
+
+        if (
+            failedUrl.protocol !== "https:" ||
+            !failedUrl.hostname.endsWith(".daily.co") ||
+            failedUrl.pathname.length <= 1
+        ) {
+            return res.status(400).json({ error: "Invalid Daily room URL." });
+        }
+
+        if (!DAILY_API_KEY) {
+            return res.status(500).json({ error: "Daily API is not configured." });
+        }
+
+        try {
+            const { data: user, error: userError } = await supabase
+                .from("users")
+                .select("id, tenant_id, role, assigned_courses")
+                .eq("id", auth.userId)
+                .eq("tenant_id", auth.tenantId)
+                .maybeSingle();
+
+            if (userError || !user || user.role !== auth.role) {
+                return res.status(403).json({ error: "Your account could not be verified." });
+            }
+
+            const role = String(user.role || "");
+
+            if (!["admin", "trainer", "trainee"].includes(role)) {
+                return res.status(403).json({ error: "You cannot recover this classroom." });
+            }
+
+            const { data: course, error: courseError } = await supabase
+                .from("courses")
+                .select("id, tenant_id, daily_room_url")
+                .eq("id", courseId)
+                .eq("tenant_id", auth.tenantId)
+                .maybeSingle();
+
+            if (courseError) {
+                console.error("[Daily recovery] Course lookup failed:", courseError.message);
+                return res.status(500).json({ error: "Could not verify the course." });
+            }
+
+            if (!course) {
+                return res.status(404).json({ error: "Course not found." });
+            }
+
+            if (role === "trainer") {
+                const assigned = Array.isArray(user.assigned_courses)
+                    ? user.assigned_courses.map((id: unknown) => String(id))
+                    : [];
+
+                if (!assigned.includes(courseId)) {
+                    return res.status(403).json({ error: "You are not assigned to this course." });
+                }
+            }
+
+            if (role === "trainee") {
+                const { data: enrollment, error: enrollmentError } = await supabase
+                    .from("enrollments")
+                    .select("id")
+                    .eq("user_id", auth.userId)
+                    .eq("course_id", courseId)
+                    .eq("tenant_id", auth.tenantId)
+                    .maybeSingle();
+
+                if (enrollmentError) {
+                    console.error("[Daily recovery] Enrollment lookup failed:", enrollmentError.message);
+                    return res.status(500).json({ error: "Could not verify course enrollment." });
+                }
+
+                if (!enrollment) {
+                    return res.status(403).json({ error: "You are not enrolled in this course." });
+                }
+            }
+
+            const currentUrl = String(course.daily_room_url || "").trim();
+
+            // Another participant may already have replaced the failed room.
+            if (currentUrl && currentUrl !== failedRoomUrl) {
+                return res.status(200).json({
+                    success: true,
+                    replaced: false,
+                    url: currentUrl
+                });
+            }
+
+            if (currentUrl !== failedRoomUrl) {
+                return res.status(409).json({
+                    error: "The course room has changed. Refresh the classroom and try again."
+                });
+            }
+
+            const dailyResponse = await fetch("https://api.daily.co/v1/rooms", {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${DAILY_API_KEY}`,
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    properties: {
+                        enable_screenshare: true,
+                        enable_chat: true,
+                        autojoin: true
+                    }
+                })
+            });
+
+            const dailyData: any = await dailyResponse.json().catch(() => ({}));
+
+            if (!dailyResponse.ok) {
+                console.error("[Daily recovery] Room creation failed:", dailyResponse.status, dailyData);
+                return res.status(502).json({
+                    error: "Daily could not create a replacement classroom room.",
+                    dailyStatus: dailyResponse.status
+                });
+            }
+
+            const replacementUrl = String(dailyData?.url || "").trim();
+            let parsedReplacement: URL | null = null;
+
+            try {
+                parsedReplacement = new URL(replacementUrl);
+            } catch {
+                parsedReplacement = null;
+            }
+
+            if (
+                !parsedReplacement ||
+                parsedReplacement.protocol !== "https:" ||
+                !parsedReplacement.hostname.endsWith(".daily.co") ||
+                parsedReplacement.pathname.length <= 1
+            ) {
+                console.error("[Daily recovery] Invalid replacement URL returned by Daily.");
+                return res.status(502).json({ error: "Daily returned an invalid replacement URL." });
+            }
+
+            // Compare-and-swap: only replace the exact URL that failed.
+            const { data: saved, error: saveError } = await supabase
+                .from("courses")
+                .update({ daily_room_url: replacementUrl })
+                .eq("id", courseId)
+                .eq("tenant_id", auth.tenantId)
+                .eq("daily_room_url", failedRoomUrl)
+                .select("id, daily_room_url")
+                .maybeSingle();
+
+            if (saveError) {
+                console.error("[Daily recovery] Conditional save failed:", saveError.message);
+                return res.status(500).json({ error: "Could not save the replacement room." });
+            }
+
+            if (!saved) {
+                // A concurrent recovery won. Return its URL, never overwrite it.
+                const { data: latest, error: latestError } = await supabase
+                    .from("courses")
+                    .select("daily_room_url")
+                    .eq("id", courseId)
+                    .eq("tenant_id", auth.tenantId)
+                    .maybeSingle();
+
+                if (latestError || !latest?.daily_room_url) {
+                    return res.status(409).json({
+                        error: "Another room recovery is in progress. Please retry."
+                    });
+                }
+
+                return res.status(200).json({
+                    success: true,
+                    replaced: false,
+                    url: String(latest.daily_room_url)
+                });
+            }
+
+            console.log("[Daily recovery] Course room replaced:", {
+                courseId,
+                userId: auth.userId,
+                role
+            });
+
+            return res.status(200).json({
+                success: true,
+                replaced: true,
+                url: replacementUrl
+            });
+        } catch (error: any) {
+            console.error("[Daily recovery] Unexpected failure:", error?.message || error);
+            return res.status(500).json({ error: "Unable to recover the classroom room." });
+        }
+    }
+);
+app.post(
     "/api/create-daily-room",
     async (req: Request, res: Response) => {
         const { courseId } = req.body;
