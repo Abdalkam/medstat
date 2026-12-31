@@ -1,4 +1,4 @@
-// src/admin/CourseManagement.tsx — v1: single-screen course CRUD + member assignment
+﻿// src/admin/CourseManagement.tsx â€” v1: single-screen course CRUD + member assignment
 
 
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -24,7 +24,7 @@ import {
 } from "../database/enrollmentDB";
 
 /* ============================================================================
-   MATERIAL DESIGN 3 (MD3) DESIGN SYSTEM — Material You, light scheme
+   MATERIAL DESIGN 3 (MD3) DESIGN SYSTEM â€” Material You, light scheme
 ============================================================================ */
 
 const C = {
@@ -79,8 +79,6 @@ const S = {
 
 const R = { sm: 8, md: 12, lg: 16, xl: 28 };
 
-const gutter = "clamp(14px, 3vw, 28px)";
-const PAGE_MAX = 1440;
 const motion = "all 0.2s cubic-bezier(0.2, 0, 0, 1)";
 
 const cardBase: CSSProperties = {
@@ -104,7 +102,7 @@ function getAvatarColor(str: string) {
   return colors[Math.abs(hash) % colors.length];
 }
 
-/** MD3 ripple — transient ink wash spawned at the click point. Purely
+/** MD3 ripple â€” transient ink wash spawned at the click point. Purely
  *  presentational; rows using it are position:relative + overflow:hidden. */
 function spawnRipple(e: { currentTarget: Element; clientX: number; clientY: number }) {
   const rect = e.currentTarget.getBoundingClientRect();
@@ -148,13 +146,13 @@ function makeId(): string {
    Supabase Auth), so the direct .from("courses") writes/reads behind the
    courseDB push/pull are blocked by RLS. These helpers go through the
    SECURITY DEFINER RPCs instead (upsert_tenant_course /
-   delete_tenant_course / fetch_tenant_courses — see
-   download/anon-cloud-rpc-users.sql) — the same fix that already worked
+   delete_tenant_course / fetch_tenant_courses â€” see
+   download/anon-cloud-rpc-users.sql) â€” the same fix that already worked
    for users (fetchTenantUsers). All writes are best-effort: on failure
    the row stays synced:false and the sync queue retries the same RPC.
 -------------------------------------------------------------------------- */
 
-/** Envelope / local-only keys — never part of the cloud `data` document. */
+/** Envelope / local-only keys â€” never part of the cloud `data` document. */
 const COURSE_ENVELOPE_KEYS = new Set([
   "id",
   "tenantId",
@@ -200,7 +198,7 @@ function toCourseCloudPayload(row: any): Record<string, any> {
   };
 }
 
-/** Create/update one course in the cloud. Throws on failure — the caller
+/** Create/update one course in the cloud. Throws on failure â€” the caller
  *  decides whether to surface it (the local write already succeeded). */
 async function pushCourseRowToCloud(row: any, tenantId: string): Promise<void> {
   if (!tenantId) throw new Error("tenant_id is required to sync a course");
@@ -214,7 +212,7 @@ async function pushCourseRowToCloud(row: any, tenantId: string): Promise<void> {
   if (error) throw new Error(`upsert_tenant_course: ${error.message}`);
 }
 
-/** Cloud delete through the tenant RPC. Throws on failure — the local
+/** Cloud delete through the tenant RPC. Throws on failure â€” the local
  *  tombstone (deletedIdsTracker) keeps retrying as the fallback. */
 async function deleteCourseRowFromCloud(courseId: string, tenantId: string): Promise<void> {
   if (!tenantId) throw new Error("tenant_id is required to delete a course");
@@ -229,7 +227,7 @@ async function deleteCourseRowFromCloud(courseId: string, tenantId: string): Pro
 }
 
 /** All cloud courses in the tenant, mapped back to the local Course shape
- *  this screen merges into Dexie. Returns null on failure (never throws) —
+ *  this screen merges into Dexie. Returns null on failure (never throws) â€”
  *  same contract fetchTenantUsers has. */
 async function fetchCourseRowsFromCloud(tenantId: string): Promise<any[] | null> {
   if (!tenantId) return null;
@@ -258,7 +256,7 @@ async function fetchCourseRowsFromCloud(tenantId: string): Promise<any[] | null>
 
 /** Tenant match tolerant of camelCase (local writes) and snake_case (rows
  *  mirrored straight from Supabase). Rows with NO tenant at all count as
- *  this tenant's legacy rows — same policy as enrollmentDB.sameTenant. */
+ *  this tenant's legacy rows â€” same policy as enrollmentDB.sameTenant. */
 function sameTenantLoose(row: any, tenantId: string): boolean {
   if (!tenantId) return true;
   return (
@@ -409,7 +407,7 @@ function SectionHeader({
   );
 }
 
-/** MD3 text button — transparent pill with 8% state layer on hover. */
+/** MD3 text button â€” transparent pill with 8% state layer on hover. */
 function MiniTextButton({
   label,
   onClick,
@@ -499,7 +497,7 @@ function FilledButton({
   );
 }
 
-/** MD3 icon button — 40dp circular, transparent, 8% state layer on hover. */
+/** MD3 icon button â€” 40dp circular, transparent, 8% state layer on hover. */
 function IconButton({
   onClick, label, disabled, danger, children,
 }: {
@@ -539,7 +537,7 @@ function IconButton({
   );
 }
 
-/** MD3 checkbox — 20dp, 4dp corners, primary fill + white check when ticked. */
+/** MD3 checkbox â€” 20dp, 4dp corners, primary fill + white check when ticked. */
 function CheckSquare({ checked }: { checked: boolean }) {
   return (
     <div
@@ -604,7 +602,7 @@ function Avatar({ name, pic, size = 40 }: { name: string; pic?: string; size?: n
   );
 }
 
-/** MD3 leading icon tile — 40dp, 12dp corners, container color. */
+/** MD3 leading icon tile â€” 40dp, 12dp corners, container color. */
 function CourseIcon({ logo, size = 40 }: { logo?: string; size?: number }) {
   return (
     <div
@@ -654,7 +652,7 @@ const rowBase: CSSProperties = {
   overflow: "hidden",
 };
 
-/** Tickable person row — MD3 list item with ripple + state layers. */
+/** Tickable person row â€” MD3 list item with ripple + state layers. */
 function PersonRow({
   user,
   checked,
@@ -727,78 +725,6 @@ function PersonRow({
   );
 }
 
-/** Selectable course row for the master list. */
-function CourseListRow({
-  course,
-  selected,
-  memberCount,
-  onSelect,
-}: {
-  course: any;
-  selected: boolean;
-  memberCount: number;
-  onSelect: () => void;
-}) {
-  const paid = course.tuitionType === "paid";
-  return (
-    <div
-      onClick={(e) => {
-        spawnRipple(e);
-        onSelect();
-      }}
-      role="button"
-      tabIndex={0}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          e.preventDefault();
-          onSelect();
-        }
-      }}
-      style={{
-        ...rowBase,
-        background: selected ? C.secondaryContainer : C.surface,
-      }}
-      onMouseEnter={(e) => {
-        if (!selected) {
-          e.currentTarget.style.background = C.surfaceVariant;
-          e.currentTarget.style.boxShadow = "inset 0 0 0 9999px rgba(11,87,208,0.08)";
-        }
-      }}
-      onMouseLeave={(e) => {
-        e.currentTarget.style.background = selected ? C.secondaryContainer : C.surface;
-        e.currentTarget.style.boxShadow = "none";
-      }}
-    >
-      <CourseIcon logo={course.logo} size={40} />
-      <div style={{ flex: 1, minWidth: 0 }}>
-        <div
-          style={{
-            fontSize: 15,
-            color: selected ? C.onPrimaryContainer : C.onSurface,
-            fontWeight: 500,
-            whiteSpace: "nowrap",
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-          }}
-        >
-          {course.name || "Untitled course"}
-        </div>
-        <div
-          style={{
-            fontSize: 13,
-            fontWeight: 400,
-            color: selected ? C.onPrimaryContainer : C.onSurfaceVariant,
-            marginTop: 3,
-          }}
-        >
-          {paid ? `UGX ${formatCurrency(course.amount)}` : "Free course"}
-          {` · ${memberCount} ${memberCount === 1 ? "member" : "members"}`}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 function SkeletonRow() {
   return (
     <div
@@ -829,7 +755,7 @@ function SkeletonRow() {
   );
 }
 
-/** MD3 search bar — 48dp tonal pill, leading icon, trailing clear. */
+/** MD3 search bar â€” 48dp tonal pill, leading icon, trailing clear. */
 function SearchBox({
   value,
   onChange,
@@ -913,7 +839,7 @@ function SearchBox({
             fontSize: 16,
           }}
         >
-          ×
+          Ã—
         </button>
       )}
     </div>
@@ -965,7 +891,7 @@ function EmptyState({ title, description }: { title: string; description: string
   );
 }
 
-/** MD3 filled text field — floating label, 2dp primary indicator on focus,
+/** MD3 filled text field â€” floating label, 2dp primary indicator on focus,
  *  trailing suffix, supporting text, multiline support. Matches the Android
  *  Material 3 controls used across Google's own apps. */
 function TextField({
@@ -994,7 +920,7 @@ function TextField({
   rows?: number;
 }) {
   const [focused, setFocused] = useState(false);
-  // Date and multiline fields float permanently — the native hint text and
+  // Date and multiline fields float permanently â€” the native hint text and
   // the first text line would otherwise collide with the resting label.
   const alwaysFloat = type === "date" || multiline;
   const floated = focused || value !== "" || alwaysFloat;
@@ -1117,7 +1043,7 @@ function TextField({
   );
 }
 
-/** MD3 segmented button pair — Free / Paid. Full-radius outline, selected
+/** MD3 segmented button pair â€” Free / Paid. Full-radius outline, selected
  *  segment fills with the secondary container colour and gains a check. */
 function TuitionSegmented({
   value,
@@ -1178,13 +1104,13 @@ function TuitionSegmented({
 
 /** Reads an image file and returns a compact PNG data URI (256px max edge,
  *  aspect preserved) that can live directly inside the course `data` jsonb
- *  — no storage bucket, no URL typing. */
+ *  â€” no storage bucket, no URL typing. */
 async function fileToLogoDataUrl(file: File): Promise<string> {
   if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type)) {
     throw new Error("Use a PNG, JPG, WEBP or GIF image.");
   }
   if (file.size > 15 * 1024 * 1024) {
-    throw new Error("That image is larger than 15 MB — pick a smaller one.");
+    throw new Error("That image is larger than 15 MB â€” pick a smaller one.");
   }
   const url = URL.createObjectURL(file);
   try {
@@ -1212,7 +1138,7 @@ async function fileToLogoDataUrl(file: File): Promise<string> {
   }
 }
 
-/** Logo attachment — picks an image from the device (Android file picker /
+/** Logo attachment â€” picks an image from the device (Android file picker /
  *  gallery), downscales it and shows it as the course icon. Replaces the
  *  old "Logo URL" text input. */
 function LogoPicker({
@@ -1306,14 +1232,14 @@ function LogoPicker({
           {value ? <MiniTextButton label="Remove" danger onClick={() => onChange("")} disabled={busy} /> : null}
         </div>
         <span style={{ fontSize: 11.5, color: C.onSurfaceVariant, padding: "0 16px", lineHeight: 1.4 }}>
-          {value ? "Stored with the course — no URL needed." : "PNG · JPG · WEBP — auto-resized for the course icon"}
+          {value ? "Stored with the course â€” no URL needed." : "PNG Â· JPG Â· WEBP â€” auto-resized for the course icon"}
         </span>
       </div>
     </div>
   );
 }
 
-/** Modal shell — bottom sheet on phones, centered dialog on ≥640px screens. */
+/** Modal shell â€” bottom sheet on phones, centered dialog on â‰¥640px screens. */
 function DialogShell({
   title,
   onClose,
@@ -1400,14 +1326,14 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
   const [deleting, setDeleting] = useState(false);
   const [snackbar, setSnackbar] = useState<{ message: string; color: string } | null>(null);
 
-  // Details form — owned by the admin while editing; reloaded on selection.
+  // Details form â€” owned by the admin while editing; reloaded on selection.
   const [form, setForm] = useState<CourseForm>(EMPTY_COURSE_FORM);
   const [formDirty, setFormDirty] = useState(false);
 
   // New-course dialog form.
   const [newForm, setNewForm] = useState<CourseForm>(EMPTY_COURSE_FORM);
 
-  // Members draft — user ids ticked in the Members tab.
+  // Members draft â€” user ids ticked in the Members tab.
   const [draft, setDraft] = useState<Set<string>>(new Set());
   const draftDirtyRef = useRef(false);
   const loadSeqRef = useRef(0);
@@ -1426,7 +1352,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
     setSnackbar({ message, color });
   }
 
-  // ✅ OFFLINE-FIRST: connectivity is surfaced, never blocking — every write
+  // âœ… OFFLINE-FIRST: connectivity is surfaced, never blocking â€” every write
   //    lands in Dexie first and uploads automatically when the network returns.
   const [online, setOnline] = useState(typeof navigator === "undefined" ? true : navigator.onLine);
   useEffect(() => {
@@ -1445,7 +1371,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
   }, []);
 
   /* ------------------------------------------------------------------------
-     DATA LOAD — local paint first, Supabase merge second.
+     DATA LOAD â€” local paint first, Supabase merge second.
   -------------------------------------------------------------------------- */
 
   async function loadData() {
@@ -1496,27 +1422,27 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       try {
         await syncPendingEnrollments(tenantId);
 
-        // v1.2 — courses pull via the fetch_tenant_courses RPC (the direct
+        // v1.2 â€” courses pull via the fetch_tenant_courses RPC (the direct
         // .from("courses") read is blocked for the anon client, same as
         // users were before fetchTenantUsers).
         const cloudCourses = await fetchCourseRowsFromCloud(tenantId);
         if (cloudCourses) {
           const deadCourses = new Set(await getDeletedIds("course"));
           for (const c of cloudCourses) {
-            // ✅ Course.id is optional on the shared type — skip id-less rows
+            // âœ… Course.id is optional on the shared type â€” skip id-less rows
             //    (keeps the Dexie string-key overloads happy).
-            if (!c.id || deadCourses.has(c.id)) continue; // tombstoned locally — stays deleted
+            if (!c.id || deadCourses.has(c.id)) continue; // tombstoned locally â€” stays deleted
             const local: any = await db.courses.get(c.id);
             if (local && local.synced === false) continue; // local edits win
             await db.courses.put({ ...c, synced: true });
           }
         }
 
-        // v1.1 — the browser Supabase client runs as the ANON role (MedStat
+        // v1.1 â€” the browser Supabase client runs as the ANON role (MedStat
         // tokens, not Supabase Auth), so a direct .from("users") read returns
         // zero rows under the TO authenticated RLS policies. Read via the
         // SECURITY DEFINER RPC instead (tenant-scoped, password stripped
-        // server-side — see anon-cloud-rpc.sql).
+        // server-side â€” see anon-cloud-rpc.sql).
         const cloudUsers = await fetchTenantUsers(tenantId);
         if (cloudUsers) {
           const deadUsers = new Set(await getDeletedIds("user"));
@@ -1531,7 +1457,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           );
         }
 
-        // v1.1 — enrollment pull: the app previously had NO cloud pull for
+        // v1.1 â€” enrollment pull: the app previously had NO cloud pull for
         // enrollments (enrollmentDB only pushes via the Render API), so a
         // fresh device never saw assigned courses even when the cloud rows
         // existed. Runs BEFORE the reconcile dedupe and the final re-read
@@ -1659,7 +1585,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
   // Load the edit form whenever the selection changes, and also when the
   // selected course itself arrives or updates (deep-link cold start: the
   // course may exist only in the cloud until the background merge lands it).
-  // In-progress edits are never clobbered — formDirty guards that.
+  // In-progress edits are never clobbered â€” formDirty guards that.
   useEffect(() => {
     if (!selectedCourseId) {
       setForm(EMPTY_COURSE_FORM);
@@ -1673,7 +1599,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedCourseId, courses]);
 
-  // In the list-and-sheet layout the admin opens a course explicitly — no
+  // In the list-and-sheet layout the admin opens a course explicitly â€” no
   // auto-select of the first row. A deep-linked initialCourseId still opens
   // its sheet once the course resolves from the local paint or cloud merge.
   useEffect(() => {
@@ -1684,7 +1610,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
   }, [initialCourseId, isLoading, merging, courses, detailOpen]);
 
   // Draft follows the canonical enrollment rows while the admin has not
-  // ticked anything — a background merge can freely correct it.
+  // ticked anything â€” a background merge can freely correct it.
   useEffect(() => {
     if (isLoading) return;
     if (draftDirtyRef.current) return;
@@ -1724,7 +1650,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         logo: form.logo.trim(),
       };
       await updateCourse(updated as Course);
-      // v1.2 — cloud write through the tenant RPC. Best-effort: on failure
+      // v1.2 â€” cloud write through the tenant RPC. Best-effort: on failure
       // the row stays synced:false and the sync queue retries.
       try {
         await pushCourseRowToCloud(updated, cloudTenantId());
@@ -1757,7 +1683,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
     }
     const tenantId = cu?.tenantId || cu?.tenant_id || "";
     if (!tenantId) {
-      showSnack("No institution is linked to your session — sign in again, then create courses.", C.red);
+      showSnack("No institution is linked to your session â€” sign in again, then create courses.", C.red);
       return;
     }
     setSavingCourse(true);
@@ -1776,12 +1702,12 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         synced: false,
       };
       const id = await addCourse(row as Course);
-      // v1.2 — cloud write through the tenant RPC. Best-effort: on failure
+      // v1.2 â€” cloud write through the tenant RPC. Best-effort: on failure
       // the row stays synced:false and the sync queue retries.
       try {
         await pushCourseRowToCloud(row, tenantId);
         // row.id is the key addCourse persisted under; `id` (addCourse's
-        // return value) is the fallback — keeps the Dexie key a real string.
+        // return value) is the fallback â€” keeps the Dexie key a real string.
         const patch: any = { synced: true };
         await db.courses.update(id || row.id, patch);
       } catch (e: any) {
@@ -1808,7 +1734,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       // Cascades locally (materials, assignments, submissions, enrollments,
       // schedules, chat, live sessions) and soft-deletes in the cloud.
       await deleteCourse(target.id);
-      // v1.2 — cloud delete through the tenant RPC (RLS blocks the direct
+      // v1.2 â€” cloud delete through the tenant RPC (RLS blocks the direct
       // path for the anon client). The local tombstone + retry queue stays
       // as the fallback when this cannot run.
       try {
@@ -1821,7 +1747,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
       showSnack(
         online
           ? `${target.name || "Course"} deleted.`
-          : `${target.name || "Course"} deleted — cloud cleanup will finish when you're back online.`,
+          : `${target.name || "Course"} deleted â€” cloud cleanup will finish when you're back online.`,
         online ? C.green : C.orange
       );
     } catch (e: any) {
@@ -1877,8 +1803,8 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
 
       showSnack(
         res.cloudSynced
-          ? `Roster saved — ${res.added.length} added, ${res.removed.length} removed`
-          : `Roster saved locally — ${res.added.length} added, ${res.removed.length} removed · Will retry when online`,
+          ? `Roster saved â€” ${res.added.length} added, ${res.removed.length} removed`
+          : `Roster saved locally â€” ${res.added.length} added, ${res.removed.length} removed Â· Will retry when online`,
         res.cloudSynced ? C.green : C.orange
       );
       if (res.errors.length > 0) {
@@ -1917,7 +1843,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           label="Period"
           value={target.period}
           onChange={(v) => setTarget({ period: v })}
-          placeholder="e.g. Term 1 · Mon & Wed"
+          placeholder="e.g. Term 1 Â· Mon & Wed"
         />
         <div style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
           <span style={{ fontSize: 12, fontWeight: 500, color: C.onSurfaceVariant, letterSpacing: "0.01em", fontFamily: font }}>
@@ -1933,7 +1859,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           onChange={(v) => setTarget({ amount: v.replace(/[^0-9]/g, "") })}
           inputMode="numeric"
           placeholder="e.g. 150000"
-          supporting={target.tuitionType === "free" ? "Free courses carry no amount." : "Ugandan Shillings — digits only."}
+          supporting={target.tuitionType === "free" ? "Free courses carry no amount." : "Ugandan Shillings â€” digits only."}
         />
         <TextField
           label="Start date"
@@ -1955,7 +1881,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           rows={3}
           value={target.description}
           onChange={(v) => setTarget({ description: v })}
-          placeholder="What the course covers…"
+          placeholder="What the course coversâ€¦"
         />
       </div>
     </>
@@ -2013,7 +1939,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         <div style={{ flex: 1, minWidth: 0 }}>
           <h1 style={{ margin: 0, fontSize: 20, fontWeight: 500, lineHeight: 1.2, color: C.onSurface, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>Courses</h1>
           <div style={{ fontSize: 12, color: C.onSurfaceVariant, marginTop: 2 }}>
-            {isLoading ? "Loading courses…" : `${visibleCourses.length} of ${courses.length} courses${!online ? " · offline mode" : ""}`}
+            {isLoading ? "Loading coursesâ€¦" : `${visibleCourses.length} of ${courses.length} courses${!online ? " Â· offline mode" : ""}`}
           </div>
         </div>
         {!online && <Chip label="Offline" bg={C.orangeBg} fg={C.orange} />}
@@ -2022,7 +1948,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         </IconButton>
       </div>
 
-      {/* Shell — centered content */}
+      {/* Shell â€” centered content */}
       <div style={{ maxWidth: 860, margin: "0 auto", padding: "16px 16px 112px", boxSizing: "border-box" }}>
         {!online && (
           <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "10px 14px", borderRadius: R.md, background: C.orangeBg, marginBottom: 12 }}>
@@ -2032,7 +1958,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
               <path d="M12 17h.01" />
             </svg>
             <span style={{ fontSize: 13, color: C.orange, lineHeight: 1.45, flex: 1, minWidth: 0 }}>
-              You're offline — courses, edits and rosters save on this device and update automatically when the connection returns.
+              You're offline â€” courses, edits and rosters save on this device and update automatically when the connection returns.
             </span>
           </div>
         )}
@@ -2053,7 +1979,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         </div>
 
         {/* M3 search */}
-        <SearchBox value={courseSearch} onChange={setCourseSearch} placeholder="Search courses…" />
+        <SearchBox value={courseSearch} onChange={setCourseSearch} placeholder="Search coursesâ€¦" />
 
         {/* Filter chips */}
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0 14px" }}>
@@ -2082,7 +2008,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
               description={
                 courseSearch || courseFilter !== "all"
                   ? "No courses match the current search or filter."
-                  : "Tap “Add course” to create your first course, then attach trainers and trainees from its Members tab."
+                  : "Tap â€œAdd courseâ€ to create your first course, then attach trainers and trainees from its Members tab."
               }
             />
           ) : (
@@ -2101,7 +2027,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
                     <div style={{ flex: 1, minWidth: 0 }}>
                       <div style={{ fontSize: 15, fontWeight: 500, color: C.onSurface, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{c.name || "Untitled course"}</div>
                       <div style={{ fontSize: 12, color: C.onSurfaceVariant, marginTop: 2, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {c.tuitionType === "paid" ? `UGX ${formatCurrency(c.amount)}` : "Free course"} · {mc} {mc === 1 ? "member" : "members"}
+                        {c.tuitionType === "paid" ? `UGX ${formatCurrency(c.amount)}` : "Free course"} Â· {mc} {mc === 1 ? "member" : "members"}
                       </div>
                     </div>
                   </div>
@@ -2172,7 +2098,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
                   <span style={{ fontSize: 13, color: formDirty ? C.orange : C.onSurfaceVariant }}>
                     {formDirty ? "Unsaved changes" : "Everything saved"}
                   </span>
-                  <FilledButton label={savingCourse ? "Saving…" : "Save changes"} onClick={() => void saveCourseEdits()} disabled={!formDirty || savingCourse} />
+                  <FilledButton label={savingCourse ? "Savingâ€¦" : "Save changes"} onClick={() => void saveCourseEdits()} disabled={!formDirty || savingCourse} />
                 </div>
                 <div style={{ marginTop: 24, border: `1px solid ${C.outlineVariant}`, borderRadius: R.md, padding: 16, background: C.surface, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                   <div style={{ flex: 1, minWidth: 200 }}>
@@ -2187,7 +2113,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
             ) : (
               <div style={{ display: "flex", flexDirection: "column" }}>
                 <div style={{ padding: "12px 16px 6px" }}>
-                  <SearchBox value={memberSearch} onChange={setMemberSearch} placeholder="Search trainers or trainees…" />
+                  <SearchBox value={memberSearch} onChange={setMemberSearch} placeholder="Search trainers or traineesâ€¦" />
                 </div>
                 <div style={{ borderTop: `1px solid ${C.separatorLight}` }}>
                   <SectionHeader
@@ -2221,9 +2147,9 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
                 </div>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, padding: "12px 16px", borderTop: `1px solid ${C.separatorLight}`, background: C.inset, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 13, color: C.onSurfaceVariant }}>
-                    {hasChanges ? `${addedCount} to add · ${removedCount} to remove` : `${draft.size} member${draft.size === 1 ? "" : "s"} selected`}
+                    {hasChanges ? `${addedCount} to add Â· ${removedCount} to remove` : `${draft.size} member${draft.size === 1 ? "" : "s"} selected`}
                   </span>
-                  <FilledButton label={savingRoster ? "Saving…" : "Save roster"} onClick={() => void saveRoster()} disabled={!hasChanges || savingRoster} />
+                  <FilledButton label={savingRoster ? "Savingâ€¦" : "Save roster"} onClick={() => void saveRoster()} disabled={!hasChanges || savingRoster} />
                 </div>
               </div>
             )}
@@ -2239,7 +2165,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           footer={
             <>
               <MiniTextButton label="Cancel" onClick={() => setCreating(false)} />
-              <FilledButton label={savingCourse ? "Creating…" : "Create course"} onClick={() => void createCourse()} disabled={savingCourse} />
+              <FilledButton label={savingCourse ? "Creatingâ€¦" : "Create course"} onClick={() => void createCourse()} disabled={savingCourse} />
             </>
           }
         >
@@ -2255,7 +2181,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
           footer={
             <>
               <MiniTextButton label="Cancel" onClick={() => setConfirmDelete(null)} disabled={deleting} />
-              <FilledButton danger label={deleting ? "Deleting…" : "Delete"} onClick={() => void removeCourse()} />
+              <FilledButton danger label={deleting ? "Deletingâ€¦" : "Delete"} onClick={() => void removeCourse()} />
             </>
           }
         >
@@ -2267,7 +2193,7 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
         </DialogShell>
       )}
 
-      {/* Snackbar — seated above the FAB */}
+      {/* Snackbar â€” seated above the FAB */}
       {snackbar && (
         <div role="status" style={{ position: "fixed", left: 16, right: 16, bottom: "calc(84px + env(safe-area-inset-bottom, 0px))", zIndex: 70, background: C.inverseSurface, color: C.inverseOnSurface, borderRadius: R.sm, padding: "12px 8px 12px 16px", fontSize: 13.5, lineHeight: 1.5, display: "flex", gap: 6, alignItems: "flex-start", maxWidth: "min(560px, calc(100vw - 32px))", margin: "0 auto", boxShadow: S.level2, animation: "cmSnackbar 0.25s cubic-bezier(0.2, 0, 0, 1)" }}>
           <span style={{ flex: 1, wordBreak: "break-word" }}>{snackbar.message}</span>
@@ -2279,3 +2205,5 @@ export default function CourseManagement({ initialCourseId }: { initialCourseId?
     </div>
   );
 }
+
+
